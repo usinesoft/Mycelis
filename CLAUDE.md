@@ -35,6 +35,8 @@ dotnet run --project src/Mycelis.Cli -- localhost:6100 localhost:6101 localhost:
 
 Front end (from `front/`): `npm start` (ng serve, proxies `/api` to `localhost:5100` via `proxy.conf.json`), `npx ng test --watch=false` (Vitest).
 
+CI (`.github/workflows/build.yml`): on push to main, PRs and `vX.Y.Z` tags it tests everything, then AOT-publishes the server (with dashboard) and the CLI for win-x64 (windows-latest) and linux-x64 (ubuntu-22.04), as `mycelis-{server,cli}-<label>-<rid>` zip/tar.gz artifacts. A `v*` tag also creates a GitHub release with those archives (a tag with `-`, e.g. `v1.0.0-rc1`, is a prerelease). Publish runs in pwsh because bash drops `ProgramFiles(x86)` on Windows.
+
 Environment notes:
 - Angular is pinned to 21 because the local Node (22.13) is below Angular 22's minimum (22.22).
 - AOT publish on Windows needs the VS C++ tools, and `vswhere.exe` (`%ProgramFiles(x86)%\Microsoft Visual Studio\Installer`) on PATH. Git Bash drops `ProgramFiles(x86)`, so the native link fails there.
