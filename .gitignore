@@ -1,0 +1,45 @@
+# ---------- .NET (back/) ----------
+bin/
+obj/
+[Dd]ebug/
+[Rr]elease/
+publish/
+artifacts/
+*.user
+*.suo
+*.rsuser
+*.userprefs
+.vs/
+TestResults/
+*.trx
+*.coverage
+coverage*.json
+coverage*.xml
+
+# Dashboard build output copied into the backend
+back/**/wwwroot/
+
+# ---------- Angular (front/) ----------
+node_modules/
+dist/
+.angular/
+out-tsc/
+npm-debug.log*
+yarn-error.log*
+
+# ---------- Editors / OS ----------
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+*.swp
+.DS_Store
+Thumbs.db
+
+# ---------- Local / secrets ----------
+.env
+.env.*
+appsettings.*.local.json
+.claude/settings.local.json
