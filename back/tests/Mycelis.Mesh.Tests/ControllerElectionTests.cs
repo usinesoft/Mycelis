@@ -103,11 +103,11 @@ public class MeshControllerTests
         mesh.StartAll();
         await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
 
-        mesh[1].IsPaused = true;
+        mesh[1].Deactivate();
         await TestMesh.WaitUntilAsync(() => mesh[0].Role == NodeRole.HomeAlone, cancellationToken);
         Assert.That(mesh[0].Controller, Is.Null);
 
-        mesh[1].IsPaused = false;
+        mesh[1].Activate();
         await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
     }
 
@@ -118,12 +118,12 @@ public class MeshControllerTests
         mesh.StartAll();
         await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
 
-        mesh[0].IsPaused = true;
+        mesh[0].Deactivate();
         await TestMesh.WaitForStateAsync(mesh[1], mesh[0].Self, NodeState.Disabled, cancellationToken);
         await TestMesh.WaitForStateAsync(mesh[2], mesh[0].Self, NodeState.Disabled, cancellationToken);
         await TestMesh.WaitUntilAsync(() => mesh[1].Role == NodeRole.Controller && mesh[2].Controller == mesh[1].Self, cancellationToken);
 
-        mesh[0].IsPaused = false;
+        mesh[0].Activate();
         await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
 
         Assert.That(mesh.Nodes.Select(n => n.Role), Is.EqualTo(new[] { NodeRole.Controller, NodeRole.Slave, NodeRole.Slave }));

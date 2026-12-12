@@ -22,6 +22,7 @@ builder.Services.AddSingleton(sp => new MeshNode(
     sp.GetRequiredService<INodeInventory>(),
     meshOptions,
     sp.GetRequiredService<ILogger<MeshNode>>()));
+builder.Services.AddSingleton<ActiveMeshView>();
 builder.Services.AddHostedService<MeshService>();
 
 var app = builder.Build();

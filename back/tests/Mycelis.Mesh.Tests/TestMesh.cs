@@ -29,6 +29,7 @@ internal sealed class TestMesh : IAsyncDisposable
         MaxMessageSize = 1024 * 1024,
         HeartbeatInterval = TimeSpan.FromMilliseconds(100),
         MissedHeartbeatsBeforeDisabled = 3,
+        ForwardTimeout = TimeSpan.FromSeconds(1),
     };
 
     /// <summary>Nodes in rank order: <c>Nodes[i].Rank == i</c>.</summary>

@@ -28,6 +28,9 @@ public sealed class MeshOptions
 
     /// <summary>A peer is disabled after this many heartbeat intervals without a heartbeat from it.</summary>
     public int MissedHeartbeatsBeforeDisabled { get; set; } = 3;
+
+    /// <summary>Time a node waits for a peer to acknowledge a client command routed to it.</summary>
+    public TimeSpan ForwardTimeout { get; set; } = TimeSpan.FromSeconds(2);
 }
 
 public sealed class NodeEndpointOptions

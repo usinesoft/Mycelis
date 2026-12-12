@@ -37,10 +37,12 @@ public sealed class MeshNode : IAsyncDisposable
     private readonly TimeProvider timeProvider;
     private readonly HeartbeatMonitor health;
     private readonly Lock sync = new();
+    private readonly Lock roleSync = new();
     private readonly Dictionary<NodeAddress, PeerConnection> connections = [];
     private readonly ConcurrentDictionary<NodeAddress, PeerCounters> counters = new();
     private readonly SemaphoreSlim connectSignal = new(0);
     private readonly CancellationTokenSource lifetime = new();
+    private readonly ConcurrentDictionary<TcpClient, Task> clients = new();
 
     private MeshTopology topology;
     private TcpListener? listener;
@@ -50,6 +52,9 @@ public sealed class MeshNode : IAsyncDisposable
     private int state; // 0 = created, 1 = started, 2 = stopped
     private int role = (int)NodeRole.HomeAlone;
     private long startTimestamp;
+    private int inactive; // 0 = active, 1 = inactive (Deactivate)
+    private int lastCommandId;
+    private readonly ConcurrentDictionary<uint, TaskCompletionSource<NodeCommandStatus>> pendingCommands = new();
 
     public MeshNode(
         NodeAddress self,
@@ -94,9 +99,11 @@ public sealed class MeshNode : IAsyncDisposable
     public MeshMetadata Metadata { get; } = MeshMetadata.Initial;
 
     /// <summary>
-    /// Test hook simulating a frozen process: no heartbeats are sent and missed heartbeats are not checked.
+    /// False after <see cref="Deactivate"/>: the node sends no heartbeats and takes no election step, so its peers see
+    /// it disabled. It still checks for missed heartbeats, so it sees its peers disabled in turn. Its connections stay open, and it still serves clients and
+    /// routes commands.
     /// </summary>
-    internal bool IsPaused { get; set; }
+    public bool IsActive => Volatile.Read(ref inactive) == 0;
 
     /// <summary>This node's role in the controller election; starts as <see cref="NodeRole.HomeAlone"/>.</summary>
     public NodeRole Role => (NodeRole)Volatile.Read(ref role);
@@ -106,7 +113,7 @@ public sealed class MeshNode : IAsyncDisposable
     {
         get
         {
-            if (Role == NodeRole.Controller)
+            if (Role == NodeRole.Controller && IsActive)
             {
                 return Self;
             }
@@ -119,8 +126,113 @@ public sealed class MeshNode : IAsyncDisposable
 
     public int Rank => Topology.SelfRank;
 
-    /// <summary>Liveness of <paramref name="node"/> as seen by this node; always active for itself.</summary>
-    public NodeState GetState(NodeAddress node) => node == Self ? NodeState.Active : health.Get(node).State;
+    /// <summary>Liveness of <paramref name="node"/> as seen by this node; for itself, whether it <see cref="IsActive"/>.</summary>
+    public NodeState GetState(NodeAddress node) => node == Self ? SelfState : health.Get(node).State;
+
+    private NodeState SelfState => IsActive ? NodeState.Active : NodeState.Disabled;
+
+    /// <summary>
+    /// Makes this node inactive (see <see cref="IsActive"/>) and drops its role to <see cref="NodeRole.HomeAlone"/>.
+    /// Returns <c>false</c> if it already was inactive.
+    /// </summary>
+    public bool Deactivate()
+    {
+        lock (roleSync)
+        {
+            if (Interlocked.Exchange(ref inactive, 1) == 1)
+            {
+                return false;
+            }
+        }
+
+        logger.LogWarning("Node deactivated: heartbeats and election suspended");
+
+        // Out of the mesh, the node holds no role in the election: when activated it competes again from scratch.
+        var previous = Role;
+        if (previous != NodeRole.HomeAlone)
+        {
+            TrySetRole(previous, NodeRole.HomeAlone, force: true);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Makes this node active again and announces it at once to every connected peer; each re-activates it and replies.
+    /// Returns <c>false</c> if it already was active.
+    /// </summary>
+    public bool Activate()
+    {
+        if (Interlocked.Exchange(ref inactive, 0) == 0)
+        {
+            return false;
+        }
+
+        logger.LogInformation("Node activated: heartbeats and election resumed");
+        // Peers disabled us and, while inactive, we disabled them: announce ourselves to every connected peer.
+        // Each re-activates us and replies at once, which re-activates it here.
+        _ = SendHeartbeatsAsync(activeOnly: false);
+        return true;
+    }
+
+    /// <summary>
+    /// Applies <paramref name="command"/> to <paramref name="target"/>: here if it is this node, otherwise by routing
+    /// it over the connection with that peer and waiting up to <see cref="MeshOptions.ForwardTimeout"/> for its answer.
+    /// </summary>
+    public async Task<NodeCommandStatus> ExecuteCommandAsync(NodeAddress target, NodeCommand command, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        if (target == Self)
+        {
+            return Apply(command);
+        }
+
+        if (Topology.RankOf(target) < 0)
+        {
+            return NodeCommandStatus.UnknownNode;
+        }
+
+        PeerConnection? connection;
+        lock (sync)
+        {
+            connections.TryGetValue(target, out connection);
+        }
+
+        if (connection is null)
+        {
+            return NodeCommandStatus.Unreachable;
+        }
+
+        var id = (uint)Interlocked.Increment(ref lastCommandId);
+        var answer = new TaskCompletionSource<NodeCommandStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        pendingCommands[id] = answer;
+        try
+        {
+            await connection.SendAsync(MessageKind.NodeCommandForward, NodeCommandMessages.SerializeForward(id, command), cancellationToken)
+                .ConfigureAwait(false);
+            return await answer.Task.WaitAsync(options.ForwardTimeout, timeProvider, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            logger.LogWarning("Node {Target} did not acknowledge {Command} in time", target, command);
+            return NodeCommandStatus.Unreachable;
+        }
+        catch (Exception ex) when (IsConnectionError(ex) && !cancellationToken.IsCancellationRequested)
+        {
+            logger.LogDebug("Routing {Command} to {Target} failed: {Reason}", command, target, ex.Message);
+            return NodeCommandStatus.Unreachable;
+        }
+        finally
+        {
+            pendingCommands.TryRemove(id, out _);
+        }
+    }
+
+    private NodeCommandStatus Apply(NodeCommand command)
+    {
+        var changed = command == NodeCommand.Stop ? Deactivate() : Activate();
+        return changed ? NodeCommandStatus.Done : NodeCommandStatus.Unchanged;
+    }
 
     public IReadOnlyCollection<NodeAddress> ConnectedPeers
     {
@@ -194,6 +306,13 @@ public sealed class MeshNode : IAsyncDisposable
         }
 
         await Task.WhenAll(open.Select(c => c.ReceiveTask)).ConfigureAwait(false);
+
+        foreach (var client in clients.Keys)
+        {
+            client.Dispose();
+        }
+
+        await Task.WhenAll(clients.Values).ConfigureAwait(false);
         logger.LogInformation("Mesh node {Self} stopped", Self);
     }
 
@@ -239,6 +358,20 @@ public sealed class MeshNode : IAsyncDisposable
         return results.Count(delivered => delivered);
     }
 
+    /// <summary>Number of <see cref="MeshClient"/> connections currently served by this node.</summary>
+    public int ClientCount => clients.Count;
+
+    /// <summary>The topology as seen by this node, as served to clients.</summary>
+    public MeshTopologySnapshot GetTopology()
+    {
+        var nodes = GetStatus().Select(n => new TopologyNode(
+            n.Address,
+            n.Rank,
+            n.State,
+            n.Role));
+        return new MeshTopologySnapshot(Self, Metadata.Version, [.. nodes]);
+    }
+
     /// <summary>Snapshot of every known node, in rank order.</summary>
     public IReadOnlyList<NodeStatus> GetStatus()
     {
@@ -254,7 +387,13 @@ public sealed class MeshNode : IAsyncDisposable
             open.TryGetValue(node, out var connection);
             counters.TryGetValue(node, out var c);
             var isSelf = node == Self;
-            var peerHealth = isSelf ? new PeerHealth(NodeState.Active, Metadata.Version, Role, null) : health.Get(node);
+            var peerHealth = isSelf ? new PeerHealth(SelfState, Metadata.Version, Role, null) : health.Get(node);
+            if (!isSelf && peerHealth.State == NodeState.Disabled)
+            {
+                // The last role heard from a disabled node is stale: do not report it.
+                peerHealth = peerHealth with { Role = null };
+            }
+
             return new NodeStatus(
                 node,
                 rank,
@@ -331,6 +470,12 @@ public sealed class MeshNode : IAsyncDisposable
             timeout.CancelAfter(options.ConnectTimeout);
 
             var hello = await MessageFraming.ReadAsync(client.GetStream(), Handshake.MaxSize, timeout.Token).ConfigureAwait(false);
+            if (hello is not null && Handshake.IsClient(hello))
+            {
+                ServeClient(client);
+                return;
+            }
+
             if (hello is null || !Handshake.TryParse(hello, out var remote))
             {
                 logger.LogWarning("Rejected connection from {EndPoint}: invalid handshake", client.Client.RemoteEndPoint);
@@ -352,6 +497,91 @@ public sealed class MeshNode : IAsyncDisposable
             logger.LogDebug(ex, "Incoming connection failed during handshake");
             client.Dispose();
         }
+    }
+
+    private void ServeClient(TcpClient client)
+    {
+        lock (sync)
+        {
+            if (lifetime.IsCancellationRequested)
+            {
+                client.Dispose();
+                return;
+            }
+
+            // Register before the loop can run, so its removal on exit always finds the entry.
+            var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            clients[client] = Task.Run(
+                async () =>
+                {
+                    await registered.Task.ConfigureAwait(false);
+                    await ClientLoopAsync(client).ConfigureAwait(false);
+                },
+                CancellationToken.None);
+            registered.SetResult();
+        }
+    }
+
+    /// <summary>Answers one client's requests, one at a time, until it disconnects.</summary>
+    private async Task ClientLoopAsync(TcpClient client)
+    {
+        var endPoint = client.Client.RemoteEndPoint;
+        logger.LogInformation("Client {EndPoint} connected", endPoint);
+        try
+        {
+            var stream = client.GetStream();
+            while (true)
+            {
+                var frame = await MessageFraming.ReadAsync(stream, options.MaxMessageSize, lifetime.Token).ConfigureAwait(false);
+                if (frame is null)
+                {
+                    break;
+                }
+
+                switch (frame.Length > 0 ? (MessageKind)frame[0] : (MessageKind?)null)
+                {
+                    case MessageKind.TopologyRequest:
+                        await MessageFraming.WriteAsync(stream, MessageKind.TopologyResponse, GetTopology().Serialize(), lifetime.Token)
+                            .ConfigureAwait(false);
+                        break;
+
+                    case MessageKind.NodeCommandRequest:
+                        var result = await ExecuteClientCommandAsync(frame.AsMemory(1)).ConfigureAwait(false);
+                        await MessageFraming.WriteAsync(stream, MessageKind.NodeCommandResponse, NodeCommandMessages.SerializeResult(result), lifetime.Token)
+                            .ConfigureAwait(false);
+                        break;
+
+                    default:
+                        logger.LogWarning("Ignored unexpected frame from client {EndPoint}", endPoint);
+                        break;
+                }
+            }
+        }
+        catch (Exception ex) when (IsConnectionError(ex))
+        {
+            logger.LogDebug("Client {EndPoint} connection failed: {Reason}", endPoint, ex.Message);
+        }
+        finally
+        {
+            clients.TryRemove(client, out _);
+            client.Dispose();
+            logger.LogInformation("Client {EndPoint} disconnected", endPoint);
+        }
+    }
+
+    /// <summary>Resolves the rank of a client's command against this node's topology and runs it.</summary>
+    private async Task<NodeCommandResult> ExecuteClientCommandAsync(ReadOnlyMemory<byte> body)
+    {
+        var nodes = Topology.Nodes;
+        if (!NodeCommandMessages.TryParseRequest(body.Span, out var command, out var rank) || rank < 0 || rank >= nodes.Count)
+        {
+            return new NodeCommandResult(NodeCommandStatus.UnknownNode, null);
+        }
+
+        var target = nodes[rank];
+        logger.LogInformation("Client command {Command} for {Target} (rank {Rank})", command, target, rank);
+        var status = await ExecuteCommandAsync(target, command, lifetime.Token).ConfigureAwait(false);
+        return new NodeCommandResult(status, target);
     }
 
     private async Task ConnectLoopAsync(CancellationToken cancellationToken)
@@ -483,6 +713,18 @@ public sealed class MeshNode : IAsyncDisposable
                 OnHeartbeat(connection, payload.AsSpan(1));
                 break;
 
+            case MessageKind.NodeCommandForward:
+                OnForwardedCommand(connection, payload.AsSpan(1));
+                break;
+
+            case MessageKind.NodeCommandAck:
+                if (NodeCommandMessages.TryParseAck(payload.AsSpan(1), out var id, out var status) && pendingCommands.TryGetValue(id, out var answer))
+                {
+                    answer.TrySetResult(status);
+                }
+
+                break;
+
             default:
                 logger.LogWarning("Ignored frame of unknown kind {Kind} from {Remote}", payload[0], connection.Remote);
                 break;
@@ -508,6 +750,32 @@ public sealed class MeshNode : IAsyncDisposable
         }
     }
 
+    /// <summary>A peer routes a client's command to this node: apply it and acknowledge.</summary>
+    private void OnForwardedCommand(PeerConnection connection, ReadOnlySpan<byte> body)
+    {
+        if (!NodeCommandMessages.TryParseForward(body, out var id, out var command))
+        {
+            logger.LogWarning("Ignored invalid command from {Remote}", connection.Remote);
+            return;
+        }
+
+        logger.LogInformation("Command {Command} routed by {Remote}", command, connection.Remote);
+        var ack = NodeCommandMessages.SerializeAck(id, Apply(command));
+        _ = AcknowledgeAsync(connection, ack);
+    }
+
+    private async Task AcknowledgeAsync(PeerConnection connection, byte[] ack)
+    {
+        try
+        {
+            await connection.SendAsync(MessageKind.NodeCommandAck, ack, lifetime.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsConnectionError(ex))
+        {
+            logger.LogDebug("Command acknowledgement to {Remote} failed: {Reason}", connection.Remote, ex.Message);
+        }
+    }
+
     private async Task HeartbeatLoopAsync(CancellationToken cancellationToken)
     {
         using var timer = new PeriodicTimer(options.HeartbeatInterval, timeProvider);
@@ -515,11 +783,8 @@ public sealed class MeshNode : IAsyncDisposable
         {
             do
             {
-                if (IsPaused)
-                {
-                    continue;
-                }
-
+                // An inactive node sends nothing and takes no election step, but keeps checking for missed
+                // heartbeats: its peers stop sending to it, so its view must not freeze on their last state.
                 await SendHeartbeatsToActivePeersAsync().ConfigureAwait(false);
 
                 foreach (var node in health.Sweep())
@@ -528,7 +793,7 @@ public sealed class MeshNode : IAsyncDisposable
                     Raise(NodeStateChanged, new NodeStateChangedEventArgs(node, NodeState.Disabled));
                 }
 
-                if (UpdateRole())
+                if (IsActive && UpdateRole())
                 {
                     // Announce the new role now rather than at the next cycle.
                     await SendHeartbeatsToActivePeersAsync().ConfigureAwait(false);
@@ -541,12 +806,14 @@ public sealed class MeshNode : IAsyncDisposable
         }
     }
 
-    private Task SendHeartbeatsToActivePeersAsync()
+    private Task SendHeartbeatsToActivePeersAsync() => SendHeartbeatsAsync(activeOnly: true);
+
+    private Task SendHeartbeatsAsync(bool activeOnly)
     {
         PeerConnection[] targets;
         lock (sync)
         {
-            targets = [.. connections.Values.Where(c => health.IsActive(c.Remote))];
+            targets = [.. connections.Values.Where(c => !activeOnly || health.IsActive(c.Remote))];
         }
 
         return Task.WhenAll(targets.Select(SendHeartbeatAsync));
@@ -581,20 +848,33 @@ public sealed class MeshNode : IAsyncDisposable
 
         var previous = Role;
         var next = ControllerElection.NextRole(previous, activePeers.Count > 0, isInPosition, allActivePeersAreSlaves);
-        if (next == previous)
+        return next != previous && TrySetRole(previous, next);
+    }
+
+    /// <summary>
+    /// Moves the role from <paramref name="expected"/> to <paramref name="next"/> unless it changed meanwhile, or the
+    /// node was deactivated (an election step racing with <see cref="Deactivate"/> must not revive the role).
+    /// </summary>
+    private bool TrySetRole(NodeRole expected, NodeRole next, bool force = false)
+    {
+        lock (roleSync)
         {
-            return false;
+            if (Role != expected || (!force && !IsActive))
+            {
+                return false;
+            }
+
+            Volatile.Write(ref role, (int)next);
         }
 
-        Volatile.Write(ref role, (int)next);
-        logger.LogInformation("Role changed from {Previous} to {Current}", previous, next);
-        Raise(RoleChanged, new RoleChangedEventArgs(previous, next));
+        logger.LogInformation("Role changed from {Previous} to {Current}", expected, next);
+        Raise(RoleChanged, new RoleChangedEventArgs(expected, next));
         return true;
     }
 
     private async Task SendHeartbeatAsync(PeerConnection connection)
     {
-        if (IsPaused)
+        if (!IsActive)
         {
             return;
         }
@@ -647,6 +927,5 @@ public sealed class MeshNode : IAsyncDisposable
         }
     }
 
-    private static bool IsConnectionError(Exception ex) =>
-        ex is IOException or SocketException or OperationCanceledException or ObjectDisposedException or InvalidDataException;
+    private static bool IsConnectionError(Exception ex) => WireFormat.IsConnectionError(ex);
 }

@@ -2,8 +2,10 @@
   <Folder Name="/src/">
     <Project Path="src/Mycelis.Mesh/Mycelis.Mesh.csproj" />
     <Project Path="src/Mycelis/Mycelis.csproj" />
+    <Project Path="src/Mycelis.Cli/Mycelis.Cli.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Mycelis.Cli.Tests/Mycelis.Cli.Tests.csproj" />
     <Project Path="tests/Mycelis.Mesh.Tests/Mycelis.Mesh.Tests.csproj" />
   </Folder>
 </Solution>

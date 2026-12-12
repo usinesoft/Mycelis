@@ -7,12 +7,15 @@ import { MeshStatus } from './mesh-status';
 const sample: MeshStatus = {
   self: '127.0.0.1:6101',
   rank: 1,
+  active: true,
+  viewSource: null,
   role: 'slave',
   controller: '127.0.0.1:6100',
   metadataVersion: 0,
   nodeCount: 3,
   connectedPeers: 1,
   activePeers: 1,
+  connectedClients: 2,
   messagesSent: 5,
   messagesReceived: 7,
   nodes: [
@@ -60,7 +63,25 @@ describe('App', () => {
     expect(page.querySelector('.controller-tile')?.textContent).toContain('127.0.0.1:6100');
     expect(rows[0].classList).toContain('controller-row');
     expect(rows[0].querySelector('.role-controller')).toBeTruthy();
+    expect(page.textContent).toContain('Clients');
     expect(rows[2].querySelector('.badge.role-candidate')).toBeNull(); // a disabled node's last role is not shown
+    fixture.destroy();
+  });
+
+  it('draws the mesh: one node per mesh node, links to connected peers, the controller ringed', async () => {
+    const fixture = TestBed.createComponent(App);
+    const http = TestBed.inject(HttpTestingController);
+
+    await new Promise((resolve) => setTimeout(resolve));
+    http.expectOne('/api/mesh').flush(sample);
+    await fixture.whenStable();
+
+    const svg = (fixture.nativeElement as HTMLElement).querySelector('.mesh-card svg')!;
+    expect(svg.querySelectorAll('g.node').length).toBe(3);
+    expect(svg.querySelectorAll('line.link').length).toBe(2);
+    expect(svg.querySelectorAll('line.link.down').length).toBe(1); // to the disabled peer
+    expect(svg.querySelectorAll('.controller-ring').length).toBe(1);
+    expect(svg.querySelector('g.node.self')?.textContent).toContain('1');
     fixture.destroy();
   });
 
@@ -75,6 +96,36 @@ describe('App', () => {
     const page = fixture.nativeElement as HTMLElement;
     expect(page.querySelector('.controller-tile')?.textContent).toContain('none');
     expect(page.querySelector('header .role-home-alone')?.textContent).toContain('home-alone');
+    fixture.destroy();
+  });
+
+  it('flags an inactive node and does not claim an election', async () => {
+    const fixture = TestBed.createComponent(App);
+    const http = TestBed.inject(HttpTestingController);
+
+    await new Promise((resolve) => setTimeout(resolve));
+    http.expectOne('/api/mesh').flush({ ...sample, active: false, role: 'home-alone', controller: null });
+    await fixture.whenStable();
+
+    const page = fixture.nativeElement as HTMLElement;
+    expect(page.querySelector('header .badge.down')?.textContent).toContain('inactive');
+    expect(page.querySelector('.controller-tile')?.textContent).toContain('node inactive');
+    expect(page.querySelector('.controller-tile')?.textContent).not.toContain('electing');
+    expect(page.querySelector('.notice')?.textContent).toContain('not current');
+    fixture.destroy();
+  });
+
+  it('shows the mesh view an inactive node got from an active one', async () => {
+    const fixture = TestBed.createComponent(App);
+    const http = TestBed.inject(HttpTestingController);
+
+    await new Promise((resolve) => setTimeout(resolve));
+    http.expectOne('/api/mesh').flush({ ...sample, active: false, role: 'home-alone', controller: '127.0.0.1:6100', viewSource: '127.0.0.1:6102' });
+    await fixture.whenStable();
+
+    const page = fixture.nativeElement as HTMLElement;
+    expect(page.querySelector('.notice')?.textContent).toContain('Mesh view from 127.0.0.1:6102');
+    expect(page.querySelector('.controller-tile')?.textContent).toContain('127.0.0.1:6100');
     fixture.destroy();
   });
 });

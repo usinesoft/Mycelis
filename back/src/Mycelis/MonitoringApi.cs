@@ -11,7 +11,8 @@ internal static class MonitoringApi
     {
         var api = app.MapGroup("/api");
         api.MapGet("/health", () => new HealthResponse("ok"));
-        api.MapGet("/mesh", (MeshNode mesh) => MeshStatusResponse.From(mesh));
+        api.MapGet("/mesh", async (MeshNode mesh, ActiveMeshView activeView, CancellationToken cancellationToken) =>
+            MeshStatusResponse.From(mesh, await activeView.ReadAsync(cancellationToken)));
         return app;
     }
 }
@@ -21,40 +22,50 @@ internal sealed record HealthResponse(string Status);
 internal sealed record MeshStatusResponse(
     string Self,
     int Rank,
+    bool Active,
     string Role,
     string? Controller,
     long MetadataVersion,
     int NodeCount,
     int ConnectedPeers,
     int ActivePeers,
+    int ConnectedClients,
     long MessagesSent,
     long MessagesReceived,
+    string? ViewSource,
     NodeStatusResponse[] Nodes)
 {
-    public static MeshStatusResponse From(MeshNode mesh)
+    /// <param name="view">
+    /// When this node is inactive, the topology seen by an active peer: node states, roles and the controller come
+    /// from it (<see cref="ViewSource"/>), since this node's own view is stale. Counters are always this node's.
+    /// </param>
+    public static MeshStatusResponse From(MeshNode mesh, MeshTopologySnapshot? view = null)
     {
         NodeStatusResponse[] nodes = [.. mesh.GetStatus().Select(NodeStatusResponse.From)];
+        if (view is not null)
+        {
+            var seen = view.Nodes.ToDictionary(n => n.Address.ToString());
+            nodes = [.. nodes.Select(n => seen.TryGetValue(n.Address, out var v)
+                ? n with { State = v.State.ToString().ToLowerInvariant(), Role = v.Role?.ToDisplayName() }
+                : n)];
+        }
+
         return new MeshStatusResponse(
             mesh.Self.ToString(),
             mesh.Rank,
-            RoleName(mesh.Role),
-            mesh.Controller?.ToString(),
+            mesh.IsActive,
+            mesh.Role.ToDisplayName(),
+            view is null ? mesh.Controller?.ToString() : view.Controller?.ToString(),
             mesh.Metadata.Version,
             nodes.Length,
             nodes.Count(n => n.IsConnected),
             nodes.Count(n => !n.IsSelf && n.State == "active"),
+            mesh.ClientCount,
             nodes.Sum(n => n.MessagesSent),
             nodes.Sum(n => n.MessagesReceived),
+            view?.Source.ToString(),
             nodes);
     }
-
-    public static string RoleName(NodeRole role) => role switch
-    {
-        NodeRole.Controller => "controller",
-        NodeRole.ControllerCandidate => "candidate",
-        NodeRole.HomeAlone => "home-alone",
-        _ => "slave",
-    };
 }
 
 internal sealed record NodeStatusResponse(
@@ -82,7 +93,7 @@ internal sealed record NodeStatusResponse(
         status.Direction.ToString().ToLowerInvariant(),
         status.State.ToString().ToLowerInvariant(),
         status.MetadataVersion,
-        status.Role is { } role ? MeshStatusResponse.RoleName(role) : null,
+        status.Role?.ToDisplayName(),
         (long?)status.SinceLastHeartbeat?.TotalMilliseconds,
         status.MessagesSent,
         status.MessagesReceived,

@@ -11,6 +11,18 @@ public enum NodeRole : byte
     HomeAlone = 3,
 }
 
+public static class NodeRoleExtensions
+{
+    /// <summary>Lower-case name used by the monitoring API, the dashboard and the console client.</summary>
+    public static string ToDisplayName(this NodeRole role) => role switch
+    {
+        NodeRole.Controller => "controller",
+        NodeRole.ControllerCandidate => "candidate",
+        NodeRole.HomeAlone => "home-alone",
+        _ => "slave",
+    };
+}
+
 /// <summary>A node competing for the controller role: itself or one of its active peers.</summary>
 internal readonly record struct Contender(NodeAddress Node, int Rank, long MetadataVersion);
 

@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
-using System.Net;
 
 namespace Mycelis.Mesh;
 
@@ -13,43 +12,32 @@ namespace Mycelis.Mesh;
 /// </summary>
 public sealed record HeartbeatMessage(NodeAddress Sender, long MetadataVersion, NodeRole Role)
 {
-    private const int FixedSize = 1 + sizeof(ushort) + sizeof(long) + 1;
-
     public byte[] Serialize()
     {
-        Span<byte> address = stackalloc byte[16];
-        Sender.Address.TryWriteBytes(address, out var addressLength);
-
-        var buffer = new byte[FixedSize + addressLength];
-        var span = buffer.AsSpan();
-        span[0] = (byte)addressLength;
-        address[..addressLength].CopyTo(span[1..]);
-        span = span[(1 + addressLength)..];
-        BinaryPrimitives.WriteUInt16LittleEndian(span, (ushort)Sender.Port);
-        BinaryPrimitives.WriteInt64LittleEndian(span[sizeof(ushort)..], MetadataVersion);
-        span[sizeof(ushort) + sizeof(long)] = (byte)Role;
-        return buffer;
+        Span<byte> buffer = stackalloc byte[WireFormat.MaxAddressSize + sizeof(long) + 1];
+        var length = WireFormat.WriteAddress(buffer, Sender);
+        BinaryPrimitives.WriteInt64LittleEndian(buffer[length..], MetadataVersion);
+        length += sizeof(long);
+        buffer[length++] = (byte)Role;
+        return buffer[..length].ToArray();
     }
 
     public static bool TryParse(ReadOnlySpan<byte> data, [NotNullWhen(true)] out HeartbeatMessage? message)
     {
         message = null;
-        if (data.IsEmpty || data[0] is not (4 or 16) || data.Length != FixedSize + data[0])
+        if (!WireFormat.TryReadAddress(ref data, out var sender) || data.Length != sizeof(long) + 1)
         {
             return false;
         }
 
-        var address = new IPAddress(data.Slice(1, data[0]));
-        var rest = data[(1 + data[0])..];
-        var port = BinaryPrimitives.ReadUInt16LittleEndian(rest);
-        var version = BinaryPrimitives.ReadInt64LittleEndian(rest[sizeof(ushort)..]);
-        var role = (NodeRole)rest[sizeof(ushort) + sizeof(long)];
-        if (port == 0 || !Enum.IsDefined(role))
+        var version = BinaryPrimitives.ReadInt64LittleEndian(data);
+        var role = (NodeRole)data[sizeof(long)];
+        if (!Enum.IsDefined(role))
         {
             return false;
         }
 
-        message = new HeartbeatMessage(new NodeAddress(address, port), version, role);
+        message = new HeartbeatMessage(sender, version, role);
         return true;
     }
 }

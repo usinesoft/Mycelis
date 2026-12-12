@@ -8,6 +8,8 @@
   --down: light-dark(#cf222e, #f85149);
   --controller: light-dark(#8250df, #b083f0);
   --candidate: light-dark(#9a6700, #d29922);
+  --brand: light-dark(#0f766e, #5eead4);
+  --bg: light-dark(#ffffff, #111418);
   --mono: ui-monospace, 'Cascadia Mono', Consolas, monospace;
 }
 
@@ -15,5 +17,5 @@ body {
   margin: 0;
   font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   color: var(--text);
-  background: light-dark(#ffffff, #111418);
+  background: var(--bg);
 }

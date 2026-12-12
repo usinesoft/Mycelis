@@ -27,6 +27,12 @@ Or a single node by hand:
 dotnet run --project src/Mycelis -- --Urls=http://localhost:5101 --Mesh:Port=6101
 ```
 
+Console client (`mycelis-cli`), given one or more mesh TCP endpoints; it connects to the first available one. Commands: `help`, `mesh`, `start <rank>`, `stop <rank>`, `exit`/`quit`. It reads stdin when stdin is redirected, e.g. `"mesh" | mycelis-cli ...`:
+
+```bash
+dotnet run --project src/Mycelis.Cli -- localhost:6100 localhost:6101 localhost:6102
+```
+
 Front end (from `front/`): `npm start` (ng serve, proxies `/api` to `localhost:5100` via `proxy.conf.json`), `npx ng test --watch=false` (Vitest).
 
 Environment notes:
@@ -39,6 +45,7 @@ Environment notes:
 - `TreatWarningsAsErrors` everywhere; central package versions in `back/Directory.Packages.props`.
 - Tests: NUnit 5 on Microsoft.Testing.Platform (`EnableNUnitRunner`, test project is an Exe). Constraint model only (`Assert.That`), `Assert.EnterMultipleScope()`, `[CancelAfter]` + `CancellationToken` parameter for timeouts. NUnit.Analyzers is on.
 - Mesh tests use real loopback sockets via `TestMesh` (free ports, nodes indexed by rank, per-node inbox).
+- CLI tests drive `CommandShell` with a fake `IMeshClient` and `StringReader`/`StringWriter`. New commands go in the `CommandShell` constructor.
 - `Mycelis.Mesh` is `IsAotCompatible`; internals visible to the test project.
 
 # Mission statement
@@ -60,7 +67,9 @@ Each level will be an independent project.
 - `back/` — .NET solution
   - `Mycelis.Mesh` — class library implementing Level 0 (the network mesh)
   - `Mycelis` — the executable (web API host + TCP BackgroundService); serves the dashboard
-- `front/` — Angular dashboard, built as part of the backend build and served as static files at `/`
+  - `Mycelis.Cli` — interactive console client (`mycelis-cli.exe`) built on `MeshClient`
+  - `tests/Mycelis.Mesh.Tests`, `tests/Mycelis.Cli.Tests`
+- `front/` — Angular dashboard, built as part of the backend build and served as static files at `/`. The logo is `src/app/logo.ts` (drawn in `--brand`) with a tile version in `public/favicon.svg`; colour tokens live in `src/styles.css`
 
 ### AOT rules
 
@@ -97,7 +106,9 @@ The **node inventory** is the complete list of nodes known at the moment. It wil
 
 First **node inventory** implementation will be a list read from the config file.
 
-Provision an event for nodes joining and leaving the mesh. The reconnect policy is deferred and will be specified later.
+Provision an event for nodes joining and leaving the mesh.
+
+A **MeshClient** can connect to any node. It takes one or more nodes as parameters and connects to the first one available. A client can read the mesh topology. The reconnect policy is deferred and will be specified later.
 
 All nodes share a **metadata**. For now it only contains a version, initialized at 0, which does not change yet.
 
@@ -113,7 +124,7 @@ These are not obvious from the spec above. Keep them unless the spec changes.
 - **Handshake:** the connecting side's first frame is `"MYC0"` + its listening address as UTF-8 `ip:port` (`Handshake.cs`). The accepting side needs it because the remote port of an accepted socket is ephemeral. Connections from addresses not in the inventory are rejected.
 - **Joined/Left** = a connection with that node was established or closed (`MeshNode.NodeJoined`/`NodeLeft`). If a second connection arrives for the same peer, the newer one replaces the older one silently, with no Left/Joined events.
 - **Retry:** the connect loop tries missing higher-rank peers every `ConnectRetryInterval`. This handles startup order. It is not the deferred reconnect policy.
-- **Message kind byte:** after the handshake, the first byte of every frame payload is a `MessageKind` (0 = data, 1 = heartbeat). `MessageReceived` delivers only data, without that byte. Message and byte counters cover data only; heartbeats have their own counters.
+- **Message kind byte:** after the handshake, the first byte of every frame payload is a `MessageKind` (0 = data, 1 = heartbeat, 2/3 = topology request/response, 4/5 = node command request/response from/to a client, 6/7 = node command forward/ack between peers). `MessageReceived` delivers only data, without that byte. Message and byte counters cover data only; heartbeats have their own counters.
 - **Heartbeat wire format** (`HeartbeatMessage`): address length (4 or 16), address bytes, port (uint16 LE), metadata version (int64 LE), role (1 byte). A heartbeat whose sender differs from the connection's peer is ignored.
 - **Active/Disabled** (`HeartbeatMonitor`, `MeshNode.NodeStateChanged`, `GetState`): a peer never heard from is Disabled. Disabled means more than `interval × missed` elapsed since its last heartbeat. Sending and the missed-heartbeat check run in the same loop (send first, then check), so a stalled node does not disable its peers before announcing itself.
 - **Avoiding mutual silence** (needed because disabled peers get no heartbeats): both sides send an immediate heartbeat on every new connection, and a node replies at once to a peer it re-activates. Without these, two nodes that disabled each other would stay disabled forever.
@@ -126,9 +137,18 @@ These are not obvious from the spec above. Keep them unless the spec changes.
   - "Not in position" demotes a candidate as well as a controller.
 - **Election startup grace:** for the first `interval × missed` after `Start`, a node keeps its role (HomeAlone) until it has heard from every known peer. This avoids needless churn, such as nodes 1 and 2 electing 1 before node 0 is heard from.
 - **Limits of "one controller":** a frozen or partitioned controller keeps its role in its own view while the others elect a new one. The conflict resolves once heartbeats flow again, because the old controller sees it is no longer in position and steps down.
-- `MeshNode.IsPaused` (internal) is a test hook for a frozen process: it sends no heartbeats and runs no missed-heartbeat check. `MeshNode` accepts a `TimeProvider`; `HeartbeatMonitor` is unit-tested with `FakeTimeProvider`.
+- **Inactive node** (`MeshNode.Deactivate`/`Activate`/`IsActive`, the CLI `stop`/`start`): an inactive node sends no heartbeats and takes no election step, so peers see it Disabled. It keeps running the missed-heartbeat check, so it sees its peers Disabled in turn rather than frozen in their last state; its connections stay open and it still serves clients and routes commands. It reports itself Disabled and drops to HomeAlone (under `roleSync`, so a racing election step cannot revive its role); when activated it competes again from scratch. Peers report no role for a Disabled node: its last one is stale. `Activate` sends a heartbeat at once to every connected peer, active or not. Tests also use it to simulate a frozen process. `MeshNode` accepts a `TimeProvider`; `HeartbeatMonitor` is unit-tested with `FakeTimeProvider`.
 - **Hostname resolution** happens once, in `Program.cs` before the host is built, and prefers IPv4 so all nodes derive identical addresses and ranks.
 - **Ordering:** address family (IPv4 first), then address bytes numerically, then port (`NodeAddress.CompareTo`).
 - `MaxMessageSize` (default 16 MiB, kind byte included) guards against reading garbage sizes. Event handlers run on the receive loop, and exceptions they throw are logged and swallowed.
 - Dashboard build wiring: `Mycelis.csproj` targets `BuildFrontend` (incremental on `front/` sources) and `IncludeFrontend`, which copies `front/dist/mycelis-dashboard/browser/**` to `wwwroot/` in the output and publish folders. `Program.cs` sets content and web roots to `AppContext.BaseDirectory`.
+- **Clients** (`MeshClient`, `IMeshClient`):
+  - A client connects to a node's mesh TCP port with the handshake `MYCL`, and no address. The node serves it in `ClientLoopAsync`. Clients are not peers: no Joined event, no heartbeats, no part in the election. `MeshNode.ClientCount` counts them.
+  - A request is a frame of a request kind; the answer is the matching response kind. A topology request has an empty body.
+  - **Node commands** (`NodeCommand` Stop/Start, `NodeCommandMessages`, `MeshNode.ExecuteCommandAsync`): the client sends a command and a rank; the connected node resolves the rank in its own topology. If the target is itself it applies the command, otherwise it forwards it over the peer connection with a request id and waits up to `ForwardTimeout` (default 2 s) for the ack. Results: Done, Unchanged (already in that state), UnknownNode, Unreachable (target not connected or no ack). Forwarding works to a disabled peer, since the connection stays open.
+  - `MeshTopologySnapshot` is the answering node's view: nodes in rank order with state and role. A role is null when unknown or the node is disabled.
+  - **Switching away from an inactive node:** `GetTopologyAsync` checks `MeshTopologySnapshot.SourceIsActive`. If the answering node reports itself disabled, the client tries its `Nodes`, then the nodes listed in that topology, and moves its connection to the first active one. If none is active it stays and returns the stale view; the CLI prints a note in both cases.
+  - **Dashboard of an inactive node:** `ActiveMeshView` (in `Mycelis`) reads the topology from the peers through a `MeshClient` on their mesh ports. `/api/mesh` then takes node states, roles and the controller from that view and sets `viewSource`; counters stay local.
+  - Requests go one at a time. On a connection error the client drops the stream, reconnects to the first available node and retries once; otherwise it throws `MeshClientException`.
+  - `WireFormat` holds the shared address encoding and `IsConnectionError`.
 - API: `GET /api/health`, `GET /api/mesh` (DTOs and `MonitoringJsonContext` in `MonitoringApi.cs`). The SPA fallback serves `index.html`.

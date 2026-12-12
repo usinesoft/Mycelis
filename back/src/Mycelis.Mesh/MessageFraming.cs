@@ -103,6 +103,27 @@ public static class MessageFraming
 /// <summary>First payload byte of every frame after the handshake.</summary>
 internal enum MessageKind : byte
 {
+    /// <summary>Application payload between nodes (<see cref="MeshNode.SendAsync"/>).</summary>
     Data = 0,
+
+    /// <summary><see cref="HeartbeatMessage"/> between nodes.</summary>
     Heartbeat = 1,
+
+    /// <summary>Client to node, empty body: asks for the node's <see cref="MeshTopologySnapshot"/>.</summary>
+    TopologyRequest = 2,
+
+    /// <summary>Node to client: a serialized <see cref="MeshTopologySnapshot"/>.</summary>
+    TopologyResponse = 3,
+
+    /// <summary>Client to node: a <see cref="NodeCommand"/> for the node of a given rank.</summary>
+    NodeCommandRequest = 4,
+
+    /// <summary>Node to client: the <see cref="NodeCommandResult"/>.</summary>
+    NodeCommandResponse = 5,
+
+    /// <summary>Node to peer: a client's command routed to the peer it targets.</summary>
+    NodeCommandForward = 6,
+
+    /// <summary>Peer to node: the outcome of a forwarded command.</summary>
+    NodeCommandAck = 7,
 }

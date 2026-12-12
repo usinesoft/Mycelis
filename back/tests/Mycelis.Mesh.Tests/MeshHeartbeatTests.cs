@@ -32,11 +32,11 @@ public class MeshHeartbeatTests
         mesh.StartAll();
         await mesh.WaitUntilAllActiveAsync(cancellationToken);
 
-        mesh[2].IsPaused = true;
+        mesh[2].Deactivate();
         await TestMesh.WaitForStateAsync(mesh[0], mesh[2].Self, NodeState.Disabled, cancellationToken);
         await TestMesh.WaitForStateAsync(mesh[1], mesh[2].Self, NodeState.Disabled, cancellationToken);
 
-        mesh[2].IsPaused = false;
+        mesh[2].Activate();
         await TestMesh.WaitForStateAsync(mesh[0], mesh[2].Self, NodeState.Active, cancellationToken);
         await TestMesh.WaitForStateAsync(mesh[1], mesh[2].Self, NodeState.Active, cancellationToken);
 
@@ -56,13 +56,13 @@ public class MeshHeartbeatTests
         mesh.StartAll();
         await mesh.WaitUntilAllActiveAsync(cancellationToken);
 
-        mesh[1].IsPaused = true;
+        mesh[1].Deactivate();
         await TestMesh.WaitForStateAsync(mesh[0], mesh[1].Self, NodeState.Disabled, cancellationToken);
         var sentWhenDisabled = HeartbeatsSentTo(mesh[0], mesh[1]);
         await Task.Delay(TestMesh.Options.HeartbeatInterval * 5, cancellationToken);
         var sentWhileDisabled = HeartbeatsSentTo(mesh[0], mesh[1]) - sentWhenDisabled;
 
-        mesh[1].IsPaused = false;
+        mesh[1].Activate();
         await TestMesh.WaitForStateAsync(mesh[0], mesh[1].Self, NodeState.Active, cancellationToken);
         var sentWhenReactivated = HeartbeatsSentTo(mesh[0], mesh[1]);
         await Task.Delay(TestMesh.Options.HeartbeatInterval * 3, cancellationToken);
