@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <EnableConfigurationBindingGenerator>true</EnableConfigurationBindingGenerator>
+    <EnableRequestDelegateGenerator>true</EnableRequestDelegateGenerator>
+    <!-- SDK 10.0.402 bundles ILCompiler 10.0.13 (CVE-2026-111497, Brotli decoder). Kept visible as a warning until the
+         .NET SDK is updated to one with runtime >= 10.0.14; then remove this line. -->
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1903</WarningsNotAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Mycelis.Mesh\Mycelis.Mesh.csproj" />
+  </ItemGroup>
+
+  <!--
+    Angular dashboard (front/). It is built with npm when its sources change and the output is copied to
+    wwwroot/ in the output and publish folders. Pass -p:SkipFrontendBuild=true to skip npm (e.g. no Node.js).
+  -->
+  <PropertyGroup>
+    <FrontendRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\front'))\</FrontendRoot>
+    <FrontendDist>$(FrontendRoot)dist\mycelis-dashboard\browser\</FrontendDist>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrontendSource Include="$(FrontendRoot)src\**\*;$(FrontendRoot)public\**\*;$(FrontendRoot)angular.json;$(FrontendRoot)package.json;$(FrontendRoot)package-lock.json;$(FrontendRoot)tsconfig*.json" />
+  </ItemGroup>
+
+  <Target Name="BuildFrontend"
+          Condition="'$(SkipFrontendBuild)' != 'true'"
+          Inputs="@(FrontendSource)"
+          Outputs="$(FrontendDist)index.html">
+    <Exec Command="npm ci" WorkingDirectory="$(FrontendRoot)" Condition="!Exists('$(FrontendRoot)node_modules')" />
+    <Exec Command="npm run build" WorkingDirectory="$(FrontendRoot)" />
+    <Touch Files="$(FrontendDist)index.html" Condition="Exists('$(FrontendDist)index.html')" />
+  </Target>
+
+  <Target Name="IncludeFrontend" DependsOnTargets="BuildFrontend" BeforeTargets="AssignTargetPaths">
+    <ItemGroup>
+      <_FrontendFile Include="$(FrontendDist)**\*" />
+      <None Include="@(_FrontendFile)"
+            Link="wwwroot\%(_FrontendFile.RecursiveDir)%(_FrontendFile.Filename)%(_FrontendFile.Extension)"
+            CopyToOutputDirectory="PreserveNewest"
+            CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+
+</Project>

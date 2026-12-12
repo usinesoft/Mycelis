@@ -1,0 +1,149 @@
+:host {
+  display: block;
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 24px;
+}
+
+header {
+  display: flex;
+  align-items: baseline;
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+h1 {
+  margin: 0;
+  font-size: 1.5rem;
+}
+
+.self {
+  font-family: var(--mono);
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.error {
+  color: var(--down);
+  font-weight: 600;
+}
+
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin-bottom: 24px;
+}
+
+.tile {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.label {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.value {
+  font-size: 1.5rem;
+  font-variant-numeric: tabular-nums;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th,
+td {
+  padding: 8px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+
+th {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+td {
+  white-space: nowrap;
+}
+
+.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.mono {
+  font-family: var(--mono);
+}
+
+.self-row {
+  background: var(--surface);
+}
+
+.badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.8rem;
+}
+
+.badge.up {
+  background: color-mix(in srgb, var(--up) 15%, transparent);
+  color: var(--up);
+}
+
+.badge.down {
+  background: color-mix(in srgb, var(--down) 15%, transparent);
+  color: var(--down);
+}
+
+.badge.role-controller {
+  background: color-mix(in srgb, var(--controller) 18%, transparent);
+  color: var(--controller);
+  font-weight: 600;
+}
+
+.badge.role-candidate {
+  background: color-mix(in srgb, var(--candidate) 18%, transparent);
+  color: var(--candidate);
+}
+
+.badge.role-home-alone {
+  background: color-mix(in srgb, var(--candidate) 12%, transparent);
+  color: var(--candidate);
+  font-style: italic;
+}
+
+.controller-tile .value.muted {
+  color: var(--muted);
+}
+
+.badge.role-slave {
+  color: var(--muted);
+}
+
+.controller-tile .value {
+  color: var(--controller);
+  font-size: 1.1rem;
+  line-height: 2.2rem;
+}
+
+.controller-row td:first-child {
+  box-shadow: inset 3px 0 0 var(--controller);
+}
+
+.badge.self {
+  background: color-mix(in srgb, var(--muted) 15%, transparent);
+  color: var(--muted);
+}

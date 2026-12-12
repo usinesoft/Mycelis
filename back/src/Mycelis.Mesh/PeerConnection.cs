@@ -1,0 +1,95 @@
+using System.Net.Sockets;
+
+namespace Mycelis.Mesh;
+
+/// <summary>Per-peer counters; they survive reconnections.</summary>
+internal sealed class PeerCounters
+{
+    private long messagesSent;
+    private long messagesReceived;
+    private long bytesSent;
+    private long bytesReceived;
+    private long heartbeatsSent;
+    private long heartbeatsReceived;
+
+    public long MessagesSent => Interlocked.Read(ref messagesSent);
+
+    public long MessagesReceived => Interlocked.Read(ref messagesReceived);
+
+    public long BytesSent => Interlocked.Read(ref bytesSent);
+
+    public long BytesReceived => Interlocked.Read(ref bytesReceived);
+
+    public long HeartbeatsSent => Interlocked.Read(ref heartbeatsSent);
+
+    public long HeartbeatsReceived => Interlocked.Read(ref heartbeatsReceived);
+
+    public void OnHeartbeatSent() => Interlocked.Increment(ref heartbeatsSent);
+
+    public void OnHeartbeatReceived() => Interlocked.Increment(ref heartbeatsReceived);
+
+    public void OnSent(int bytes)
+    {
+        Interlocked.Increment(ref messagesSent);
+        Interlocked.Add(ref bytesSent, bytes);
+    }
+
+    public void OnReceived(int bytes)
+    {
+        Interlocked.Increment(ref messagesReceived);
+        Interlocked.Add(ref bytesReceived, bytes);
+    }
+}
+
+/// <summary>One bidirectional TCP connection to a peer, whichever side opened it.</summary>
+internal sealed class PeerConnection(NodeAddress remote, TcpClient client, ConnectionDirection direction, PeerCounters counters)
+{
+    private readonly NetworkStream stream = client.GetStream();
+    private readonly SemaphoreSlim writeLock = new(1, 1);
+    private readonly CancellationTokenSource closed = new();
+    private int isClosed;
+
+    public NodeAddress Remote { get; } = remote;
+
+    public ConnectionDirection Direction { get; } = direction;
+
+    public PeerCounters Counters { get; } = counters;
+
+    public Stream Stream => stream;
+
+    public Task ReceiveTask { get; set; } = Task.CompletedTask;
+
+    /// <summary>Cancelled when the connection is closed.</summary>
+    public CancellationToken Token => closed.Token;
+
+    public async Task SendAsync(MessageKind kind, ReadOnlyMemory<byte> body, CancellationToken cancellationToken)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, closed.Token);
+        await writeLock.WaitAsync(linked.Token).ConfigureAwait(false);
+        try
+        {
+            await MessageFraming.WriteAsync(stream, kind, body, linked.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // A partially written frame corrupts the stream: the connection cannot be reused.
+            Close();
+            throw;
+        }
+        finally
+        {
+            writeLock.Release();
+        }
+    }
+
+    public void Close()
+    {
+        if (Interlocked.Exchange(ref isClosed, 1) == 1)
+        {
+            return;
+        }
+
+        closed.Cancel();
+        client.Dispose();
+    }
+}

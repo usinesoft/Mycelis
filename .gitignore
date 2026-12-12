@@ -16,9 +16,6 @@ TestResults/
 coverage*.json
 coverage*.xml
 
-# Dashboard build output copied into the backend
-back/**/wwwroot/
-
 # ---------- Angular (front/) ----------
 node_modules/
 dist/
@@ -43,3 +40,6 @@ Thumbs.db
 .env.*
 appsettings.*.local.json
 .claude/settings.local.json
+
+# Local mesh run logs (scripts/run-mesh.ps1)
+.mesh-logs/

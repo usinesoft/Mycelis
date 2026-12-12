@@ -1,0 +1,132 @@
+using Microsoft.Extensions.Time.Testing;
+
+namespace Mycelis.Mesh.Tests;
+
+public class HeartbeatMessageTests
+{
+    [TestCase("127.0.0.1:6100", 0L, NodeRole.Slave)]
+    [TestCase("10.1.2.3:65535", long.MaxValue, NodeRole.ControllerCandidate)]
+    [TestCase("[::1]:6100", 42L, NodeRole.Controller)]
+    public void Heartbeat_round_trips(string sender, long version, NodeRole role)
+    {
+        var heartbeat = new HeartbeatMessage(NodeAddress.Parse(sender), version, role);
+
+        Assert.That(HeartbeatMessage.TryParse(heartbeat.Serialize(), out var parsed) ? parsed : null, Is.EqualTo(heartbeat));
+    }
+
+    [Test]
+    public void Ipv4_heartbeat_has_the_documented_layout()
+    {
+        var bytes = new HeartbeatMessage(NodeAddress.Parse("10.0.0.1:258"), 1, NodeRole.Controller).Serialize();
+
+        Assert.That(bytes, Is.EqualTo(new byte[] { 4, 10, 0, 0, 1, 0x02, 0x01, 1, 0, 0, 0, 0, 0, 0, 0, 2 }));
+    }
+
+    [Test]
+    public void Truncated_heartbeat_is_rejected()
+    {
+        var bytes = new HeartbeatMessage(NodeAddress.Parse("10.0.0.1:6100"), 1, NodeRole.Slave).Serialize();
+
+        Assert.That(HeartbeatMessage.TryParse(bytes.AsSpan(..^1), out _), Is.False);
+    }
+
+    [Test]
+    public void Heartbeat_with_invalid_address_length_is_rejected()
+    {
+        Assert.That(HeartbeatMessage.TryParse([5, 1, 2, 3, 4, 5, 0x10, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0], out _), Is.False);
+    }
+
+    [Test]
+    public void Heartbeat_with_unknown_role_is_rejected()
+    {
+        var bytes = new HeartbeatMessage(NodeAddress.Parse("10.0.0.1:6100"), 1, NodeRole.Slave).Serialize();
+        bytes[^1] = 9;
+
+        Assert.That(HeartbeatMessage.TryParse(bytes, out _), Is.False);
+    }
+}
+
+public class HeartbeatMonitorTests
+{
+    private static readonly TimeSpan Interval = TimeSpan.FromSeconds(1);
+    private static readonly NodeAddress Peer = NodeAddress.Parse("10.0.0.2:6100");
+
+    private FakeTimeProvider time = null!;
+    private HeartbeatMonitor monitor = null!;
+
+    [SetUp]
+    public void SetUp()
+    {
+        time = new FakeTimeProvider();
+        monitor = new HeartbeatMonitor(time, Interval * 3);
+    }
+
+    [Test]
+    public void Peer_never_heard_from_is_disabled()
+    {
+        Assert.That(monitor.Get(Peer), Is.EqualTo(new PeerHealth(NodeState.Disabled, null, null, null)));
+    }
+
+    [Test]
+    public void First_heartbeat_activates_the_peer()
+    {
+        var activated = monitor.OnHeartbeat(Peer, 7, NodeRole.Slave);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(activated, Is.True);
+            Assert.That(monitor.Get(Peer).State, Is.EqualTo(NodeState.Active));
+            Assert.That(monitor.Get(Peer).MetadataVersion, Is.EqualTo(7));
+        }
+    }
+
+    [Test]
+    public void Further_heartbeats_do_not_report_a_change()
+    {
+        monitor.OnHeartbeat(Peer, 0, NodeRole.Slave);
+        time.Advance(Interval);
+
+        Assert.That(monitor.OnHeartbeat(Peer, 0, NodeRole.Slave), Is.False);
+    }
+
+    [Test]
+    public void Peer_stays_active_up_to_three_missed_heartbeats()
+    {
+        monitor.OnHeartbeat(Peer, 0, NodeRole.Slave);
+        time.Advance(Interval * 3);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(monitor.Sweep(), Is.Empty);
+            Assert.That(monitor.IsActive(Peer), Is.True);
+        }
+    }
+
+    [Test]
+    public void Peer_is_disabled_after_three_missed_heartbeats()
+    {
+        monitor.OnHeartbeat(Peer, 0, NodeRole.Slave);
+        time.Advance(Interval * 3 + TimeSpan.FromMilliseconds(1));
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(monitor.Sweep(), Is.EqualTo(new[] { Peer }));
+            Assert.That(monitor.IsActive(Peer), Is.False);
+            Assert.That(monitor.Sweep(), Is.Empty, "a disabled peer is reported once");
+        }
+    }
+
+    [Test]
+    public void Disabled_peer_is_reactivated_by_a_heartbeat()
+    {
+        monitor.OnHeartbeat(Peer, 0, NodeRole.Slave);
+        time.Advance(Interval * 4);
+        monitor.Sweep();
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(monitor.OnHeartbeat(Peer, 1, NodeRole.Slave), Is.True);
+            Assert.That(monitor.Get(Peer), Is.EqualTo(new PeerHealth(NodeState.Active, 1, NodeRole.Slave, TimeSpan.Zero)));
+        }
+    }
+}

@@ -1,0 +1,87 @@
+namespace Mycelis.Mesh;
+
+/// <summary>Liveness of a peer, as judged from its heartbeats.</summary>
+public enum NodeState
+{
+    /// <summary>No heartbeat received yet, or too many heartbeats missed. Not sent heartbeats.</summary>
+    Disabled = 0,
+
+    /// <summary>Heartbeats arrive regularly.</summary>
+    Active = 1,
+}
+
+/// <summary>What a node knows about a peer from its heartbeats; version and role come from the last one.</summary>
+internal readonly record struct PeerHealth(NodeState State, long? MetadataVersion, NodeRole? Role, TimeSpan? SinceLastHeartbeat);
+
+/// <summary>
+/// Tracks the last heartbeat of every peer, with the metadata version and role it reported. A peer becomes <see cref="NodeState.Active"/> when a heartbeat arrives
+/// and <see cref="NodeState.Disabled"/> when none arrived for longer than <c>timeout</c>.
+/// </summary>
+internal sealed class HeartbeatMonitor(TimeProvider time, TimeSpan timeout)
+{
+    private readonly Lock sync = new();
+    private readonly Dictionary<NodeAddress, Entry> peers = [];
+
+    public TimeSpan Timeout => timeout;
+
+    /// <summary>Records a heartbeat. Returns <c>true</c> if the peer was disabled and is now active.</summary>
+    public bool OnHeartbeat(NodeAddress peer, long metadataVersion, NodeRole role)
+    {
+        lock (sync)
+        {
+            if (!peers.TryGetValue(peer, out var entry))
+            {
+                peers[peer] = entry = new Entry();
+            }
+
+            entry.LastHeartbeat = time.GetTimestamp();
+            entry.MetadataVersion = metadataVersion;
+            entry.Role = role;
+            var activated = entry.State == NodeState.Disabled;
+            entry.State = NodeState.Active;
+            return activated;
+        }
+    }
+
+    /// <summary>Disables every active peer whose last heartbeat is older than the timeout; returns them.</summary>
+    public IReadOnlyList<NodeAddress> Sweep()
+    {
+        List<NodeAddress> disabled = [];
+        lock (sync)
+        {
+            foreach (var (peer, entry) in peers)
+            {
+                if (entry.State == NodeState.Active && time.GetElapsedTime(entry.LastHeartbeat) > timeout)
+                {
+                    entry.State = NodeState.Disabled;
+                    disabled.Add(peer);
+                }
+            }
+        }
+
+        return disabled;
+    }
+
+    public bool IsActive(NodeAddress peer) => Get(peer).State == NodeState.Active;
+
+    public PeerHealth Get(NodeAddress peer)
+    {
+        lock (sync)
+        {
+            return peers.TryGetValue(peer, out var entry)
+                ? new PeerHealth(entry.State, entry.MetadataVersion, entry.Role, time.GetElapsedTime(entry.LastHeartbeat))
+                : new PeerHealth(NodeState.Disabled, null, null, null);
+        }
+    }
+
+    private sealed class Entry
+    {
+        public long LastHeartbeat { get; set; }
+
+        public long MetadataVersion { get; set; }
+
+        public NodeRole Role { get; set; }
+
+        public NodeState State { get; set; }
+    }
+}

@@ -1,0 +1,19 @@
+:root {
+  color-scheme: light dark;
+  --text: light-dark(#1b1f24, #e6e8eb);
+  --muted: light-dark(#5b6470, #9aa3ad);
+  --surface: light-dark(#f5f6f8, #1d2126);
+  --border: light-dark(#dde1e6, #2e343b);
+  --up: light-dark(#1a7f37, #3fb950);
+  --down: light-dark(#cf222e, #f85149);
+  --controller: light-dark(#8250df, #b083f0);
+  --candidate: light-dark(#9a6700, #d29922);
+  --mono: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  color: var(--text);
+  background: light-dark(#ffffff, #111418);
+}
