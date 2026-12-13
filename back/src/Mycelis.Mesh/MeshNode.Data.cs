@@ -83,6 +83,13 @@ public sealed partial class MeshNode
     public IReadOnlyList<DataEntry>? GetItems(string collection) =>
         stores.TryGetValue(collection, out var state) ? Read(state, s => s.Items) : null;
 
+    /// <summary>
+    /// This node's copy of <paramref name="collection"/>: its version and items, read together (one consistent state),
+    /// or null if it has no such collection.
+    /// </summary>
+    public CollectionSnapshot? GetSnapshot(string collection) =>
+        stores.TryGetValue(collection, out var state) ? Read(state, s => new CollectionSnapshot(s.Version, s.Items)) : null;
+
     /// <summary>Version and item count of every collection on this node, in metadata order.</summary>
     public IReadOnlyList<CollectionDataStatus> DataStatus =>
         [.. Metadata.Collections

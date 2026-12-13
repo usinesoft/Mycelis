@@ -1,0 +1,61 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The host of a mesh node (web API, dashboard, background node), shared by Mycelis and the products' servers. -->
+  <PropertyGroup>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableConfigurationBindingGenerator>true</EnableConfigurationBindingGenerator>
+    <EnableRequestDelegateGenerator>true</EnableRequestDelegateGenerator>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <!-- The usings the Web SDK implies. -->
+  <ItemGroup>
+    <Using Include="Microsoft.AspNetCore.Builder" />
+    <Using Include="Microsoft.AspNetCore.Http" />
+    <Using Include="Microsoft.AspNetCore.Routing" />
+    <Using Include="Microsoft.Extensions.Configuration" />
+    <Using Include="Microsoft.Extensions.DependencyInjection" />
+    <Using Include="Microsoft.Extensions.Hosting" />
+    <Using Include="Microsoft.Extensions.Logging" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Mycelis.Mesh\Mycelis.Mesh.csproj" />
+  </ItemGroup>
+
+  <!--
+    Angular dashboard (front/). It is built with npm when its sources change and the output is copied to
+    wwwroot/ in the output and publish folders of every server that references this library. Pass -p:SkipFrontendBuild=true to skip npm (e.g. no Node.js).
+  -->
+  <PropertyGroup>
+    <FrontendRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\front'))\</FrontendRoot>
+    <FrontendDist>$(FrontendRoot)dist\mycelis-dashboard\browser\</FrontendDist>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrontendSource Include="$(FrontendRoot)src\**\*;$(FrontendRoot)public\**\*;$(FrontendRoot)angular.json;$(FrontendRoot)package.json;$(FrontendRoot)package-lock.json;$(FrontendRoot)tsconfig*.json" />
+  </ItemGroup>
+
+  <Target Name="BuildFrontend"
+          Condition="'$(SkipFrontendBuild)' != 'true'"
+          Inputs="@(FrontendSource)"
+          Outputs="$(FrontendDist)index.html">
+    <Exec Command="npm ci" WorkingDirectory="$(FrontendRoot)" Condition="!Exists('$(FrontendRoot)node_modules')" />
+    <Exec Command="npm run build" WorkingDirectory="$(FrontendRoot)" />
+    <Touch Files="$(FrontendDist)index.html" Condition="Exists('$(FrontendDist)index.html')" />
+  </Target>
+
+  <Target Name="IncludeFrontend" DependsOnTargets="BuildFrontend" BeforeTargets="AssignTargetPaths">
+    <ItemGroup>
+      <_FrontendFile Include="$(FrontendDist)**\*" />
+      <None Include="@(_FrontendFile)"
+            Link="wwwroot\%(_FrontendFile.RecursiveDir)%(_FrontendFile.Filename)%(_FrontendFile.Extension)"
+            CopyToOutputDirectory="PreserveNewest"
+            CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+
+</Project>

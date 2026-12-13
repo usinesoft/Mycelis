@@ -11,6 +11,8 @@
         2      127.0.0.1:6102    http://localhost:5102
 
     Each node saves its metadata and data under .mesh-data/ (kept between runs; -Fresh deletes it first).
+    With -Config the nodes run the configuration store (mycelis-config-server, data in .mesh-data-config/);
+    use the mycelis-config client against them.
     Each node's output goes to .mesh-logs/node<N>.log. The console shows every node's view of the mesh,
     refreshed every 2 seconds. Press Ctrl+C to stop all nodes.
 
@@ -28,16 +30,23 @@ param(
     # Open node 0's dashboard in the default browser.
     [switch]$Open,
     # Delete the saved metadata and data first: the mesh starts empty.
-    [switch]$Fresh
+    [switch]$Fresh,
+    # Run the configuration store (mycelis-config-server) instead of the plain mesh; its data goes to .mesh-data-config/.
+    [switch]$Config
 )
 
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$project  = Join-Path $repoRoot 'back/src/Mycelis/Mycelis.csproj'
-$exe      = Join-Path $repoRoot 'back/src/Mycelis/bin/Debug/net10.0/Mycelis.exe'
+if ($Config) {
+    $project = Join-Path $repoRoot 'back/src/Mycelis.Config.Server/Mycelis.Config.Server.csproj'
+    $exe     = Join-Path $repoRoot 'back/src/Mycelis.Config.Server/bin/Debug/net10.0/mycelis-config-server.exe'
+} else {
+    $project = Join-Path $repoRoot 'back/src/Mycelis/Mycelis.csproj'
+    $exe     = Join-Path $repoRoot 'back/src/Mycelis/bin/Debug/net10.0/Mycelis.exe'
+}
 $logDir   = Join-Path $repoRoot '.mesh-logs'
-$dataDir  = Join-Path $repoRoot '.mesh-data'
+$dataDir  = Join-Path $repoRoot $(if ($Config) { '.mesh-data-config' } else { '.mesh-data' })
 
 $nodes = 0..2 | ForEach-Object {
     [pscustomobject]@{

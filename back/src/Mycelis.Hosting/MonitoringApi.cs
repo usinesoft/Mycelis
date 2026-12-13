@@ -2,7 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Mycelis.Mesh;
 
-namespace Mycelis;
+namespace Mycelis.Hosting;
 
 /// <summary>Read-only monitoring endpoints; the web API exposes nothing else.</summary>
 internal static class MonitoringApi

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The configuration store product: JSON documents with references, on the mesh. Server hooks, client, commands. -->
+  <PropertyGroup>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Mycelis.Mesh\Mycelis.Mesh.csproj" />
+    <ProjectReference Include="..\Mycelis.Shell\Mycelis.Shell.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Mycelis.Config.Tests" />
+  </ItemGroup>
+
+</Project>

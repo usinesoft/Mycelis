@@ -2,11 +2,16 @@
   <Folder Name="/src/">
     <Project Path="src/Mycelis.Mesh/Mycelis.Mesh.csproj" />
     <Project Path="src/Mycelis/Mycelis.csproj" />
+    <Project Path="src/Mycelis.Hosting/Mycelis.Hosting.csproj" />
     <Project Path="src/Mycelis.Cli/Mycelis.Cli.csproj" />
     <Project Path="src/Mycelis.Shell/Mycelis.Shell.csproj" />
+    <Project Path="src/Mycelis.Config/Mycelis.Config.csproj" />
+    <Project Path="src/Mycelis.Config.Server/Mycelis.Config.Server.csproj" />
+    <Project Path="src/Mycelis.Config.Cli/Mycelis.Config.Cli.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Mycelis.Cli.Tests/Mycelis.Cli.Tests.csproj" />
+    <Project Path="tests/Mycelis.Config.Tests/Mycelis.Config.Tests.csproj" />
     <Project Path="tests/Mycelis.Mesh.Tests/Mycelis.Mesh.Tests.csproj" />
   </Folder>
 </Solution>

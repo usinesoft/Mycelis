@@ -1,6 +1,6 @@
 using Mycelis.Mesh;
 
-namespace Mycelis;
+namespace Mycelis.Hosting;
 
 /// <summary>
 /// Gives an inactive node's dashboard a current view of the mesh. An inactive node hears from no peer, so its own view

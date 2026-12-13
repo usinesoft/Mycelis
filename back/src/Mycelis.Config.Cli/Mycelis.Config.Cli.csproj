@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- mycelis-config: the console client with the configuration store's commands. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>mycelis-config</AssemblyName>
+    <RootNamespace>Mycelis.Config.Cli</RootNamespace>
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- Same SDK-bundled ILCompiler advisory as Mycelis.csproj: remove once the .NET SDK is updated. -->
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1903</WarningsNotAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Mycelis.Config\Mycelis.Config.csproj" />
+  </ItemGroup>
+
+</Project>

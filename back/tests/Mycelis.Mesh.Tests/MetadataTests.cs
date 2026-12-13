@@ -342,6 +342,27 @@ public class MeshMetadataReplicationTests
     }
 
     [Test]
+    public async Task Changes_in_a_row_all_commit(CancellationToken cancellationToken)
+    {
+        // Regression: a follower that adopted the controller's push saw itself ahead of the controller (whose heartbeat
+        // still had the older version), followed itself and refused the next proposal (NoQuorum).
+        await using var mesh = TestMesh.Create(3);
+        mesh.StartAll();
+        await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
+        await mesh.WaitUntilAllActiveAsync(cancellationToken);
+
+        var results = new List<CollectionChangeStatus>();
+        for (var i = 0; i < 30; i++)
+        {
+            // Different delays, so the next change lands at every point of the heartbeat cycle (100 ms).
+            await Task.Delay(i * 37 % 100, cancellationToken);
+            results.Add((await mesh[1 + (i % 2)].ExecuteCollectionChangeAsync(CollectionChange.Add($"c{i}"), cancellationToken)).Status);
+        }
+
+        Assert.That(results, Is.All.EqualTo(CollectionChangeStatus.Done));
+    }
+
+    [Test]
     public async Task Masters_are_spread_over_the_mesh_and_move_when_a_node_stops_and_returns(CancellationToken cancellationToken)
     {
         await using var mesh = TestMesh.Create(3);

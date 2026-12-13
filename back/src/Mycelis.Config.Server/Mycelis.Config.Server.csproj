@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- The configuration store's node: a mesh node with the ConfigProduct hooks, dashboard included. -->
+  <PropertyGroup>
+    <AssemblyName>mycelis-config-server</AssemblyName>
+    <RootNamespace>Mycelis.Config.Server</RootNamespace>
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- Same SDK-bundled ILCompiler advisory as Mycelis.csproj: remove once the .NET SDK is updated. -->
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1903</WarningsNotAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Mycelis.Hosting\Mycelis.Hosting.csproj" />
+    <ProjectReference Include="..\Mycelis.Config\Mycelis.Config.csproj" />
+  </ItemGroup>
+
+</Project>

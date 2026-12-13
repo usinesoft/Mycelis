@@ -378,7 +378,8 @@ public class CommandShellTests
     [TestCase("add a b", "Usage: add <name>")]
     [TestCase("rename a", "Usage: rename <name> <new-name>")]
     [TestCase("add \"  \"", "'  ' is not a valid collection name.")]
-    [TestCase("add \"open", "Unbalanced double quote.")]
+    [TestCase("add \"open", "Unbalanced quote.")]
+    [TestCase("add 'open", "Unbalanced quote.")]
     public async Task Bad_collection_commands_send_nothing(string line, string expected)
     {
         var client = new FakeClient();
@@ -398,6 +399,8 @@ public class CommandShellTests
     [TestCase("a\"b c\"d", new[] { "ab cd" })]
     [TestCase("x \"\"", new[] { "x", "" })]
     [TestCase("   ", new string[0])]
+    [TestCase("set app db '{\"host\": \"x\"}'", new[] { "set", "app", "db", "{\"host\": \"x\"}" })]
+    [TestCase("say \"it's\" 'a \"b\"'", new[] { "say", "it's", "a \"b\"" })]
     public void Tokenize_splits_on_spaces_and_honours_quotes(string line, string[] expected)
     {
         Assert.That(CommandShell.Tokenize(line), Is.EqualTo(expected));

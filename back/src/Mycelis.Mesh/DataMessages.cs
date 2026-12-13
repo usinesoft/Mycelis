@@ -62,6 +62,9 @@ public sealed record DataChange(DataChangeKind Kind, IReadOnlyList<DataOperation
     public IReadOnlyList<DataItem> Items => [.. Operations.Select(o => o.Item!)];
 }
 
+/// <summary>A collection's items at one version (<see cref="MeshNode.GetSnapshot"/>).</summary>
+public sealed record CollectionSnapshot(long Version, IReadOnlyList<DataEntry> Items);
+
 /// <summary>A read of a collection's data, answered by the collection's master.</summary>
 public enum DataQuery : byte
 {

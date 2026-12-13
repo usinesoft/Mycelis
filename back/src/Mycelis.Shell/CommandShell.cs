@@ -127,7 +127,7 @@ public sealed class CommandShell
         var words = Tokenize(line);
         if (words is null)
         {
-            await output.WriteLineAsync("Unbalanced double quote.");
+            await output.WriteLineAsync("Unbalanced quote.");
             return true;
         }
 
@@ -146,7 +146,7 @@ public sealed class CommandShell
         {
             return await command.Execute(words[1..], cancellationToken);
         }
-        catch (Exception ex) when (ex is MeshClientException or ArgumentException)
+        catch (Exception ex) when (ex is MeshClientException or ArgumentException or FormatException or IOException)
         {
             await output.WriteLineAsync($"error: {ex.Message}");
             return true;
@@ -469,21 +469,28 @@ public sealed class CommandShell
         _ => $"Unexpected status {status}.",
     };
 
-    /// <summary>Splits a command line on spaces; double quotes group words. Returns null on an unbalanced quote.</summary>
+    /// <summary>
+    /// Splits a command line on spaces. Double or single quotes group words; the other kind of quote is kept inside
+    /// (JSON: <c>'{"a": 1}'</c>). Returns null on an unbalanced quote.
+    /// </summary>
     internal static string[]? Tokenize(string line)
     {
         List<string> words = [];
         var current = new System.Text.StringBuilder();
-        var quoted = false;
+        char? quote = null;
         var inWord = false;
         foreach (var c in line)
         {
-            if (c == '"')
+            if (quote is null && c is '"' or '\'')
             {
-                quoted = !quoted;
+                quote = c;
                 inWord = true;
             }
-            else if (char.IsWhiteSpace(c) && !quoted)
+            else if (c == quote)
+            {
+                quote = null;
+            }
+            else if (char.IsWhiteSpace(c) && quote is null)
             {
                 if (inWord)
                 {
@@ -499,7 +506,7 @@ public sealed class CommandShell
             }
         }
 
-        if (quoted)
+        if (quote is not null)
         {
             return null;
         }

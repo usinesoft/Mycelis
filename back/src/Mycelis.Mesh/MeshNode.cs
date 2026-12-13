@@ -491,6 +491,9 @@ public sealed partial class MeshNode : IAsyncDisposable
     /// <summary>Adopts <paramref name="received"/> if it is newer than this node's metadata.</summary>
     private void AdoptMetadata(MeshMetadata received, NodeAddress source)
     {
+        // Whether adopted or not, the sender holds that version: its heartbeat may still say less.
+        health.NoteMetadataVersion(source, received.Version);
+
         lock (metadataSync)
         {
             if (received.Version <= Metadata.Version || !TrySaveMetadata(received))
@@ -1003,6 +1006,7 @@ public sealed partial class MeshNode : IAsyncDisposable
 
             connections.TryGetValue(remote, out previous);
             connections[remote] = connection;
+            health.OnNewConnection(remote);
             var isNewPeer = previous is null;
             connection.ReceiveTask = Task.Run(() => ReceiveLoopAsync(connection, isNewPeer), CancellationToken.None);
         }

@@ -89,6 +89,26 @@ public class HeartbeatMonitorTests
     }
 
     [Test]
+    public void A_connected_peer_version_never_goes_down_until_it_reconnects()
+    {
+        monitor.OnHeartbeat(Peer, 3, NodeRole.Controller);
+        monitor.NoteMetadataVersion(Peer, 5); // It pushed version 5 ...
+        monitor.OnHeartbeat(Peer, 4, NodeRole.Controller); // ... after building this heartbeat.
+        var afterLateHeartbeat = monitor.Get(Peer).MetadataVersion;
+        monitor.NoteMetadataVersion(NodeAddress.Parse("10.0.0.9:6100"), 9); // Unknown peer: ignored.
+
+        monitor.OnNewConnection(Peer); // It restarted, without its metadata.
+        monitor.OnHeartbeat(Peer, 0, NodeRole.HomeAlone);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(afterLateHeartbeat, Is.EqualTo(5));
+            Assert.That(monitor.Get(Peer).MetadataVersion, Is.Zero);
+            Assert.That(monitor.Get(NodeAddress.Parse("10.0.0.9:6100")).MetadataVersion, Is.Null);
+        }
+    }
+
+    [Test]
     public void First_heartbeat_activates_the_peer()
     {
         var activated = monitor.OnHeartbeat(Peer, 7, NodeRole.Slave);

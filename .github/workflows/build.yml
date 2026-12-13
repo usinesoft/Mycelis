@@ -89,6 +89,10 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet publish src/Mycelis.Cli/Mycelis.Cli.csproj @common -o "$env:GITHUB_WORKSPACE/out/mycelis-cli"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet publish src/Mycelis.Config.Server/Mycelis.Config.Server.csproj @common -o "$env:GITHUB_WORKSPACE/out/mycelis-config-server"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet publish src/Mycelis.Config.Cli/Mycelis.Config.Cli.csproj @common -o "$env:GITHUB_WORKSPACE/out/mycelis-config"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Package
         id: package
@@ -98,7 +102,7 @@ jobs:
           find . -type f \( -name '*.pdb' -o -name '*.dbg' \) -delete
           suffix="${{ steps.version.outputs.label }}-${{ matrix.rid }}"
           mkdir -p ../dist
-          for app in mycelis-server mycelis-cli; do
+          for app in mycelis-server mycelis-cli mycelis-config-server mycelis-config; do
             if [[ "${{ runner.os }}" == "Windows" ]]; then
               7z a -tzip "../dist/$app-$suffix.zip" "./$app/*" > /dev/null
             else

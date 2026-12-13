@@ -19,6 +19,7 @@ Local 3-node mesh, from the repo root (builds, starts nodes on TCP 6100-6102 / H
 
 ```powershell
 ./scripts/run-mesh.ps1
+./scripts/run-mesh.ps1 -Config   # same with the configuration store server (data in .mesh-data-config/)
 ```
 
 Or a single node by hand:
@@ -27,10 +28,17 @@ Or a single node by hand:
 dotnet run --project src/Mycelis -- --Urls=http://localhost:5101 --Mesh:Port=6101
 ```
 
-Console client (`mycelis-cli`), given one or more mesh TCP endpoints; it connects to the first available one. Commands: `help`, `mesh`, `start <rank>`, `stop <rank>`, `collections`, `add <name>`, `remove <name>`, `rename <name> <new-name>`, `change <collection> <key> <value>` (value stored as UTF-8 bytes), `changemany <collection> <key>=<value>...`, `feed <collection> [<key>=<value>...]` (replace the whole content), `delete <collection> <key>`, `get <collection> <key>`, `getall <collection>`, `exit`/`quit` (double quotes group words: `add "my orders"`). It reads stdin when stdin is redirected, e.g. `"mesh" | mycelis-cli ...`:
+Console client (`mycelis-cli`), given one or more mesh TCP endpoints; it connects to the first available one. Commands: `help`, `mesh`, `start <rank>`, `stop <rank>`, `collections`, `add <name>`, `remove <name>`, `rename <name> <new-name>`, `change <collection> <key> <value>` (value stored as UTF-8 bytes), `changemany <collection> <key>=<value>...`, `feed <collection> [<key>=<value>...]` (replace the whole content), `delete <collection> <key>`, `get <collection> <key>`, `getall <collection>`, `exit`/`quit` (double or single quotes group words: `add "my orders"`, `set app k '{"a": 1}'`; the other quote kind is kept inside). A `MeshClientException`, `ArgumentException`, `FormatException` or `IOException` from a command prints `error: ...` and the shell goes on. It reads stdin when stdin is redirected, e.g. `"mesh" | mycelis-cli ...`:
 
 ```bash
 dotnet run --project src/Mycelis.Cli -- localhost:6100 localhost:6101 localhost:6102
+```
+
+Configuration store client (`mycelis-config`): the same commands plus `import <collection> <file>` (creates the collection if needed), `export <collection> [<file>]`, `set <collection> <key> <json-or-text>` and `resolve <collection> [<key>]`. Its server is `mycelis-config-server` (same options as `Mycelis`):
+
+```bash
+dotnet run --project src/Mycelis.Config.Server -- --Urls=http://localhost:5101 --Mesh:Port=6101
+dotnet run --project src/Mycelis.Config.Cli -- localhost:6100 localhost:6101 localhost:6102
 ```
 
 Front end (from `front/`): `npm start` (ng serve, proxies `/api` to `localhost:5100` via `proxy.conf.json`), `npx ng test --watch=false` (Vitest).
@@ -68,10 +76,12 @@ Each level will be an independent project.
 
 - `back/` — .NET solution
   - `Mycelis.Mesh` — class library implementing Level 0 (the network mesh)
-  - `Mycelis` — the executable (web API host + TCP BackgroundService); serves the dashboard
+  - `Mycelis.Hosting` — the server host as a library: `MeshHost.RunAsync(args, MeshHostOptions { Product, StoreFactory })` (web API, `MeshService`, `ActiveMeshView`, monitoring API, dashboard files); every server executable is a one-line `Program.cs` over it
+  - `Mycelis` — the plain mesh server (`MeshHost.RunAsync(args)`); serves the dashboard
   - `Mycelis.Shell` — the console client's shell as a library (`CommandShell`, `Command`, `ShellHost.RunAsync(args, name, configure)`), reused by product clients
   - `Mycelis.Cli` — `mycelis-cli.exe`: `ShellHost.RunAsync` with the built-in commands only
-  - `tests/Mycelis.Mesh.Tests`, `tests/Mycelis.Cli.Tests`
+  - `Mycelis.Config` — the configuration store product (see below); `Mycelis.Config.Server` (`mycelis-config-server.exe`) and `Mycelis.Config.Cli` (`mycelis-config.exe`)
+  - `tests/Mycelis.Mesh.Tests`, `tests/Mycelis.Cli.Tests`, `tests/Mycelis.Config.Tests`
 - `front/` — Angular dashboard, built as part of the backend build and served as static files at `/`. The logo is `src/app/logo.ts` (drawn in `--brand`) with a tile version in `public/favicon.svg`; colour tokens live in `src/styles.css`
 
 ### AOT rules
@@ -145,6 +155,7 @@ These are not obvious from the spec above. Keep them unless the spec changes.
   - One transition per cycle, and a role change triggers an immediate heartbeat to Active peers.
   - Each cycle runs: send heartbeats → check for missed heartbeats → election step.
   - "Not in position" demotes a candidate as well as a controller.
+  - **A peer's known version never goes down** while its connection lasts (`HeartbeatMonitor.NoteMetadataVersion`, max-merge in `OnHeartbeat`); adopting metadata from a peer notes its version too, and a new connection (`OnNewConnection`) takes the next heartbeat as is (a restarted node may have less). Without this, a follower that adopted the controller's push but still held the controller's older heartbeat version saw itself ahead, followed itself and refused the next proposal (NoQuorum on the second change in a row).
 - **Metadata** (`MeshMetadata`, `CollectionChange`, `MeshNode.ExecuteCollectionChangeAsync`, `MetadataChanged`):
   - Immutable; `TryApply` returns a new instance with version + 1, or a status (AlreadyExists, NotFound, InvalidName) and no change. Names: trimmed, non-empty, no control characters, at most 256 UTF-8 bytes; collections keep creation order and a rename keeps the position.
   - The controller (`Role == Controller` and active) runs changes one at a time (`changeGate`): it sends the new metadata as a proposal (kind 14) to its active peers and commits it only when enough accept (kind 15, early exit) to make a majority with itself. Commit = install it here, then push the full metadata (kind 13) to its active peers. Otherwise nothing changes and the result is NoQuorum. A peer accepts a proposal only from the node it follows, only if newer than its metadata, and not if it accepted another node's proposal for that version within `ForwardTimeout` (it may still be committed). An accepted proposal is not applied: only the push commits it. So a controller cut off from the majority, which still sees itself controller until heartbeats time out, can not change anything. A node routes a change to the controller it sees (`Controller`), with the same id/ack mechanism as node commands (`RequestFromPeerAsync`, `pendingRequests`; acks carry the id first). No controller seen → NoController; no ack in `ForwardTimeout` → Unreachable; the target is no longer controller → NotController.
@@ -162,10 +173,10 @@ These are not obvious from the spec above. Keep them unless the spec changes.
   - Every save rewrites the whole collection file: fine for moderate collections.
   - **Restore** (`Start`): loads the metadata and the stores of its collections (a collection without a file starts empty at version 0), deletes files of collections no longer in it. No store is Ready: masters take over after the startup grace, replicas sync when their master becomes active. A rename saves under the new name and deletes the old file; a removal deletes the file (`CollectionState.Name`/`Removed`, under `Sync`, so a change in flight saves nothing stale).
   - Unreadable files throw `InvalidDataException` at start: the node does not start on corrupt state (delete the file to resync it from the peers).
-- **Hostname resolution** happens once, in `Program.cs` before the host is built, and prefers IPv4 so all nodes derive identical addresses and ranks.
+- **Hostname resolution** happens once, in `MeshHost.RunAsync` before the host is built, and prefers IPv4 so all nodes derive identical addresses and ranks.
 - **Ordering:** address family (IPv4 first), then address bytes numerically, then port (`NodeAddress.CompareTo`).
 - `MaxMessageSize` (default 16 MiB, kind byte included) guards against reading garbage sizes. Event handlers run on the receive loop, and exceptions they throw are logged and swallowed.
-- Dashboard build wiring: `Mycelis.csproj` targets `BuildFrontend` (incremental on `front/` sources) and `IncludeFrontend`, which copies `front/dist/mycelis-dashboard/browser/**` to `wwwroot/` in the output and publish folders. `Program.cs` sets content and web roots to `AppContext.BaseDirectory`.
+- Dashboard build wiring: `Mycelis.Hosting.csproj` targets `BuildFrontend` (incremental on `front/` sources) and `IncludeFrontend`, which copies `front/dist/mycelis-dashboard/browser/**` to `wwwroot/` in the output and publish folders of every executable that references it. `MeshHost` sets content and web roots to `AppContext.BaseDirectory`.
 - **Clients** (`MeshClient`, `IMeshClient`):
   - A client connects to a node's mesh TCP port with the handshake `MYCL`, and no address. The node serves it in `ClientLoopAsync`. Clients are not peers: no Joined event, no heartbeats, no part in the election. `MeshNode.ClientCount` counts them.
   - A request is a frame of a request kind; the answer is the matching response kind. A topology request has an empty body.
@@ -192,7 +203,17 @@ These are not obvious from the spec above. Keep them unless the spec changes.
 - **Product hooks** (`MeshProduct`, `ProductRequest`/`ProductReply`/`ProductResult`/`ProductStatus`, `MeshNode`'s `product` argument; a product is the layer above the abstract mesh, e.g. the configuration store):
   - `ValidateChange(node, collection, change)` runs on the master, after the store's own checks and before the Unchanged check, under `Writes` (one change of the collection at a time) but outside `Sync`; a non-null reason makes the change `Rejected` (status 9) with `DataChangeResult.Message` (carried on the wire after the address/version, cut to 4096 chars), and nothing changes. An exception rejects too. Replicas never validate.
   - `HandleRequestAsync(node, request, ct)` answers `MeshNode.RequestAsync` / `MeshClient.RequestAsync(collection, operation, body)`: routed to the master of the collection like a read (kinds 31-34, forward/ack with ids), needs `Ready` (`EnsureReadyAsync`), runs without the collection's locks. Body formats are the product's. Statuses: Done, UnknownCollection, NotMaster, Unreachable, TooLarge (answer over `MaxMessageSize`), UnknownOperation (also without a product), Failed (body = UTF-8 reason; an exception's message). `ProductResult.Version` = the collection's version on the master when handled.
-  - Hooks read data locally: `MeshNode.GetItems`/`GetEntry`/`GetItem`/`GetDataVersion` (latest for the master's own collection; other collections are this node's replicas, possibly behind).
+  - Hooks read data locally: `MeshNode.GetItems`/`GetEntry`/`GetItem`/`GetDataVersion`, or `GetSnapshot` (version and items read together) (latest for the master's own collection; other collections are this node's replicas, possibly behind).
   - The client learns the master from product answers too and sends the next request straight there.
 - **Per-node metadata on the dashboard:** `MeshNode.ReadAllContentAsync` reads every peer's own metadata and data status (version, item count per collection) over the peer connection (kinds 16/17, which a disabled or inactive peer also answers; the answer is read, never adopted). `/api/mesh` gives each node its version and `collections` with master, `dataVersion` and `itemCount` (null if it did not answer in 1 s), and the dashboard shows one card per node, marked "behind" below the highest version. An inactive node gets no pushes and stays behind until it is activated.
 - API: `GET /api/health`, `GET /api/mesh` (DTOs and `MonitoringJsonContext` in `MonitoringApi.cs`). The SPA fallback serves `index.html`.
+
+# Configuration store (`Mycelis.Config`)
+
+The first product: each collection is a JSON document (one per file in git), whose values can reference other collections.
+
+- **Items:** one item per top-level property: key = property name, value = the property's JSON in compact UTF-8, `Indexes[0]` = its position in the document. `ConfigDocument.Split` (root must be an object; duplicate names refused at every level; references checked) and `Join` (indented, in index order, then version, then key; items without an index last). Writers use relaxed escaping, so non-ASCII text stays readable.
+- **Import/export are raw:** `ConfigClient.ImportAsync` feeds the whole document (one new version, `Unchanged` if identical; on UnknownCollection it adds the collection and retries while the master takes it over), `ExportAsync` joins the items as is, references kept, no versions or markers. `SetAsync` puts one key, keeping its position (`ConfigDocument.ParseValue`: valid JSON as is, other text as a JSON string unless it looks like broken JSON: starts with `{` (but not `{{`), `[` or `"`).
+- **References** (`ReferencePath`, `ConfigTemplate`): `{{ collection.key.sub[0] }}` Jinja-style, `['name with spaces']` for any segment; a path needs at least a collection and a key. A string that is exactly one reference takes the referenced value with its type; otherwise each reference is interpolated as text (string as is, null as empty, anything else as compact JSON). References inside referenced values resolve too.
+- **Resolve on demand, on the server:** `ConfigProduct` handles the product operation `resolve` (body empty = whole document, else a key) on the collection's master, from local snapshots (`ConfigResolver`, one snapshot per collection, cycle detection). The answer is the resolved JSON plus the version of every collection used; any problem (missing collection/key/path, cycle) answers Failed with every error, one per line. Referenced collections are read from the master's replicas, which can be slightly behind.
+- **Validation:** `ConfigProduct.ValidateChange` rejects (status Rejected with `'key': reason`) a value that is not valid JSON, has duplicate names or bad references, or an item with more than one index.
