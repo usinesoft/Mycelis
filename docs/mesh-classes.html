@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mycelis mesh classes</title>
+<meta name="claude:search" content="A UML-style class diagram of the Mycelis mesh library: the mesh node, its peer connections, heartbeat monitor, metadata, collection stores and the client, with the host and CLI classes that use them. Boxes list key fields and methods; labelled arrows show ownership, use and inheritance. Below it, a reading order maps classes to source files.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{color-scheme:light dark;
+  --bg:light-dark(#ffffff,#111418);--ink:light-dark(#1b1f24,#e6e8eb);--muted:light-dark(#5b6470,#9aa3ad);
+  --surface:light-dark(#f5f6f8,#1d2126);--border:light-dark(#c9cfd6,#3a414a);
+  --brand:light-dark(#0f766e,#5eead4);--brandbg:light-dark(#e6f4f2,#0f2a28);
+  --data:light-dark(#9a6700,#d29922);--databg:light-dark(#fbf3e2,#2a2213);
+  --iface:light-dark(#8250df,#b083f0);--host:light-dark(#57606a,#8b949e);
+  --mono:ui-monospace,'Cascadia Mono',Consolas,monospace}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;overflow-x:clip}
+header,section{padding:28px max(3vw,16px) 8px;max-width:1640px;margin:auto}
+h1{font-size:clamp(28px,4vw,44px);line-height:1.05;margin:0 0 10px;color:var(--brand)}
+h2{font-size:22px;margin:28px 0 10px}
+p{max-width:72ch;margin:0 0 10px}
+.muted{color:var(--muted)}
+.scroll{overflow-x:auto;padding:0 max(3vw,16px) 12px;max-width:1700px;margin:auto}
+svg#d{display:block;width:100%;min-width:1180px;height:auto}
+.keys{display:flex;flex-wrap:wrap;gap:8px 22px;font-size:14px;color:var(--muted);margin:6px 0 0}
+.keys span{display:inline-flex;align-items:center;gap:8px}
+.read{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:14px;margin:0 0 40px;padding:0;list-style:none}
+.read li{background:var(--surface);border-radius:8px;padding:14px 16px}
+.read b{display:block;margin-bottom:4px}
+code{font:14px var(--mono);overflow-wrap:anywhere}
+.read p{font-size:15px;margin:4px 0 0}
+</style>
+</head>
+<body>
+<header>
+  <h1>Mycelis mesh classes</h1>
+  <p><code>MeshNode</code> is the hub. It owns one connection per peer, the heartbeat monitor, the current metadata and one store per collection. Clients and the dashboard reach it over TCP through <code>MeshClient</code>.</p>
+  <div class="keys">
+    <span><svg width="46" height="12" aria-hidden="true"><line x1="12" y1="6" x2="46" y2="6" stroke="currentColor"/><polygon points="0,6 6,2 12,6 6,10" fill="currentColor"/></svg>owns</span>
+    <span><svg width="46" height="12" aria-hidden="true"><line x1="0" y1="6" x2="44" y2="6" stroke="currentColor"/><polyline points="36,1 45,6 36,11" fill="none" stroke="currentColor"/></svg>uses</span>
+    <span><svg width="46" height="12" aria-hidden="true"><line x1="0" y1="6" x2="34" y2="6" stroke="currentColor" stroke-dasharray="4 3"/><polygon points="34,1 45,6 34,11" fill="var(--bg)" stroke="currentColor"/></svg>implements</span>
+    <span><svg width="46" height="12" aria-hidden="true"><line x1="0" y1="6" x2="34" y2="6" stroke="currentColor"/><polygon points="34,1 45,6 34,11" fill="var(--bg)" stroke="currentColor"/></svg>inherits</span>
+    <span>Fields and methods are the ones that matter for reading the code, not a full list.</span>
+  </div>
+</header>
+
+<div class="scroll">
+  <figure style="margin:0">
+    <svg id="d" role="img" aria-label="Class diagram: MeshNode owns MeshTopology, MeshMetadata, HeartbeatMonitor, a PeerConnection per peer and a CollectionState per collection, which owns a CollectionStore. MeshClient implements IMeshClient and talks to MeshNode over TCP."></svg>
+  </figure>
+</div>
+
+<section>
+  <h2>Where to start reading</h2>
+  <ul class="read">
+    <li><b>1. A node's life</b><code>MeshNode.cs</code><p><code>Start</code> opens the listener and three loops: accept, connect to higher ranks, heartbeat. Every peer frame goes through <code>ReceiveLoopAsync</code> → <code>Dispatch</code>, switched on <code>MessageKind</code>.</p></li>
+    <li><b>2. Health and election</b><code>HeartbeatMonitor.cs</code>, <code>ControllerElection.cs</code><p>Each cycle: send heartbeats, <code>Sweep</code> for missed ones, then <code>UpdateRole</code> asks <code>NextRole</code> with the quorum from <code>Quorum(n)</code>.</p></li>
+    <li><b>3. Metadata</b><code>MeshMetadata.cs</code>, <code>CollectionChange.cs</code><p>Immutable. <code>TryApply</code> and <code>Rebalance</code> return a new version; the controller proposes it, commits on a majority and pushes it.</p></li>
+    <li><b>4. Collection data</b><code>MeshNode.Data.cs</code>, <code>CollectionStore.cs</code><p>The master applies a change, replicates it and waits for one ack. Replicas check the lineage and catch up with <code>ChangesSince</code>. <code>TakeOverAsync</code> makes a new master Ready.</p></li>
+    <li><b>5. Wire formats</b><code>MessageFraming.cs</code>, <code>DataMessages.cs</code><p>A frame is a uint32 size, a kind byte and a body. Each <code>*Messages</code> class serializes and parses one family of kinds.</p></li>
+    <li><b>6. Clients</b><code>MeshClient.cs</code><p>Handshake <code>MYCL</code>, then one request frame and one response frame at a time. It moves to an active node when the one it is on reports itself disabled.</p></li>
+  </ul>
+</section>
+
+<script>
+{
+const C = {core:'var(--brand)', comp:'var(--ink)', data:'var(--data)', iface:'var(--iface)', host:'var(--host)'};
+// col: column index; partner: align top with that box.
+const B = [
+  // Host and clients
+  {id:'svc', col:0, g:'host', t:'MeshService', s:'BackgroundService · Mycelis', m:['ExecuteAsync() → mesh.RunAsync()']},
+  {id:'api', col:0, g:'host', t:'MonitoringApi', s:'static · Mycelis', m:['GET /api/health','GET /api/mesh']},
+  {id:'amv', col:0, g:'host', t:'ActiveMeshView', s:'Mycelis', f:['mesh: MeshNode'], m:['ReadAsync(): MeshTopologySnapshot?']},
+  {id:'cli', col:0, g:'host', t:'MeshClient', s:'Mycelis.Mesh', f:['nodes: NodeAddress[]','connection: TcpClient?','ConnectedNode: NodeAddress?'], m:['RequestAsync(kind, body, expected)','SwitchToActiveNodeAsync()']},
+  {id:'imc', col:0, g:'iface', t:'IMeshClient', s:'interface', m:['ConnectAsync()','GetTopologyAsync()','SendCommandAsync(command, rank)','GetMetadataAsync()','ChangeCollectionAsync(change)','ApplyAsync(collection, operations)','PutAsync · PutManyAsync · DeleteAsync','GetOneAsync · GetAllAsync']},
+  {id:'sh', col:0, g:'host', t:'CommandShell', s:'Mycelis.Cli', m:['ExecuteAsync(line)','RunAsync()']},
+
+  // Node
+  {id:'node', col:1, g:'core', t:'MeshNode', s:'partial · MeshNode.cs + MeshNode.Data.cs',
+    f:['Self: NodeAddress','topology: MeshTopology','inventory: INodeInventory','health: HeartbeatMonitor','connections: NodeAddress → PeerConnection','counters: NodeAddress → PeerCounters','metadata: MeshMetadata','role: NodeRole · leader: NodeAddress?','changeGate: SemaphoreSlim','pendingRequests: id → TaskCompletionSource','stores: name → CollectionState','storeFactory: name → CollectionStore'],
+    m:['Start() · RunAsync() · StopAsync()','Activate() · Deactivate()','SendAsync() · BroadcastAsync()','GetTopology() · GetStatus()','ExecuteCommandAsync(target, command)','ExecuteCollectionChangeAsync(change)','ApplyAsync(collection, operations)','PutAsync · PutManyAsync · DeleteAsync','GetOneAsync · GetAllAsync','ReadAllContentAsync(timeout)'],
+    p:['private: AcceptLoopAsync · ConnectLoopAsync','HeartbeatLoopAsync → UpdateRole','ReceiveLoopAsync → Dispatch(kind)','ClientLoopAsync (MYCL clients)','ProposeAsync → CommitAsync','RebalanceMastersAsync','ReconcileStores → TakeOverAsync','SyncAsync · OnDataReplicate']},
+
+  {id:'top', col:2, g:'comp', t:'MeshTopology', s:'immutable', f:['Self · SelfRank','Nodes (sorted by address)'], m:['RankOf(node)','OutgoingPeers · Peers']},
+  {id:'meta', col:2, g:'comp', t:'MeshMetadata', s:'immutable', f:['Version: long','Collections: string[]','masters: NodeAddress[]'], m:['MasterOf(name) · CollectionsOf(node)','TryApply(change, nodes, out updated)','Rebalance(nodes)','Serialize() · TryParse()']},
+  {id:'hb', col:2, g:'comp', t:'HeartbeatMonitor', f:['peers: NodeAddress → Entry'], m:['OnHeartbeat(peer, version, role, leader)','Sweep(): newly disabled','IsActive(peer) · Get(peer)']},
+  {id:'pc', col:2, g:'comp', t:'PeerConnection', s:'one per peer', f:['Remote: NodeAddress','Direction · Stream'], m:['SendAsync(kind, body)','Close()']},
+  {id:'inv', col:2, g:'iface', t:'INodeInventory', s:'interface', f:['Nodes'], m:['event Changed']},
+  {id:'el', col:2, g:'comp', t:'ControllerElection', s:'static', m:['Quorum(n) = n/2 + 1','InPosition(contenders)','NextRole(current, …)']},
+
+  {id:'ph', col:3, g:'comp', partner:'hb', t:'PeerHealth', s:'struct', f:['State: Active | Disabled','MetadataVersion · Role','Leader: NodeAddress?']},
+  {id:'cnt', col:3, g:'comp', partner:'pc', t:'PeerCounters', f:['messages · bytes sent/received','heartbeats sent/received'], m:['FramesSent(kind)']},
+  {id:'sni', col:3, g:'comp', partner:'inv', t:'StaticNodeInventory', s:'from config', m:['ResolveAsync(options)']},
+  {id:'opt', col:3, g:'comp', partner:'el', t:'MeshOptions', f:['Host · Port · Nodes','HeartbeatInterval','MissedHeartbeatsBeforeDisabled','ForwardTimeout · MaxMessageSize']},
+  {id:'hm', col:3, g:'comp', partner:'top', t:'HeartbeatMessage', s:'record', f:['Sender · MetadataVersion','Role · Leader']},
+
+  // Data
+  {id:'cs', col:1, g:'data', row:'data', t:'CollectionState', s:'nested in MeshNode · one per collection', f:['Store: CollectionStore','Lineage: LineageSegment[]','Ready: bool (master may serve)','Sync: Lock · Writes: SemaphoreSlim','Syncing · SyncAgain']},
+  {id:'st', col:2, g:'data', row:'data', t:'CollectionStore', s:'abstract', f:['Version: long','Count · Items · Entries'], m:['Apply(operations, version)','CatchUp(entries, version)','Load(entries, version)','ChangesSince(version)','Get(key) · GetEntry(key)','CanPut(item) · CanApply(op)','# SetCore(entry) · ClearCore()']},
+  {id:'mem', col:2, g:'data', row:'data2', t:'MemoryCollectionStore', s:'test store', f:['entries: key → DataEntry']},
+  {id:'de', col:3, g:'data', row:'data', t:'DataEntry', s:'record', f:['Key · Version','Item: DataItem? (null = deleted)']},
+  {id:'di', col:3, g:'data', row:'data+', t:'DataItem', s:'record', f:['Key: string?','Indexes: long[]','Value: byte[]']},
+  {id:'op', col:3, g:'data', row:'data+', t:'DataOperation', s:'Put(item) | Delete(key)', f:['Item? · DeletedKey?']},
+  {id:'ls', col:1, g:'data', row:'data2', t:'LineageSegment', s:'struct', f:['Master: NodeAddress','Start: long (first version)']},
+];
+
+const E = [
+  ['svc','r','node','l','uses','runs'],
+  ['api','r','node','l','uses','reads'],
+  ['amv','r','node','l','uses','peers'],
+  ['amv','b','cli','t','uses','reads peers'],
+  ['cli','r','node','l','dash','TCP (MYCL)'],
+  ['cli','b','imc','t','impl',''],
+  ['sh','t','imc','b','uses','calls'],
+  ['node','r','top','l','owns',''],
+  ['node','r','meta','l','owns','current'],
+  ['node','r','hb','l','owns',''],
+  ['node','r','pc','l','owns','0..n'],
+  ['node','r','inv','l','uses','Changed'],
+  ['node','r','el','l','uses','each cycle'],
+  ['hb','r','ph','l','owns','per peer'],
+  ['pc','r','cnt','l','uses','counts into'],
+  ['sni','l','inv','r','impl',''],
+  ['hb','r','hm','l','uses','parsed'],
+  ['node','b','cs','t','owns','per collection'],
+  ['cs','r','st','l','owns',''],
+  ['mem','t','st','b','inh',''],
+  ['st','r','de','l','owns','holds'],
+  ['de','b','di','t','uses',''],
+  ['cs','b','ls','t','owns',''],
+];
+
+const W = 7.6, LH = 16, HEAD = 26, SUB = 15, PAD = 8, GAP = 22, COLGAP = 112, X0 = 16, Y0 = 16;
+const svg = document.getElementById('d');
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+// Sizes
+for (const b of B) {
+  const lines = [b.t, ...(b.f||[]), ...(b.m||[]), ...(b.p||[])];
+  b.w = Math.max(...lines.map(l => l.length)) * W + 2*PAD;
+  if (b.s) b.w = Math.max(b.w, b.s.length * 6.6 + 2*PAD);
+  const sec = [b.f, b.m, b.p].filter(a => a && a.length);
+  b.h = HEAD + (b.s ? SUB : 0) + sec.reduce((h, a) => h + PAD + a.length*LH, 0) + (sec.length ? PAD : 0);
+}
+// Columns
+const cols = [];
+for (const b of B) cols[b.col] = Math.max(cols[b.col] || 0, b.w);
+const cx = []; let x = X0;
+cols.forEach((w, i) => { cx[i] = x; x += w + COLGAP; });
+for (const b of B) { b.x = cx[b.col]; b.w = cols[b.col]; }
+const byId = Object.fromEntries(B.map(b => [b.id, b]));
+
+// Top area: stack each column, partners align
+const bottom = [];
+for (const b of B.filter(b => !b.row)) {
+  if (b.partner) { b.y = byId[b.partner].y; }
+  else { b.y = bottom[b.col] ?? Y0; }
+  bottom[b.col] = Math.max(bottom[b.col] ?? Y0, b.y + b.h + GAP);
+}
+// Partners may overlap one another in column 3: push down
+const c3 = B.filter(b => !b.row && b.col === 3).sort((a, z) => a.y - z.y);
+for (let i = 1; i < c3.length; i++) c3[i].y = Math.max(c3[i].y, c3[i-1].y + c3[i-1].h + GAP);
+// Data area
+const dataTop = Math.max(...B.filter(b => !b.row).map(b => b.y + b.h)) + 70;
+const rowBottom = {};
+for (const b of B.filter(b => b.row)) {
+  if (b.row === 'data') b.y = dataTop;
+  else {
+    const above = B.filter(o => o.row && o !== b && o.col === b.col && o.y !== undefined);
+    b.y = Math.max(...above.map(o => o.y + o.h)) + GAP + (b.row === 'data2' ? 18 : 0);
+  }
+}
+const H = Math.max(...B.map(b => b.y + b.h)) + 120;
+const Wd = cx[3] + cols[3] + X0;
+
+// Wire helpers band
+const wire = ['MessageFraming · MessageKind 0–30','Handshake · MYC0 / MYCL','WireFormat · addresses','HeartbeatMessage','CollectionChangeMessages','NodeCommandMessages','DataMessages','MeshTopologySnapshot'];
+const wireY = H - 70;
+
+let out = `<defs>
+<marker id="own" viewBox="0 0 14 8" refX="14" refY="4" markerWidth="14" markerHeight="8" orient="auto-start-reverse"><polygon points="0,4 7,0 14,4 7,8" fill="currentColor"/></marker>
+<marker id="arr" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" orient="auto"><polyline points="0,0 10,5 0,10" fill="none" stroke="currentColor" stroke-width="1.3"/></marker>
+<marker id="tri" viewBox="0 0 12 12" refX="12" refY="6" markerWidth="12" markerHeight="12" orient="auto"><polygon points="0,0 12,6 0,12" fill="var(--bg)" stroke="currentColor" stroke-width="1.2"/></marker>
+</defs>`;
+
+// Group regions
+const groups = [
+  {ids:['svc','api','amv','cli','imc','sh'], label:'Host and clients · Mycelis, Mycelis.Cli, MeshClient', c:'var(--host)'},
+  {ids:['node','top','meta','hb','pc','inv','el','ph','cnt','sni','opt','hm'], label:'Node · Mycelis.Mesh', c:'var(--brand)'},
+  {ids:['cs','st','mem','de','di','op','ls'], label:'Collection data', c:'var(--data)'},
+];
+for (const g of groups) {
+  const bs = g.ids.map(i => byId[i]);
+  const x1 = Math.min(...bs.map(b => b.x)) - 8, y1 = Math.min(...bs.map(b => b.y)) - 8;
+  const x2 = Math.max(...bs.map(b => b.x + b.w)) + 8, y2 = Math.max(...bs.map(b => b.y + b.h)) + 8;
+  out += `<rect x="${x1}" y="${y1}" width="${x2-x1}" height="${y2-y1}" rx="10" fill="none" stroke="${g.c}" stroke-opacity=".35" stroke-dasharray="2 4"/>`;
+  out += `<text x="${x2-6}" y="${y2+16}" text-anchor="end" font-size="12" fill="${g.c}">${esc(g.label)}</text>`;
+}
+// Host group overlaps node group vertically? fine: separated by columns.
+
+// Edges
+const clamp = (v, a, z) => Math.max(a, Math.min(z, v));
+const mid = b => ({x: b.x + b.w/2, y: b.y + b.h/2});
+const used = {};
+function route(a, as, b, bs) {
+  let p;
+  if ((as === 'r' || as === 'l') && (bs === 'r' || bs === 'l')) {
+    const x1 = as === 'r' ? a.x + a.w : a.x, x2 = bs === 'l' ? b.x : b.x + b.w;
+    let y1 = clamp(mid(b).y, a.y + 18, a.y + a.h - 12);
+    if (y1 !== mid(b).y) {
+      // Several routes leave the same corner: spread them.
+      const k = 'y' + a.id + as;
+      used[k] = (used[k] || 0) + 1;
+      y1 -= (used[k] - 1) * 12;
+    }
+    let y2 = clamp(y1, b.y + 18, b.y + b.h - 12);
+    if (Math.abs(y1 - y2) < 1) return [[x1, y1], [x2, y1]];
+    const key = 'v' + Math.round(x1);
+    used[key] = (used[key] || 0) + 1;
+    const xm = x1 + (as === 'r' ? 1 : -1) * (14 + (used[key] - 1) * 9);
+    return [[x1, y1], [xm, y1], [xm, y2], [x2, y2]];
+  }
+  const y1 = as === 'b' ? a.y + a.h : a.y, y2 = bs === 't' ? b.y : b.y + b.h;
+  let x1 = clamp(mid(b).x, a.x + 20, a.x + a.w - 20);
+  let x2 = clamp(x1, b.x + 20, b.x + b.w - 20);
+  if (Math.abs(x1 - x2) < 1) return [[x1, y1], [x1, y2]];
+  const ym = (y1 + y2)/2;
+  return [[x1, y1], [x1, ym], [x2, ym], [x2, y2]];
+}
+for (const [f, fs, t, ts, kind, label] of E) {
+  const pts = route(byId[f], fs, byId[t], ts);
+  const attr = {owns:'marker-start="url(#own)" marker-end="url(#arr)"', uses:'marker-end="url(#arr)"', dash:'marker-end="url(#arr)" stroke-dasharray="6 4"', impl:'marker-end="url(#tri)" stroke-dasharray="5 4"', inh:'marker-end="url(#tri)"', none:'stroke-dasharray="1 4"'}[kind];
+  const col = byId[f].g === 'host' && kind === 'dash' ? 'var(--brand)' : 'currentColor';
+  out += `<polyline points="${pts.map(p => p.join(',')).join(' ')}" fill="none" stroke="${col}" stroke-width="1.2" ${attr} style="color:var(--ink)"/>`;
+  if (label) {
+    let best = 0, bi = 0;
+    for (let i = 0; i < pts.length - 1; i++) { const d = Math.hypot(pts[i+1][0]-pts[i][0], pts[i+1][1]-pts[i][1]); if (d > best) { best = d; bi = i; } }
+    // Side-to-side routes: label the segment that enters the target, where it can not be confused.
+    const last = pts.length - 2;
+    if (pts.length > 2 && Math.abs(pts[last+1][1] - pts[last][1]) < 1 && Math.abs(pts[last+1][0] - pts[last][0]) > label.length * 6.4) bi = last;
+    const [p, q] = [pts[bi], pts[bi+1]];
+    const horiz = Math.abs(q[1] - p[1]) < 1;
+    const lx = (p[0] + q[0])/2 + (horiz ? 0 : 6), ly = (p[1] + q[1])/2 + (horiz ? -5 : 4);
+    out += `<text x="${lx}" y="${ly}" font-size="11.5" text-anchor="${horiz ? 'middle' : 'start'}" fill="var(--muted)" stroke="var(--bg)" stroke-width="4" paint-order="stroke">${esc(label)}</text>`;
+  }
+}
+
+// Boxes
+for (const b of B) {
+  const c = C[b.g];
+  const head = HEAD + (b.s ? SUB : 0);
+  const bg = b.g === 'core' ? 'var(--brandbg)' : b.g === 'data' ? 'var(--databg)' : 'var(--surface)';
+  out += `<g><rect x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx="6" fill="${bg}" stroke="${c}" stroke-width="${b.g === 'core' ? 2 : 1.2}"/>`;
+  out += `<text x="${b.x + b.w/2}" y="${b.y + 18}" text-anchor="middle" font-size="${b.g === 'core' ? 16 : 14}" font-weight="700" fill="${c}" ${b.g === 'iface' ? 'font-style="italic"' : ''}>${esc(b.t)}</text>`;
+  if (b.s) out += `<text x="${b.x + b.w/2}" y="${b.y + 33}" text-anchor="middle" font-size="11.5" fill="var(--muted)">«${esc(b.s)}»</text>`;
+  let y = b.y + head;
+  for (const sec of [b.f, b.m, b.p]) {
+    if (!sec || !sec.length) continue;
+    out += `<line x1="${b.x}" x2="${b.x + b.w}" y1="${y}" y2="${y}" stroke="${c}" stroke-opacity=".45"/>`;
+    y += PAD;
+    for (const line of sec) {
+      y += LH;
+      out += `<text x="${b.x + PAD}" y="${y - 4}" font-family="var(--mono)" font-size="12.5" fill="var(--ink)">${esc(line)}</text>`;
+    }
+  }
+  out += `</g>`;
+}
+
+// Wire band
+out += `<text x="${X0}" y="${wireY - 12}" font-size="13" font-weight="700" fill="var(--muted)">Wire formats (static, used by MeshNode and MeshClient to build and parse every frame)</text>`;
+let wx = X0, wy = wireY;
+for (const w of wire) {
+  const ww = w.length * W + 2*PAD;
+  if (wx + ww > Wd - X0) { wx = X0; wy += 36; }
+  out += `<rect x="${wx}" y="${wy}" width="${ww}" height="28" rx="14" fill="var(--surface)" stroke="var(--border)"/><text x="${wx + PAD}" y="${wy + 18}" font-family="var(--mono)" font-size="12.5" fill="var(--ink)">${esc(w)}</text>`;
+  wx += ww + 10;
+}
+
+svg.setAttribute('viewBox', `0 0 ${Wd} ${wy + 40}`);
+svg.style.color = 'var(--ink)';
+svg.innerHTML = out;
+}
+</script>
+</body>
+</html>
