@@ -9,17 +9,48 @@ internal sealed class TestMesh : IAsyncDisposable
 {
     private readonly Dictionary<MeshNode, Channel<MessageReceivedEventArgs>> inboxes = [];
 
-    private TestMesh(IReadOnlyList<NodeAddress> addresses)
-    {
-        var inventory = new StaticNodeInventory(addresses);
-        Nodes = [.. inventory.Nodes.Select(a => new MeshNode(a, inventory, Options))];
+    private readonly StaticNodeInventory inventory;
+    private readonly MeshNode[] nodes;
 
-        foreach (var node in Nodes)
-        {
-            var inbox = Channel.CreateUnbounded<MessageReceivedEventArgs>();
-            node.MessageReceived += (_, e) => inbox.Writer.TryWrite(e);
-            inboxes[node] = inbox;
-        }
+    private TestMesh(IReadOnlyList<NodeAddress> addresses, string? storageRoot)
+    {
+        inventory = new StaticNodeInventory(addresses);
+        StorageRoot = storageRoot;
+        nodes = [.. inventory.Nodes.Select(CreateNode)];
+    }
+
+    /// <summary>With storage: the directory under which each node keeps its files (one folder per port).</summary>
+    public string? StorageRoot { get; }
+
+    private MeshNode CreateNode(NodeAddress address)
+    {
+        var storage = StorageRoot is null ? null : new JsonFileMeshStorage(Path.Combine(StorageRoot, address.Port.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        var node = new MeshNode(address, inventory, Options, storage: storage);
+        var inbox = Channel.CreateUnbounded<MessageReceivedEventArgs>();
+        node.MessageReceived += (_, e) => inbox.Writer.TryWrite(e);
+        inboxes[node] = inbox;
+        return node;
+    }
+
+    /// <summary>Stops the node of rank <paramref name="rank"/> and starts a new process-like instance on the same address and storage.</summary>
+    public async Task RestartAsync(int rank)
+    {
+        await StopAsync(rank);
+        StartAgain(rank);
+    }
+
+    /// <summary>Stops the node of rank <paramref name="rank"/> (see <see cref="StartAgain"/>).</summary>
+    public async Task StopAsync(int rank)
+    {
+        await nodes[rank].DisposeAsync();
+        inboxes.Remove(nodes[rank]);
+    }
+
+    /// <summary>Replaces the stopped node of rank <paramref name="rank"/> by a new instance (same address and storage), started.</summary>
+    public void StartAgain(int rank)
+    {
+        nodes[rank] = CreateNode(nodes[rank].Self);
+        nodes[rank].Start();
     }
 
     public static MeshOptions Options { get; } = new()
@@ -33,12 +64,13 @@ internal sealed class TestMesh : IAsyncDisposable
     };
 
     /// <summary>Nodes in rank order: <c>Nodes[i].Rank == i</c>.</summary>
-    public IReadOnlyList<MeshNode> Nodes { get; }
+    public IReadOnlyList<MeshNode> Nodes => nodes;
 
     public MeshNode this[int rank] => Nodes[rank];
 
-    public static TestMesh Create(int count) =>
-        new([.. FreeLoopbackPorts(count).Select(port => new NodeAddress(IPAddress.Loopback, port))]);
+    /// <param name="storageRoot">If given, every node saves its state under it (see <see cref="StorageRoot"/>).</param>
+    public static TestMesh Create(int count, string? storageRoot = null) =>
+        new([.. FreeLoopbackPorts(count).Select(port => new NodeAddress(IPAddress.Loopback, port))], storageRoot);
 
     public void StartAll()
     {
@@ -105,6 +137,17 @@ internal sealed class TestMesh : IAsyncDisposable
         foreach (var node in Nodes)
         {
             await node.DisposeAsync();
+        }
+
+        if (StorageRoot is not null)
+        {
+            try
+            {
+                Directory.Delete(StorageRoot, recursive: true);
+            }
+            catch (IOException)
+            {
+            }
         }
     }
 

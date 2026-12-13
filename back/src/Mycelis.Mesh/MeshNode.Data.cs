@@ -25,6 +25,7 @@ namespace Mycelis.Mesh;
 public sealed partial class MeshNode
 {
     private readonly Func<string, CollectionStore> storeFactory;
+    private readonly MeshStorage? storage;
     private readonly ConcurrentDictionary<string, CollectionState> stores = new(StringComparer.Ordinal);
     private readonly Lock storesSync = new();
 
@@ -34,11 +35,17 @@ public sealed partial class MeshNode
     // The metadata the stores were last reconciled with (under storesSync).
     private MeshMetadata reconciled = MeshMetadata.Initial;
 
-    private sealed class CollectionState(CollectionStore store, LineageSegment[] lineage)
+    private sealed class CollectionState(string name, CollectionStore store, LineageSegment[] lineage)
     {
+        /// <summary>The collection's current name (a rename moves the state), under <see cref="Sync"/>.</summary>
+        public string Name { get; set; } = name;
+
+        /// <summary>The collection was removed: nothing is saved for it any more (under <see cref="Sync"/>).</summary>
+        public bool Removed { get; set; }
+
         public CollectionStore Store { get; } = store;
 
-        /// <summary>Guards <see cref="Store"/> and <see cref="Lineage"/>.</summary>
+        /// <summary>Guards <see cref="Store"/>, <see cref="Lineage"/> and the saved copy.</summary>
         public Lock Sync { get; } = new();
 
         /// <summary>Master side: one change, read or take-over at a time, so changes reach every peer in version order.</summary>
@@ -223,16 +230,26 @@ public sealed partial class MeshNode
                 return new DataChangeResult(DataChangeStatus.TooLarge, current, Self);
             }
 
+            bool saved;
             if (change.Kind == DataChangeKind.Feed)
             {
-                Feed(state, change.Items, version);
+                saved = Feed(state, change.Items, version);
             }
             else
             {
                 lock (state.Sync)
                 {
-                    state.Store.Apply(change.Operations, version);
+                    saved = TrySave(state, version, state.Store.BaseVersion, lineage, () => Merged(state.Store, AsEntries(change.Operations, version)));
+                    if (saved)
+                    {
+                        state.Store.Apply(change.Operations, version);
+                    }
                 }
+            }
+
+            if (!saved)
+            {
+                return new DataChangeResult(DataChangeStatus.StorageFailed, current, Self);
             }
 
             logger.LogDebug("{Collection} v{Version}: {Kind} of {Count} operation(s)", collection, version, change.Kind, change.Operations.Count);
@@ -251,10 +268,10 @@ public sealed partial class MeshNode
     }
 
     /// <summary>
-    /// Builds the new content aside, without the store's lock (reads of the current content go on), then switches to it
-    /// under the lock. Nothing changes if building fails.
+    /// Builds the new content aside, without the store's lock (reads of the current content go on), then saves it and
+    /// switches to it under the lock. Nothing changes if building or saving fails (returns false for the latter).
     /// </summary>
-    private static void Feed(CollectionState state, IReadOnlyList<DataItem> items, long version)
+    private bool Feed(CollectionState state, IReadOnlyList<DataItem> items, long version)
     {
         CollectionFeed feed;
         lock (state.Sync)
@@ -271,9 +288,141 @@ public sealed partial class MeshNode
 
             lock (state.Sync)
             {
+                if (!TrySave(state, version, version, state.Lineage, () => Fed(items, version)))
+                {
+                    return false;
+                }
+
                 feed.Commit();
             }
         }
+
+        return true;
+    }
+
+    // ---- Storage ----
+
+    /// <summary>
+    /// Saves the state the collection will have after a change, before the change is made in memory (under the
+    /// state's lock): what a node confirms or replicates is on its disk. Returns false if it could not be saved; the
+    /// change must then not be made.
+    /// </summary>
+    private bool TrySave(CollectionState state, long version, long baseVersion, LineageSegment[] lineage, Func<IReadOnlyList<DataEntry>> entries)
+    {
+        if (storage is null || state.Removed)
+        {
+            return true;
+        }
+
+        try
+        {
+            storage.SaveCollection(new StoredCollection(state.Name, version, baseVersion, lineage, entries()));
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            logger.LogError(e, "{Collection}: could not save v{Version}", state.Name, version);
+            return false;
+        }
+    }
+
+    private bool TrySaveMetadata(MeshMetadata saved)
+    {
+        if (storage is null)
+        {
+            return true;
+        }
+
+        try
+        {
+            storage.SaveMetadata(saved);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            logger.LogError(e, "Could not save metadata v{Version}", saved.Version);
+            return false;
+        }
+    }
+
+    private void TryDeleteSaved(string collection)
+    {
+        try
+        {
+            storage?.DeleteCollection(collection);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            logger.LogError(e, "{Collection}: could not delete its saved copy", collection);
+        }
+    }
+
+    /// <summary>Every entry of <paramref name="store"/> with <paramref name="changed"/> stored over them.</summary>
+    /// <param name="keepNewer">As <see cref="CollectionStore.CatchUp"/>: an entry older than the stored one is skipped.</param>
+    private static IReadOnlyList<DataEntry> Merged(CollectionStore store, IEnumerable<DataEntry> changed, bool keepNewer = false)
+    {
+        var all = store.Entries.ToDictionary(e => e.Key, StringComparer.Ordinal);
+        foreach (var entry in changed)
+        {
+            if (!keepNewer || !all.TryGetValue(entry.Key, out var current) || current.Version <= entry.Version)
+            {
+                all[entry.Key] = entry;
+            }
+        }
+
+        return [.. all.Values];
+    }
+
+    private static IEnumerable<DataEntry> AsEntries(IReadOnlyList<DataOperation> operations, long version) =>
+        operations.Select(o => new DataEntry(o.Key!, version, o.Item));
+
+    private static IReadOnlyList<DataEntry> Fed(IReadOnlyList<DataItem> items, long version) =>
+        [.. items.Select(i => new DataEntry(i.Key!, version, i))];
+
+    /// <summary>
+    /// At <see cref="Start"/>: reloads the saved metadata and collections. No store is Ready: a master takes over again,
+    /// a replica catches up from its master, as after a reactivation. Saved collections the metadata no longer has are
+    /// deleted.
+    /// </summary>
+    private void Restore()
+    {
+        if (storage is null)
+        {
+            return;
+        }
+
+        var saved = storage.LoadMetadata() ?? MeshMetadata.Initial;
+        Dictionary<string, StoredCollection> collections = new(StringComparer.Ordinal);
+        foreach (var collection in storage.LoadCollections())
+        {
+            collections[collection.Name] = collection;
+        }
+
+        lock (storesSync)
+        {
+            foreach (var name in saved.Collections)
+            {
+                var store = storeFactory(name);
+                LineageSegment[] lineage = [];
+                if (collections.Remove(name, out var collection))
+                {
+                    store.Load(collection.Entries, collection.Version, collection.BaseVersion);
+                    lineage = [.. collection.Lineage];
+                }
+
+                stores[name] = new CollectionState(name, store, lineage);
+            }
+
+            reconciled = saved;
+        }
+
+        foreach (var orphan in collections.Keys)
+        {
+            TryDeleteSaved(orphan);
+        }
+
+        Volatile.Write(ref metadata, saved);
+        logger.LogInformation("Restored metadata v{Version} and {Count} collection(s)", saved.Version, saved.Collections.Count);
     }
 
     /// <summary>
@@ -376,6 +525,7 @@ public sealed partial class MeshNode
         }
 
         var applied = false;
+        var saveFailed = false;
         if (IsActive && Metadata.MasterOf(collection) == connection.Remote && stores.TryGetValue(collection, out var state))
         {
             lock (state.Sync)
@@ -383,22 +533,31 @@ public sealed partial class MeshNode
                 var local = state.Store.Version;
                 if (change.Kind == DataChangeKind.Feed && version > local && state.Store.CanFeed(change.Items))
                 {
-                    using var feed = state.Store.BeginFeed(version);
-                    foreach (var item in change.Items)
+                    saveFailed = !TrySave(state, version, version, [.. lineage], () => Fed(change.Items, version));
+                    if (!saveFailed)
                     {
-                        feed.Add(item);
-                    }
+                        using var feed = state.Store.BeginFeed(version);
+                        foreach (var item in change.Items)
+                        {
+                            feed.Add(item);
+                        }
 
-                    feed.Commit();
-                    state.Lineage = [.. lineage];
-                    applied = true;
+                        feed.Commit();
+                        state.Lineage = [.. lineage];
+                        applied = true;
+                    }
                 }
                 else if (change.Kind == DataChangeKind.Apply && version == local + 1 && IsPrefix(state.Lineage, local, lineage, version)
                     && change.Operations.All(state.Store.CanApply))
                 {
-                    state.Store.Apply(change.Operations, version);
-                    state.Lineage = [.. lineage];
-                    applied = true;
+                    saveFailed = !TrySave(
+                        state, version, state.Store.BaseVersion, [.. lineage], () => Merged(state.Store, AsEntries(change.Operations, version)));
+                    if (!saveFailed)
+                    {
+                        state.Store.Apply(change.Operations, version);
+                        state.Lineage = [.. lineage];
+                        applied = true;
+                    }
                 }
                 else if (version <= local && IsPrefix(lineage, version, state.Lineage, local))
                 {
@@ -406,7 +565,7 @@ public sealed partial class MeshNode
                 }
             }
 
-            if (!applied)
+            if (!applied && !saveFailed)
             {
                 _ = SyncAsync(state, collection, connection);
             }
@@ -587,12 +746,22 @@ public sealed partial class MeshNode
 
             if (kind == SnapshotKind.Changes && version >= state.Store.Version && IsPrefix(state.Lineage, state.Store.Version, theirs, version))
             {
+                if (!TrySave(state, version, state.Store.BaseVersion, [.. theirs], () => Merged(state.Store, entries, keepNewer: true)))
+                {
+                    return false;
+                }
+
                 state.Store.CatchUp(entries, version);
                 state.Lineage = [.. theirs];
                 logger.LogInformation("{Collection}: caught up to v{Version} with {Count} entries from {Remote}", collection, version, entries.Count, connection.Remote);
             }
             else if (kind == SnapshotKind.Full && (version > state.Store.Version || !state.Lineage.SequenceEqual(theirs)))
             {
+                if (!TrySave(state, version, baseVersion, [.. theirs], () => entries))
+                {
+                    return false;
+                }
+
                 state.Store.Load(entries, version, baseVersion);
                 state.Lineage = [.. theirs];
                 logger.LogInformation("{Collection}: loaded v{Version} ({Count} entries) from {Remote}", collection, version, entries.Count, connection.Remote);
@@ -709,6 +878,16 @@ public sealed partial class MeshNode
                 && previous.Collections.ToList().IndexOf(removed[0]) == current.Collections.ToList().IndexOf(added[0])
                 && stores.TryRemove(removed[0], out var renamed))
             {
+                lock (renamed.Sync)
+                {
+                    renamed.Name = added[0];
+                    if (storage is not null
+                        && TrySave(renamed, renamed.Store.Version, renamed.Store.BaseVersion, renamed.Lineage, () => renamed.Store.Entries))
+                    {
+                        TryDeleteSaved(removed[0]);
+                    }
+                }
+
                 stores[added[0]] = renamed;
                 removed.Clear();
                 added.Clear();
@@ -716,7 +895,14 @@ public sealed partial class MeshNode
 
             foreach (var name in removed)
             {
-                stores.TryRemove(name, out _);
+                if (stores.TryRemove(name, out var dropped))
+                {
+                    lock (dropped.Sync)
+                    {
+                        dropped.Removed = true;
+                        TryDeleteSaved(name);
+                    }
+                }
             }
 
             foreach (var name in current.Collections)
@@ -727,7 +913,7 @@ public sealed partial class MeshNode
                     // Added by this very metadata step: the collection is new and empty at version 0 everywhere, so the
                     // master is ready and the replicas follow it at once. Otherwise it may already hold data: catch up.
                     var isNew = oneStep && added.Contains(name);
-                    state = new CollectionState(storeFactory(name), isNew ? [new LineageSegment(master, 1)] : []) { Ready = isNew && master == Self };
+                    state = new CollectionState(name, storeFactory(name), isNew ? [new LineageSegment(master, 1)] : []) { Ready = isNew && master == Self };
                     stores[name] = state;
                     if (!isNew)
                     {
@@ -810,7 +996,8 @@ public sealed partial class MeshNode
     /// </summary>
     private async Task TakeOverAsync(string collection, bool wait = false, CancellationToken cancellationToken = default)
     {
-        if (!stores.TryGetValue(collection, out var state) || state.Ready)
+        // Right after start, peers not heard from yet may hold newer data: wait for them (or the grace to end).
+        if (!stores.TryGetValue(collection, out var state) || state.Ready || StartingUp)
         {
             return;
         }
@@ -868,12 +1055,22 @@ public sealed partial class MeshNode
                 version = state.Store.Version;
                 if (state.Lineage.Length == 0 || state.Lineage[^1].Master != Self)
                 {
-                    state.Lineage = [.. state.Lineage, new LineageSegment(Self, version + 1)];
+                    LineageSegment[] lineage = [.. state.Lineage, new LineageSegment(Self, version + 1)];
+                    if (!TrySave(state, version, state.Store.BaseVersion, lineage, () => state.Store.Entries))
+                    {
+                        return;
+                    }
+
+                    state.Lineage = lineage;
                 }
             }
 
             state.Ready = true;
             logger.LogInformation("Now master of {Collection} at v{Version}", collection, version);
+
+            // Replicas that are behind, or whose data came from another master, catch up now rather than at the next change.
+            var notice = DataMessages.SerializeNotice(collection, version);
+            await Task.WhenAll(peers.Select(peer => SendQuietlyAsync(peer, MessageKind.DataVersionNotice, notice))).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

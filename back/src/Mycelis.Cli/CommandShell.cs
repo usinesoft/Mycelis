@@ -274,6 +274,7 @@ internal sealed class CommandShell
             CollectionChangeStatus.Unreachable => $"The controller {result.Controller} did not answer.",
             CollectionChangeStatus.NotController => $"{result.Controller?.ToString() ?? "That node"} is no longer the controller; try again.",
             CollectionChangeStatus.NoQuorum => $"The controller {result.Controller} could not reach a majority of the nodes; nothing was changed.",
+            CollectionChangeStatus.StorageFailed => "The controller could not save the metadata to disk; nothing was changed.",
             _ => $"Unexpected status {result.Status}.",
         });
         return true;
@@ -438,6 +439,7 @@ internal sealed class CommandShell
         DataChangeStatus.Unreachable => $"The master {master} of '{collection}' did not answer.",
         DataChangeStatus.TooLarge => $"Too large for one message (MaxMessageSize).",
         DataChangeStatus.NotReplicated => $"The master {master} applied the change to '{collection}', but no other node confirmed it: it is lost if the master fails now.",
+        DataChangeStatus.StorageFailed => $"The master {master} could not save the change to '{collection}' to disk; nothing was changed.",
         _ => $"Unexpected status {status}.",
     };
 

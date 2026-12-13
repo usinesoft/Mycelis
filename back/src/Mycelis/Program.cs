@@ -17,11 +17,13 @@ var inventory = await StaticNodeInventory.ResolveAsync(meshOptions.Nodes);
 
 builder.Services.AddSingleton(meshOptions);
 builder.Services.AddSingleton<INodeInventory>(inventory);
+var dataDirectory = meshOptions.NodeDataDirectory(self, AppContext.BaseDirectory);
 builder.Services.AddSingleton(sp => new MeshNode(
     self,
     sp.GetRequiredService<INodeInventory>(),
     meshOptions,
-    sp.GetRequiredService<ILogger<MeshNode>>()));
+    sp.GetRequiredService<ILogger<MeshNode>>(),
+    storage: dataDirectory is null ? null : new JsonFileMeshStorage(dataDirectory)));
 builder.Services.AddSingleton<ActiveMeshView>();
 builder.Services.AddHostedService<MeshService>();
 

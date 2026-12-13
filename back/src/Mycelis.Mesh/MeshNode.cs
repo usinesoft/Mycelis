@@ -78,7 +78,8 @@ public sealed partial class MeshNode : IAsyncDisposable
         MeshOptions options,
         ILogger<MeshNode>? logger = null,
         TimeProvider? timeProvider = null,
-        Func<string, CollectionStore>? storeFactory = null)
+        Func<string, CollectionStore>? storeFactory = null,
+        MeshStorage? storage = null)
     {
         ArgumentNullException.ThrowIfNull(self);
         ArgumentNullException.ThrowIfNull(inventory);
@@ -92,6 +93,7 @@ public sealed partial class MeshNode : IAsyncDisposable
         this.logger = logger ?? NullLogger<MeshNode>.Instance;
         this.timeProvider = timeProvider ?? TimeProvider.System;
         this.storeFactory = storeFactory ?? (_ => new MemoryCollectionStore());
+        this.storage = storage;
         health = new HeartbeatMonitor(this.timeProvider, options.HeartbeatInterval * options.MissedHeartbeatsBeforeDisabled);
         topology = new MeshTopology(self, inventory.Nodes);
     }
@@ -333,6 +335,11 @@ public sealed partial class MeshNode : IAsyncDisposable
                 return CollectionChangeStatus.NotController;
             }
 
+            if (!TrySaveMetadata(proposed))
+            {
+                return CollectionChangeStatus.StorageFailed;
+            }
+
             Volatile.Write(ref metadata, proposed);
         }
 
@@ -484,7 +491,7 @@ public sealed partial class MeshNode : IAsyncDisposable
     {
         lock (metadataSync)
         {
-            if (received.Version <= Metadata.Version)
+            if (received.Version <= Metadata.Version || !TrySaveMetadata(received))
             {
                 return;
             }
@@ -566,6 +573,7 @@ public sealed partial class MeshNode : IAsyncDisposable
             throw new InvalidOperationException("The mesh node can only be started once.");
         }
 
+        Restore();
         startTimestamp = timeProvider.GetTimestamp();
         listener = new TcpListener(Self.ToEndPoint());
         listener.Start();
@@ -1263,6 +1271,14 @@ public sealed partial class MeshNode : IAsyncDisposable
     }
 
     /// <summary>
+    /// Within <c>interval × missed</c> of <see cref="Start"/> and not yet heard from every known peer: a peer not heard
+    /// from may simply not be connected yet.
+    /// </summary>
+    private bool StartingUp =>
+        timeProvider.GetElapsedTime(startTimestamp) <= health.Timeout
+        && Topology.Peers.Any(p => health.Get(p).SinceLastHeartbeat is null);
+
+    /// <summary>
     /// Applies one step of the controller election. Returns <c>true</c> if this node's role or the node it follows changed.
     /// </summary>
     private bool UpdateRole()
@@ -1271,8 +1287,7 @@ public sealed partial class MeshNode : IAsyncDisposable
 
         // Startup grace: a peer not heard from yet may simply not be connected yet. Without this, nodes started
         // together each see no active peer and all promote themselves.
-        var startingUp = timeProvider.GetElapsedTime(startTimestamp) <= health.Timeout;
-        if (startingUp && current.Peers.Any(p => health.Get(p).SinceLastHeartbeat is null))
+        if (StartingUp)
         {
             return false;
         }

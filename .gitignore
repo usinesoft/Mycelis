@@ -43,3 +43,4 @@ appsettings.*.local.json
 
 # Local mesh run logs (scripts/run-mesh.ps1)
 .mesh-logs/
+.mesh-data/

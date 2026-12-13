@@ -46,6 +46,9 @@ public enum CollectionChangeStatus : byte
 
     /// <summary>The controller could not get a majority of the nodes to accept the change: it was not applied.</summary>
     NoQuorum = 7,
+
+    /// <summary>The controller could not save the new metadata to its storage: it was not applied.</summary>
+    StorageFailed = 8,
 }
 
 /// <param name="MetadataVersion">The metadata version after the change, or the current one if it was not applied.</param>
@@ -124,7 +127,7 @@ internal static class CollectionChangeMessages
     public static bool TryParseResult(ReadOnlySpan<byte> body, [NotNullWhen(true)] out CollectionChangeResult? result)
     {
         result = null;
-        if (body.Length < 1 + sizeof(long) || body[0] > (byte)CollectionChangeStatus.NoQuorum)
+        if (body.Length < 1 + sizeof(long) || body[0] > (byte)CollectionChangeStatus.StorageFailed)
         {
             return false;
         }
@@ -178,7 +181,7 @@ internal static class CollectionChangeMessages
     {
         status = default;
         version = 0;
-        if (body.Length != 1 + sizeof(long) || body[0] > (byte)CollectionChangeStatus.NoQuorum)
+        if (body.Length != 1 + sizeof(long) || body[0] > (byte)CollectionChangeStatus.StorageFailed)
         {
             return false;
         }

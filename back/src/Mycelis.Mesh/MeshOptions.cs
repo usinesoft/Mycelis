@@ -31,6 +31,26 @@ public sealed class MeshOptions
 
     /// <summary>Time a node waits for a peer to acknowledge a client command routed to it.</summary>
     public TimeSpan ForwardTimeout { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// Where the node saves its metadata and data (<see cref="JsonFileMeshStorage"/>), in a sub-folder named after its
+    /// address, so several nodes can share it. Relative paths start at the executable's folder. Null or empty: memory
+    /// only, everything is lost when the node stops.
+    /// </summary>
+    public string? DataDirectory { get; set; }
+
+    /// <summary>The folder of node <paramref name="self"/> under <see cref="DataDirectory"/>, or null when there is none.</summary>
+    public string? NodeDataDirectory(NodeAddress self, string baseDirectory)
+    {
+        ArgumentNullException.ThrowIfNull(self);
+        if (string.IsNullOrWhiteSpace(DataDirectory))
+        {
+            return null;
+        }
+
+        var folder = string.Concat(self.ToString().Select(c => c is ':' or '[' or ']' ? '_' : c));
+        return Path.GetFullPath(Path.Combine(baseDirectory, DataDirectory, folder));
+    }
 }
 
 public sealed class NodeEndpointOptions

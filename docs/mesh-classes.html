@@ -57,7 +57,8 @@ code{font:14px var(--mono);overflow-wrap:anywhere}
     <li><b>1. A node's life</b><code>MeshNode.cs</code><p><code>Start</code> opens the listener and three loops: accept, connect to higher ranks, heartbeat. Every peer frame goes through <code>ReceiveLoopAsync</code> → <code>Dispatch</code>, switched on <code>MessageKind</code>.</p></li>
     <li><b>2. Health and election</b><code>HeartbeatMonitor.cs</code>, <code>ControllerElection.cs</code><p>Each cycle: send heartbeats, <code>Sweep</code> for missed ones, then <code>UpdateRole</code> asks <code>NextRole</code> with the quorum from <code>Quorum(n)</code>.</p></li>
     <li><b>3. Metadata</b><code>MeshMetadata.cs</code>, <code>CollectionChange.cs</code><p>Immutable. <code>TryApply</code> and <code>Rebalance</code> return a new version; the controller proposes it, commits on a majority and pushes it.</p></li>
-    <li><b>4. Collection data</b><code>MeshNode.Data.cs</code>, <code>CollectionStore.cs</code><p>The master applies a change, replicates it and waits for one ack. Replicas check the lineage and catch up with <code>ChangesSince</code>. <code>TakeOverAsync</code> makes a new master Ready.</p></li>
+    <li><b>4. Collection data</b><code>MeshNode.Data.cs</code>, <code>CollectionStore.cs</code><p>The master applies a change (or a feed, built aside and switched at once), replicates it and waits for one ack. Replicas check the lineage and catch up with <code>ChangesSince</code>, or a full copy when behind the last feed. <code>TakeOverAsync</code> makes a new master Ready.</p></li>
+    <li><b>4b. Persistence</b><code>MeshStorage.cs</code>, <code>TransactionalFile.cs</code><p><code>TrySave</code> writes the state a change will produce before the change is made in memory; <code>Restore</code> reloads it in <code>Start</code>.</p></li>
     <li><b>5. Wire formats</b><code>MessageFraming.cs</code>, <code>DataMessages.cs</code><p>A frame is a uint32 size, a kind byte and a body. Each <code>*Messages</code> class serializes and parses one family of kinds.</p></li>
     <li><b>6. Clients</b><code>MeshClient.cs</code>, <code>NodeConnectionPool.cs</code>, <code>MeshConnection.cs</code><p>A pool per node, up to <code>PoolSize</code> connections, each one request at a time after the <code>MYCL</code> handshake. A failure marks the node down and the request moves on; the watchdog reconnects. Data requests go straight to the learned master.</p></li>
   </ul>
@@ -99,12 +100,17 @@ const B = [
 
   // Data
   {id:'cs', col:1, g:'data', row:'data', t:'CollectionState', s:'nested in MeshNode · one per collection', f:['Store: CollectionStore','Lineage: LineageSegment[]','Ready: bool (master may serve)','Sync: Lock · Writes: SemaphoreSlim','Syncing · SyncAgain']},
-  {id:'st', col:2, g:'data', row:'data', t:'CollectionStore', s:'abstract', f:['Version: long','Count · Items · Entries'], m:['Apply(operations, version)','CatchUp(entries, version)','Load(entries, version)','ChangesSince(version)','Get(key) · GetEntry(key)','CanPut(item) · CanApply(op)','# SetCore(entry) · ClearCore()']},
+  {id:'st', col:2, g:'data', row:'data', t:'CollectionStore', s:'abstract', f:['Version · BaseVersion (last feed)','Count · Items · Entries'], m:['Apply(operations, version)','BeginFeed(version): CollectionFeed','CatchUp(entries, version)','Load(entries, version, base)','ChangesSince(version) · HasChangesSince','Get(key) · GetEntry(key)','CanPut · CanApply · CanFeed','# SetCore · ClearCore','# CreateFeed · SwitchCore']},
   {id:'mem', col:2, g:'data', row:'data2', t:'MemoryCollectionStore', s:'test store', f:['entries: key → DataEntry']},
   {id:'de', col:3, g:'data', row:'data', t:'DataEntry', s:'record', f:['Key · Version','Item: DataItem? (null = deleted)']},
   {id:'di', col:3, g:'data', row:'data+', t:'DataItem', s:'record', f:['Key: string?','Indexes: long[]','Value: byte[]']},
   {id:'op', col:3, g:'data', row:'data+', t:'DataOperation', s:'Put(item) | Delete(key)', f:['Item? · DeletedKey?']},
   {id:'ls', col:1, g:'data', row:'data2', t:'LineageSegment', s:'struct', f:['Master: NodeAddress','Start: long (first version)']},
+  {id:'dc', col:3, g:'data', row:'data+', t:'DataChange', s:'record · one per change on the wire', f:['Kind: Apply | Feed','Operations (a feed: puts only)']},
+  {id:'cf', col:3, g:'data', row:'data2', t:'CollectionFeed', s:'abstract · new content built aside', f:['Version: long · Count'], m:['Add(item)','Commit() → store switches at once','Dispose() drops it if not committed']},
+  {id:'sto', col:1, g:'data', row:'data2', t:'MeshStorage', s:'abstract · optional (none = memory only)', f:['StoredCollection: name, version, base,','  lineage, entries'], m:['LoadMetadata() · SaveMetadata(m)','LoadCollections() · SaveCollection(c)','DeleteCollection(name)']},
+  {id:'jfs', col:2, g:'data', row:'data2', t:'JsonFileMeshStorage', s:'Mesh:DataDirectory', f:['metadata.json','collections/<name>.<hash>.json']},
+  {id:'tf', col:3, g:'data', row:'data2', t:'TransactionalFile', s:'static', m:['Write: .tmp, flush → old to .bak','  → .tmp to name → delete .bak','Read() repairs first · Delete()']},
 ];
 
 const E = [
@@ -132,6 +138,11 @@ const E = [
   ['st','r','de','l','owns','holds'],
   ['de','b','di','t','uses',''],
   ['cs','b','ls','t','owns',''],
+  ['st','r','cf','l','uses','BeginFeed'],
+  ['op','b','dc','t','uses',''],
+  ['ls','b','sto','t','uses','saved with data'],
+  ['jfs','l','sto','r','inh',''],
+  ['jfs','r','tf','l','uses','every file'],
 ];
 
 const W = 7.6, LH = 16, HEAD = 26, SUB = 15, PAD = 8, GAP = 22, COLGAP = 112, X0 = 16, Y0 = 16;

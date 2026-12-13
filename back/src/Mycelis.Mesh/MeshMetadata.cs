@@ -271,6 +271,22 @@ public sealed class MeshMetadata
         return true;
     }
 
+    /// <summary>
+    /// Metadata read back from storage: null if a name is invalid or appears twice, or the version is negative.
+    /// </summary>
+    internal static MeshMetadata? TryCreate(long version, IReadOnlyList<(string Name, NodeAddress Master)> collections)
+    {
+        ArgumentNullException.ThrowIfNull(collections);
+        if (version < 0
+            || collections.Any(c => c.Master is null || NormalizeName(c.Name) != c.Name)
+            || collections.Select(c => c.Name).Distinct(StringComparer.Ordinal).Count() != collections.Count)
+        {
+            return null;
+        }
+
+        return new MeshMetadata(version, [.. collections.Select(c => c.Name)], [.. collections.Select(c => c.Master)]);
+    }
+
     /// <summary>A name on the wire: UTF-8 byte length (uint16), then the bytes.</summary>
     internal static void WriteName(Stream stream, string name)
     {

@@ -33,6 +33,9 @@ public enum DataChangeStatus : byte
 
     /// <summary>A feed with exactly the current content: nothing changed and no version was made.</summary>
     Unchanged = 7,
+
+    /// <summary>The master could not save the change to its storage: nothing changed.</summary>
+    StorageFailed = 8,
 }
 
 /// <summary>What a data change does to a collection's content.</summary>
@@ -92,7 +95,7 @@ public sealed record NodeContent(MeshMetadata Metadata, IReadOnlyList<Collection
 /// A run of versions of a collection written by one master: from <see cref="Start"/> up to the next segment's start
 /// (or the current version for the last one). A collection's lineage is the list of its segments, oldest first.
 /// </summary>
-internal readonly record struct LineageSegment(NodeAddress Master, long Start);
+public readonly record struct LineageSegment(NodeAddress Master, long Start);
 
 /// <summary>How a node answers a sync request.</summary>
 internal enum SnapshotKind : byte
@@ -585,7 +588,7 @@ internal static class DataMessages
         public bool Status(out DataChangeStatus status)
         {
             status = default;
-            if (!Byte(out var value) || value > (byte)DataChangeStatus.Unchanged)
+            if (!Byte(out var value) || value > (byte)DataChangeStatus.StorageFailed)
             {
                 return false;
             }

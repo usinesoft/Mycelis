@@ -10,6 +10,7 @@
         1      127.0.0.1:6101    http://localhost:5101
         2      127.0.0.1:6102    http://localhost:5102
 
+    Each node saves its metadata and data under .mesh-data/ (kept between runs; -Fresh deletes it first).
     Each node's output goes to .mesh-logs/node<N>.log. The console shows every node's view of the mesh,
     refreshed every 2 seconds. Press Ctrl+C to stop all nodes.
 
@@ -25,7 +26,9 @@ param(
     # Build the backend only (no npm). The dashboard is served only if it was built before.
     [switch]$SkipFrontend,
     # Open node 0's dashboard in the default browser.
-    [switch]$Open
+    [switch]$Open,
+    # Delete the saved metadata and data first: the mesh starts empty.
+    [switch]$Fresh
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,6 +37,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $project  = Join-Path $repoRoot 'back/src/Mycelis/Mycelis.csproj'
 $exe      = Join-Path $repoRoot 'back/src/Mycelis/bin/Debug/net10.0/Mycelis.exe'
 $logDir   = Join-Path $repoRoot '.mesh-logs'
+$dataDir  = Join-Path $repoRoot '.mesh-data'
 
 $nodes = 0..2 | ForEach-Object {
     [pscustomobject]@{
@@ -69,6 +73,7 @@ $busy = foreach ($n in $nodes) {
 if ($busy) { throw "Port(s) already in use: $($busy -join ', '). Is a mesh already running?" }
 
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+if ($Fresh -and (Test-Path $dataDir)) { Remove-Item -Recurse -Force $dataDir }
 
 function Show-Status {
     Clear-Host
@@ -102,7 +107,7 @@ function Show-Status {
 
 try {
     foreach ($n in $nodes) {
-        $nodeArgs = @("--Urls=$($n.Url)", '--Mesh:Host=localhost', "--Mesh:Port=$($n.MeshPort)") + $inventoryArgs
+        $nodeArgs = @("--Urls=$($n.Url)", '--Mesh:Host=localhost', "--Mesh:Port=$($n.MeshPort)", "--Mesh:DataDirectory=`"$dataDir`"") + $inventoryArgs
         $n.Process = Start-Process -FilePath $exe -ArgumentList $nodeArgs -WorkingDirectory (Split-Path $exe) `
             -RedirectStandardOutput $n.Log -RedirectStandardError "$($n.Log).err" -WindowStyle Hidden -PassThru
     }
