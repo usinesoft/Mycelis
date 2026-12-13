@@ -9,11 +9,13 @@ namespace Mycelis;
 /// </summary>
 internal sealed class ActiveMeshView(MeshNode mesh, ILogger<MeshClient> clientLogger) : IAsyncDisposable
 {
-    // Short timeouts: the dashboard polls every 2 s.
+    // Short timeouts: the dashboard polls every 2 s. One request at a time, and the polling replaces the watchdog.
     private static readonly MeshClientOptions ClientOptions = new()
     {
         ConnectTimeout = TimeSpan.FromMilliseconds(500),
         RequestTimeout = TimeSpan.FromSeconds(1),
+        PoolSize = 1,
+        HealthCheckInterval = TimeSpan.Zero,
     };
 
     private readonly SemaphoreSlim gate = new(1, 1);

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Mycelis mesh classes</title>
-<meta name="claude:search" content="A UML-style class diagram of the Mycelis mesh library: the mesh node, its peer connections, heartbeat monitor, metadata, collection stores and the client, with the host and CLI classes that use them. Boxes list key fields and methods; labelled arrows show ownership, use and inheritance. Below it, a reading order maps classes to source files.">
+<meta name="claude:search" content="A UML-style class diagram of the Mycelis mesh library: the mesh node, its peer connections, heartbeat monitor, metadata, collection stores and the client, with the host and CLI classes that use them, and the client's per-node connection pools. Boxes list key fields and methods; labelled arrows show ownership, use and inheritance. Below it, a reading order maps classes to source files.">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 :root{color-scheme:light dark;
@@ -35,7 +35,7 @@ code{font:14px var(--mono);overflow-wrap:anywhere}
 <body>
 <header>
   <h1>Mycelis mesh classes</h1>
-  <p><code>MeshNode</code> is the hub. It owns one connection per peer, the heartbeat monitor, the current metadata and one store per collection. Clients and the dashboard reach it over TCP through <code>MeshClient</code>.</p>
+  <p><code>MeshNode</code> is the hub. It owns one connection per peer, the heartbeat monitor, the current metadata and one store per collection. Services, the CLI and the dashboard reach it over TCP through <code>MeshClient</code>, which keeps a pool of connections per node.</p>
   <div class="keys">
     <span><svg width="46" height="12" aria-hidden="true"><line x1="12" y1="6" x2="46" y2="6" stroke="currentColor"/><polygon points="0,6 6,2 12,6 6,10" fill="currentColor"/></svg>owns</span>
     <span><svg width="46" height="12" aria-hidden="true"><line x1="0" y1="6" x2="44" y2="6" stroke="currentColor"/><polyline points="36,1 45,6 36,11" fill="none" stroke="currentColor"/></svg>uses</span>
@@ -59,7 +59,7 @@ code{font:14px var(--mono);overflow-wrap:anywhere}
     <li><b>3. Metadata</b><code>MeshMetadata.cs</code>, <code>CollectionChange.cs</code><p>Immutable. <code>TryApply</code> and <code>Rebalance</code> return a new version; the controller proposes it, commits on a majority and pushes it.</p></li>
     <li><b>4. Collection data</b><code>MeshNode.Data.cs</code>, <code>CollectionStore.cs</code><p>The master applies a change, replicates it and waits for one ack. Replicas check the lineage and catch up with <code>ChangesSince</code>. <code>TakeOverAsync</code> makes a new master Ready.</p></li>
     <li><b>5. Wire formats</b><code>MessageFraming.cs</code>, <code>DataMessages.cs</code><p>A frame is a uint32 size, a kind byte and a body. Each <code>*Messages</code> class serializes and parses one family of kinds.</p></li>
-    <li><b>6. Clients</b><code>MeshClient.cs</code><p>Handshake <code>MYCL</code>, then one request frame and one response frame at a time. It moves to an active node when the one it is on reports itself disabled.</p></li>
+    <li><b>6. Clients</b><code>MeshClient.cs</code>, <code>NodeConnectionPool.cs</code>, <code>MeshConnection.cs</code><p>A pool per node, up to <code>PoolSize</code> connections, each one request at a time after the <code>MYCL</code> handshake. A failure marks the node down and the request moves on; the watchdog reconnects. Data requests go straight to the learned master.</p></li>
   </ul>
 </section>
 
@@ -71,10 +71,12 @@ const B = [
   // Host and clients
   {id:'svc', col:0, g:'host', t:'MeshService', s:'BackgroundService · Mycelis', m:['ExecuteAsync() → mesh.RunAsync()']},
   {id:'api', col:0, g:'host', t:'MonitoringApi', s:'static · Mycelis', m:['GET /api/health','GET /api/mesh']},
-  {id:'amv', col:0, g:'host', t:'ActiveMeshView', s:'Mycelis', f:['mesh: MeshNode'], m:['ReadAsync(): MeshTopologySnapshot?']},
-  {id:'cli', col:0, g:'host', t:'MeshClient', s:'Mycelis.Mesh', f:['nodes: NodeAddress[]','connection: TcpClient?','ConnectedNode: NodeAddress?'], m:['RequestAsync(kind, body, expected)','SwitchToActiveNodeAsync()']},
-  {id:'imc', col:0, g:'iface', t:'IMeshClient', s:'interface', m:['ConnectAsync()','GetTopologyAsync()','SendCommandAsync(command, rank)','GetMetadataAsync()','ChangeCollectionAsync(change)','ApplyAsync(collection, operations)','PutAsync · PutManyAsync · DeleteAsync','GetOneAsync · GetAllAsync']},
+  {id:'amv', col:0, g:'host', t:'ActiveMeshView', s:'Mycelis', f:['mesh: MeshNode','client: MeshClient (PoolSize 1)'], m:['ReadAsync(): MeshTopologySnapshot?']},
   {id:'sh', col:0, g:'host', t:'CommandShell', s:'Mycelis.Cli', m:['ExecuteAsync(line)','RunAsync()']},
+  {id:'imc', col:0, g:'iface', t:'IMeshClient', s:'interface', m:['ConnectAsync()','GetTopologyAsync()','SendCommandAsync(command, rank)','GetMetadataAsync()','ChangeCollectionAsync(change)','ApplyAsync(collection, operations)','PutAsync · PutManyAsync · DeleteAsync','GetOneAsync · GetAllAsync']},
+  {id:'cli', col:0, g:'host', t:'MeshClient', s:'Mycelis.Mesh', f:['pools: NodeAddress → NodeConnectionPool','masters: collection → NodeAddress','known: NodeAddress[]','ConnectedNode: NodeAddress?'], m:['SendAsync(order, request) · AcquireAsync','SendDataAsync (master first)','HomeOrder() · Learn(topology)','WatchdogAsync() every HealthCheckInterval']},
+  {id:'ncp', col:0, g:'host', t:'NodeConnectionPool', s:'one per node', f:['permits: SemaphoreSlim(PoolSize)','current: Generation (Idle queue, Down token)','IsDown · IsActive · LastError'], m:['GetAsync() · TryGetIdle()','Return() · Discard() · Fail()','TryRecoverAsync(force)']},
+  {id:'mc', col:0, g:'host', t:'MeshConnection', s:'one TCP connection', f:['Node · Generation'], m:['OpenAsync(node) (MYCL handshake)','ExchangeAsync(kind, body, expected)']},
 
   // Node
   {id:'node', col:1, g:'core', t:'MeshNode', s:'partial · MeshNode.cs + MeshNode.Data.cs',
@@ -109,10 +111,11 @@ const E = [
   ['svc','r','node','l','uses','runs'],
   ['api','r','node','l','uses','reads'],
   ['amv','r','node','l','uses','peers'],
-  ['amv','b','cli','t','uses','reads peers'],
-  ['cli','r','node','l','dash','TCP (MYCL)'],
-  ['cli','b','imc','t','impl',''],
-  ['sh','t','imc','b','uses','calls'],
+  ['sh','b','imc','t','uses','calls'],
+  ['cli','t','imc','b','impl',''],
+  ['cli','b','ncp','t','owns','per node'],
+  ['ncp','b','mc','t','owns','≤ PoolSize'],
+  ['mc','r','node','l','dash','TCP (MYCL)'],
   ['node','r','top','l','owns',''],
   ['node','r','meta','l','owns','current'],
   ['node','r','hb','l','owns',''],
@@ -162,7 +165,7 @@ for (const b of B.filter(b => !b.row)) {
 const c3 = B.filter(b => !b.row && b.col === 3).sort((a, z) => a.y - z.y);
 for (let i = 1; i < c3.length; i++) c3[i].y = Math.max(c3[i].y, c3[i-1].y + c3[i-1].h + GAP);
 // Data area
-const dataTop = Math.max(...B.filter(b => !b.row).map(b => b.y + b.h)) + 70;
+const dataTop = Math.max(...B.filter(b => !b.row && b.col > 0).map(b => b.y + b.h)) + 70;
 const rowBottom = {};
 for (const b of B.filter(b => b.row)) {
   if (b.row === 'data') b.y = dataTop;
@@ -186,7 +189,7 @@ let out = `<defs>
 
 // Group regions
 const groups = [
-  {ids:['svc','api','amv','cli','imc','sh'], label:'Host and clients · Mycelis, Mycelis.Cli, MeshClient', c:'var(--host)'},
+  {ids:['svc','api','amv','sh','imc','cli','ncp','mc'], label:'Host and clients · Mycelis, Mycelis.Cli, MeshClient', c:'var(--host)'},
   {ids:['node','top','meta','hb','pc','inv','el','ph','cnt','sni','opt','hm'], label:'Node · Mycelis.Mesh', c:'var(--brand)'},
   {ids:['cs','st','mem','de','di','op','ls'], label:'Collection data', c:'var(--data)'},
 ];

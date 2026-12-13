@@ -1,4 +1,4 @@
-using System.Net.Sockets;
+using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -14,6 +14,19 @@ public sealed class MeshClientOptions
 
     /// <summary>Largest response accepted, in bytes.</summary>
     public uint MaxMessageSize { get; set; } = 16 * 1024 * 1024;
+
+    /// <summary>
+    /// Most connections open to one node. That many requests to the node run at once; more wait for a connection to
+    /// come back.
+    /// </summary>
+    public int PoolSize { get; set; } = 4;
+
+    /// <summary>
+    /// How often the watchdog checks the nodes: it reconnects a node marked down, and asks an idle connection of every
+    /// other node for its topology, to learn whether that node is active and which other nodes exist.
+    /// <see cref="TimeSpan.Zero"/> turns the watchdog off (down nodes are then retried only by requests).
+    /// </summary>
+    public TimeSpan HealthCheckInterval { get; set; } = TimeSpan.FromSeconds(2);
 }
 
 /// <summary>Raised when no node can be reached, or a request fails on every attempt.</summary>
@@ -25,7 +38,11 @@ public interface IMeshClient
     /// <summary>Nodes the client may connect to, in order of preference.</summary>
     IReadOnlyList<NodeAddress> Nodes { get; }
 
-    /// <summary>Node the client is connected to, or null.</summary>
+    /// <summary>
+    /// The node that answers the client's mesh requests (topology, metadata, collection changes, node commands) and
+    /// routes its data requests, or null before the first request. Data requests go straight to the collection's master
+    /// when the client knows it.
+    /// </summary>
     NodeAddress? ConnectedNode { get; }
 
     /// <summary>Connects to the first available node of <see cref="Nodes"/>.</summary>
@@ -106,130 +123,149 @@ public interface IMeshClient
 }
 
 /// <summary>
-/// Connects to one node of a mesh, the first available of the given ones, and sends it requests.
-/// A client is not a mesh member: it sends a client handshake, gets no heartbeats and takes no part in the election.
-/// If the connected node goes away, the next request fails over to the first available node, once.
-/// Requests are sent one at a time.
+/// A mesh client for a service with many concurrent callers. It keeps a pool of connections per node
+/// (<see cref="MeshClientOptions.PoolSize"/>), so requests run concurrently, and it is not a mesh member: it sends a
+/// client handshake, gets no heartbeats and takes no part in the election.
+/// <list type="bullet">
+/// <item><b>Where requests go.</b> Mesh requests go to <see cref="ConnectedNode"/>, else to the first usable node
+/// (the given nodes, then the nodes learned from topologies), active ones first. Data requests go straight to the
+/// collection's master once the client has learned it from an answer, which saves the routing hop; if that node is no
+/// longer master, the request goes through <see cref="ConnectedNode"/>, which routes it.</item>
+/// <item><b>Failures.</b> A connection failure marks the node down and the request moves to the next node: each node
+/// is tried at most once per request. A change whose connection broke after it was sent may then be applied twice (a
+/// put or delete makes one more version; an add or remove reports AlreadyExists or NotFound).</item>
+/// <item><b>Watchdog.</b> Every <see cref="MeshClientOptions.HealthCheckInterval"/> it reconnects down nodes and
+/// refreshes what the client knows of the others.</item>
+/// </list>
 /// </summary>
 public sealed class MeshClient : IMeshClient, IAsyncDisposable
 {
     private readonly NodeAddress[] nodes;
     private readonly MeshClientOptions options;
     private readonly ILogger logger;
-    private readonly SemaphoreSlim gate = new(1, 1);
-    private TcpClient? connection;
+    private readonly ConcurrentDictionary<NodeAddress, NodeConnectionPool> pools = new();
+    private readonly ConcurrentDictionary<string, NodeAddress> masters = new(StringComparer.Ordinal);
+    private readonly CancellationTokenSource lifetime = new();
+    private readonly Lock knownSync = new();
+    private NodeAddress[] known;
+    private volatile NodeAddress? home;
+    private Task watchdog = Task.CompletedTask;
+    private int watchdogStarted;
+    private int disposed;
 
     public MeshClient(IEnumerable<NodeAddress> nodes, MeshClientOptions? options = null, ILogger<MeshClient>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(nodes);
-        this.nodes = [.. nodes];
+        this.nodes = [.. nodes.Distinct()];
         if (this.nodes.Length == 0)
         {
             throw new ArgumentException("At least one node is required.", nameof(nodes));
         }
 
         this.options = options ?? new MeshClientOptions();
+        ArgumentOutOfRangeException.ThrowIfLessThan(this.options.PoolSize, 1, nameof(options));
         this.logger = logger ?? NullLogger<MeshClient>.Instance;
+        known = this.nodes;
     }
 
     public IReadOnlyList<NodeAddress> Nodes => nodes;
 
-    public NodeAddress? ConnectedNode { get; private set; }
+    public NodeAddress? ConnectedNode => home;
+
+    /// <summary>Every node the client knows: the given ones, then those learned from topologies.</summary>
+    internal IReadOnlyList<NodeAddress> KnownNodes => Volatile.Read(ref known);
+
+    /// <summary>The pool of connections to <paramref name="node"/>, if the client created one.</summary>
+    internal NodeConnectionPool? PoolOf(NodeAddress node) => pools.GetValueOrDefault(node);
 
     public async Task<NodeAddress> ConnectAsync(CancellationToken cancellationToken = default)
     {
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        StartWatchdog();
+        List<string> failures = [];
+        foreach (var node in HomeOrder())
         {
-            return await ConnectCoreAsync(cancellationToken).ConfigureAwait(false);
+            var pool = PoolFor(node);
+            if (!await pool.TryRecoverAsync(force: true, cancellationToken).ConfigureAwait(false))
+            {
+                failures.Add($"{node}: {pool.LastError}");
+                continue;
+            }
+
+            try
+            {
+                pool.Return(await pool.GetAsync(cancellationToken).ConfigureAwait(false));
+                home = node;
+                logger.LogInformation("Connected to {Node}", node);
+                return node;
+            }
+            catch (NodeUnavailableException ex)
+            {
+                failures.Add(ex.Message);
+            }
         }
-        finally
-        {
-            gate.Release();
-        }
+
+        throw new MeshClientException($"No node available ({string.Join("; ", failures)}).");
     }
 
     public async Task<MeshTopologySnapshot> GetTopologyAsync(CancellationToken cancellationToken = default)
     {
-        var response = await RequestAsync(MessageKind.TopologyRequest, ReadOnlyMemory<byte>.Empty, MessageKind.TopologyResponse, cancellationToken)
+        var (node, topology) = await ReadTopologyAsync(HomeOrder(), cancellationToken).ConfigureAwait(false);
+        if (topology.SourceIsActive)
+        {
+            home = node;
+            return topology;
+        }
+
+        // The node is inactive: its view is stale and it sees no controller. Move to the first active node.
+        foreach (var candidate in KnownNodes.Where(n => n != node && PoolFor(n).IsActive != false))
+        {
+            try
+            {
+                var (other, view) = await ReadTopologyAsync([candidate], cancellationToken).ConfigureAwait(false);
+                if (view.SourceIsActive)
+                {
+                    home = other;
+                    logger.LogInformation("{Inactive} is inactive; switched to {Node}", node, other);
+                    return view;
+                }
+            }
+            catch (MeshClientException)
+            {
+            }
+        }
+
+        home = node;
+        return topology;
+    }
+
+    private async Task<(NodeAddress Node, MeshTopologySnapshot Topology)> ReadTopologyAsync(IReadOnlyList<NodeAddress> order, CancellationToken cancellationToken)
+    {
+        var (node, response) = await SendAsync(order, MessageKind.TopologyRequest, ReadOnlyMemory<byte>.Empty, MessageKind.TopologyResponse, cancellationToken)
             .ConfigureAwait(false);
         var topology = MeshTopologySnapshot.TryParse(response, out var snapshot)
             ? snapshot
-            : throw new MeshClientException($"Malformed topology received from {ConnectedNode}.");
-
-        return topology.SourceIsActive
-            ? topology
-            : await SwitchToActiveNodeAsync(topology, cancellationToken).ConfigureAwait(false) ?? topology;
-    }
-
-    /// <summary>
-    /// Asks the other known nodes for their topology and moves the connection to the first active one.
-    /// Returns its topology, or null if no other node is active (the current connection is then kept).
-    /// </summary>
-    private async Task<MeshTopologySnapshot?> SwitchToActiveNodeAsync(MeshTopologySnapshot inactive, CancellationToken cancellationToken)
-    {
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var candidates = nodes.Concat(inactive.Nodes.Select(n => n.Address)).Distinct().Where(n => n != inactive.Source);
-            foreach (var node in candidates)
-            {
-                TcpClient candidate;
-                try
-                {
-                    candidate = await OpenAsync(node, cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (WireFormat.IsConnectionError(ex) && !cancellationToken.IsCancellationRequested)
-                {
-                    continue;
-                }
-
-                try
-                {
-                    var response = await ExchangeAsync(
-                        candidate.GetStream(), MessageKind.TopologyRequest, ReadOnlyMemory<byte>.Empty, MessageKind.TopologyResponse, cancellationToken)
-                        .ConfigureAwait(false);
-                    if (MeshTopologySnapshot.TryParse(response, out var topology) && topology.SourceIsActive)
-                    {
-                        Disconnect();
-                        connection = candidate;
-                        ConnectedNode = node;
-                        logger.LogInformation("{Inactive} is inactive; switched to {Node}", inactive.Source, node);
-                        return topology;
-                    }
-                }
-                catch (Exception ex) when (WireFormat.IsConnectionError(ex) && !cancellationToken.IsCancellationRequested)
-                {
-                }
-
-                candidate.Dispose();
-            }
-
-            return null;
-        }
-        finally
-        {
-            gate.Release();
-        }
+            : throw new MeshClientException($"Malformed topology received from {node}.");
+        Learn(topology);
+        return (node, topology);
     }
 
     public async Task<NodeCommandResult> SendCommandAsync(NodeCommand command, int rank, CancellationToken cancellationToken = default)
     {
-        var request = NodeCommandMessages.SerializeRequest(command, rank);
-        var response = await RequestAsync(MessageKind.NodeCommandRequest, request, MessageKind.NodeCommandResponse, cancellationToken)
+        var (node, response) = await SendHomeAsync(
+            MessageKind.NodeCommandRequest, NodeCommandMessages.SerializeRequest(command, rank), MessageKind.NodeCommandResponse, cancellationToken)
             .ConfigureAwait(false);
         return NodeCommandMessages.TryParseResult(response, out var result)
             ? result
-            : throw new MeshClientException($"Malformed command result received from {ConnectedNode}.");
+            : throw new MeshClientException($"Malformed command result received from {node}.");
     }
 
     public async Task<MeshMetadata> GetMetadataAsync(CancellationToken cancellationToken = default)
     {
-        var response = await RequestAsync(MessageKind.MetadataRequest, ReadOnlyMemory<byte>.Empty, MessageKind.Metadata, cancellationToken)
+        var (node, response) = await SendHomeAsync(MessageKind.MetadataRequest, ReadOnlyMemory<byte>.Empty, MessageKind.Metadata, cancellationToken)
             .ConfigureAwait(false);
         return MeshMetadata.TryParse(response, out var metadata)
             ? metadata
-            : throw new MeshClientException($"Malformed metadata received from {ConnectedNode}.");
+            : throw new MeshClientException($"Malformed metadata received from {node}.");
     }
 
     public async Task<CollectionChangeResult> ChangeCollectionAsync(CollectionChange change, CancellationToken cancellationToken = default)
@@ -242,18 +278,32 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
             : null;
 
         var request = CollectionChangeMessages.SerializeRequest(change with { Name = name, NewName = newName });
-        var result = await SendChangeAsync(request, cancellationToken).ConfigureAwait(false);
+        var (node, result) = await SendChangeAsync(request, cancellationToken).ConfigureAwait(false);
         if (result.Status == CollectionChangeStatus.NoController)
         {
-            var before = ConnectedNode;
+            // An inactive node gets no heartbeats, so it can not see the controller: move to an active node and resend.
             var topology = await GetTopologyAsync(cancellationToken).ConfigureAwait(false);
-            if (topology.SourceIsActive && topology.Source != before)
+            if (topology.SourceIsActive && topology.Source != node)
             {
-                result = await SendChangeAsync(request, cancellationToken).ConfigureAwait(false);
+                (_, result) = await SendChangeAsync(request, cancellationToken).ConfigureAwait(false);
             }
         }
 
+        if (result.Status == CollectionChangeStatus.Done)
+        {
+            masters.Clear(); // A rename or remove can make a learned master wrong; masters are learned again.
+        }
+
         return result;
+    }
+
+    private async Task<(NodeAddress Node, CollectionChangeResult Result)> SendChangeAsync(byte[] request, CancellationToken cancellationToken)
+    {
+        var (node, response) = await SendHomeAsync(MessageKind.CollectionChangeRequest, request, MessageKind.CollectionChangeResponse, cancellationToken)
+            .ConfigureAwait(false);
+        return CollectionChangeMessages.TryParseResult(response, out var result)
+            ? (node, result)
+            : throw new MeshClientException($"Malformed collection change result received from {node}.");
     }
 
     public Task<DataChangeResult> PutAsync(string collection, DataItem item, CancellationToken cancellationToken = default)
@@ -289,10 +339,8 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
             throw new ArgumentException($"The request ({request.Length} bytes) exceeds the {options.MaxMessageSize}-byte message limit.", nameof(operations));
         }
 
-        var response = await RequestAsync(MessageKind.DataPutRequest, request, MessageKind.DataPutResponse, cancellationToken).ConfigureAwait(false);
-        return DataMessages.TryParseResult(response, out var result)
-            ? result
-            : throw new MeshClientException($"Malformed data change result received from {ConnectedNode}.");
+        return await SendDataAsync(name, MessageKind.DataPutRequest, request, MessageKind.DataPutResponse, ParseChange, r => (r.Status, r.Master), cancellationToken)
+            .ConfigureAwait(false);
     }
 
     public Task<DataQueryResult> GetOneAsync(string collection, string key, CancellationToken cancellationToken = default)
@@ -304,141 +352,275 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
     public Task<DataQueryResult> GetAllAsync(string collection, CancellationToken cancellationToken = default) =>
         QueryAsync(DataQuery.All, collection, null, cancellationToken);
 
-    private async Task<DataQueryResult> QueryAsync(DataQuery query, string collection, string? key, CancellationToken cancellationToken)
+    private Task<DataQueryResult> QueryAsync(DataQuery query, string collection, string? key, CancellationToken cancellationToken)
     {
-        var request = DataMessages.SerializeQuery(query, ValidCollection(collection), key);
-        var response = await RequestAsync(MessageKind.DataQueryRequest, request, MessageKind.DataQueryResponse, cancellationToken).ConfigureAwait(false);
-        return DataMessages.TryParseQueryResult(response, out var result)
-            ? result
-            : throw new MeshClientException($"Malformed data query result received from {ConnectedNode}.");
+        var name = ValidCollection(collection);
+        return SendDataAsync(name, MessageKind.DataQueryRequest, DataMessages.SerializeQuery(query, name, key), MessageKind.DataQueryResponse,
+            ParseQuery, r => (r.Status, r.Master), cancellationToken);
+    }
+
+    private static DataChangeResult ParseChange(NodeAddress node, byte[] response) =>
+        DataMessages.TryParseResult(response, out var result) ? result : throw new MeshClientException($"Malformed data change result received from {node}.");
+
+    private static DataQueryResult ParseQuery(NodeAddress node, byte[] response) =>
+        DataMessages.TryParseQueryResult(response, out var result) ? result : throw new MeshClientException($"Malformed data query result received from {node}.");
+
+    /// <summary>
+    /// Sends a data request to the collection's master when the client knows it (no routing hop), otherwise, or if that
+    /// node is no longer master or can not be reached, through the mesh nodes, which route it. Learns the master from
+    /// the answer.
+    /// </summary>
+    private async Task<T> SendDataAsync<T>(
+        string collection, MessageKind request, byte[] body, MessageKind expected,
+        Func<NodeAddress, byte[], T> parse, Func<T, (DataChangeStatus Status, NodeAddress? Master)> outcome, CancellationToken cancellationToken)
+    {
+        if (masters.TryGetValue(collection, out var master) && PoolFor(master) is { IsDown: false, IsActive: not false })
+        {
+            try
+            {
+                var (node, response) = await SendAsync([master], request, body, expected, cancellationToken).ConfigureAwait(false);
+                var direct = parse(node, response);
+                if (outcome(direct).Status != DataChangeStatus.NotMaster)
+                {
+                    LearnMaster(collection, outcome(direct));
+                    return direct;
+                }
+            }
+            catch (MeshClientException ex)
+            {
+                logger.LogDebug("Master {Master} of {Collection} failed ({Reason}); routing through the mesh", master, collection, ex.Message);
+            }
+
+            masters.TryRemove(new KeyValuePair<string, NodeAddress>(collection, master));
+        }
+
+        var (via, routed) = await SendHomeAsync(request, body, expected, cancellationToken).ConfigureAwait(false);
+        var result = parse(via, routed);
+        LearnMaster(collection, outcome(result));
+        return result;
+    }
+
+    private void LearnMaster(string collection, (DataChangeStatus Status, NodeAddress? Master) outcome)
+    {
+        if (outcome.Status is DataChangeStatus.Done or DataChangeStatus.NotReplicated or DataChangeStatus.InvalidItem or DataChangeStatus.TooLarge
+            && outcome.Master is { } master)
+        {
+            masters[collection] = master;
+            AddKnown([master]);
+        }
+        else if (outcome.Status is DataChangeStatus.UnknownCollection or DataChangeStatus.NotMaster)
+        {
+            masters.TryRemove(collection, out _);
+        }
     }
 
     private static string ValidCollection(string collection) =>
         MeshMetadata.NormalizeName(collection)
             ?? throw new ArgumentException($"'{collection}' is not a valid collection name.", nameof(collection));
 
-    private async Task<CollectionChangeResult> SendChangeAsync(byte[] request, CancellationToken cancellationToken)
+    /// <summary>A mesh request: sent to the home node or the next usable one, which becomes the home node.</summary>
+    private async Task<(NodeAddress Node, byte[] Response)> SendHomeAsync(
+        MessageKind request, ReadOnlyMemory<byte> body, MessageKind expected, CancellationToken cancellationToken)
     {
-        var response = await RequestAsync(MessageKind.CollectionChangeRequest, request, MessageKind.CollectionChangeResponse, cancellationToken)
-            .ConfigureAwait(false);
-        return CollectionChangeMessages.TryParseResult(response, out var result)
-            ? result
-            : throw new MeshClientException($"Malformed collection change result received from {ConnectedNode}.");
+        var (node, response) = await SendAsync(HomeOrder(), request, body, expected, cancellationToken).ConfigureAwait(false);
+        home = node;
+        return (node, response);
     }
 
-    public async ValueTask DisposeAsync()
+    /// <summary>
+    /// Sends the request to the first node of <paramref name="order"/> that answers, each at most once: first the nodes
+    /// not marked down, then the down ones, which are tried again (at most once per health check interval).
+    /// </summary>
+    private async Task<(NodeAddress Node, byte[] Response)> SendAsync(
+        IReadOnlyList<NodeAddress> order, MessageKind request, ReadOnlyMemory<byte> body, MessageKind expected, CancellationToken cancellationToken)
     {
-        await gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            Disconnect();
-        }
-        finally
-        {
-            gate.Release();
-        }
-    }
-
-    private async Task<byte[]> RequestAsync(MessageKind request, ReadOnlyMemory<byte> body, MessageKind expected, CancellationToken cancellationToken)
-    {
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            for (var attempt = 1; ; attempt++)
-            {
-                if (connection is null)
-                {
-                    await ConnectCoreAsync(cancellationToken).ConfigureAwait(false);
-                }
-
-                var node = ConnectedNode;
-                try
-                {
-                    return await ExchangeAsync(connection!.GetStream(), request, body, expected, cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (WireFormat.IsConnectionError(ex) && !cancellationToken.IsCancellationRequested)
-                {
-                    // The stream may hold a partial frame: never reuse it.
-                    Disconnect();
-                    if (attempt == 2)
-                    {
-                        throw new MeshClientException($"Request to {node} failed: {ex.Message}", ex);
-                    }
-
-                    logger.LogInformation("Request to {Node} failed ({Reason}); failing over", node, ex.Message);
-                }
-            }
-        }
-        finally
-        {
-            gate.Release();
-        }
-    }
-
-    private async Task<byte[]> ExchangeAsync(NetworkStream stream, MessageKind request, ReadOnlyMemory<byte> body, MessageKind expected, CancellationToken cancellationToken)
-    {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(options.RequestTimeout);
-
-        await MessageFraming.WriteAsync(stream, request, body, timeout.Token).ConfigureAwait(false);
-        while (true)
-        {
-            var frame = await MessageFraming.ReadAsync(stream, options.MaxMessageSize, timeout.Token).ConfigureAwait(false)
-                ?? throw new IOException("The node closed the connection.");
-
-            if (frame.Length > 0 && (MessageKind)frame[0] == expected)
-            {
-                return frame[1..];
-            }
-        }
-    }
-
-    private async Task<NodeAddress> ConnectCoreAsync(CancellationToken cancellationToken)
-    {
-        Disconnect();
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) == 1, this);
+        StartWatchdog();
+        HashSet<NodeAddress> tried = [];
         List<string> failures = [];
-
-        foreach (var node in nodes)
+        while (await AcquireAsync(order, tried, failures, cancellationToken).ConfigureAwait(false) is { } acquired)
         {
+            var (pool, connection) = acquired;
             try
             {
-                connection = await OpenAsync(node, cancellationToken).ConfigureAwait(false);
-                ConnectedNode = node;
-                logger.LogInformation("Connected to {Node}", node);
-                return node;
+                var response = await connection.ExchangeAsync(request, body, expected, options, cancellationToken).ConfigureAwait(false);
+                pool.Return(connection);
+                return (pool.Node, response);
+            }
+            catch (TimeoutException ex)
+            {
+                // Slow, not necessarily down: the answer may still come, so the connection is not reused.
+                pool.Discard(connection);
+                failures.Add(ex.Message);
+                logger.LogInformation("{Reason} Trying another node", ex.Message);
             }
             catch (Exception ex) when (WireFormat.IsConnectionError(ex) && !cancellationToken.IsCancellationRequested)
             {
-                failures.Add($"{node}: {ex.Message}");
+                pool.Fail(connection, ex.Message);
+                failures.Add($"{pool.Node}: {ex.Message}");
+                logger.LogInformation("Request to {Node} failed ({Reason}); trying another node", pool.Node, ex.Message);
+            }
+            catch
+            {
+                pool.Discard(connection);
+                throw;
             }
         }
 
         throw new MeshClientException($"No node available ({string.Join("; ", failures)}).");
     }
 
-    /// <summary>Connects to <paramref name="node"/> and sends the client handshake.</summary>
-    private async Task<TcpClient> OpenAsync(NodeAddress node, CancellationToken cancellationToken)
+    private async Task<(NodeConnectionPool Pool, MeshConnection Connection)?> AcquireAsync(
+        IReadOnlyList<NodeAddress> order, HashSet<NodeAddress> tried, List<string> failures, CancellationToken cancellationToken)
     {
-        var client = new TcpClient(node.Address.AddressFamily) { NoDelay = true };
-        try
+        foreach (var recoverDown in (bool[])[false, true])
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(options.ConnectTimeout);
-            await client.ConnectAsync(node.ToEndPoint(), timeout.Token).ConfigureAwait(false);
-            await MessageFraming.WriteAsync(client.GetStream(), Handshake.CreateClient(), timeout.Token).ConfigureAwait(false);
-            return client;
+            foreach (var node in order)
+            {
+                var pool = PoolFor(node);
+                if (tried.Contains(node) || (pool.IsDown && !recoverDown))
+                {
+                    continue;
+                }
+
+                tried.Add(node);
+                if (pool.IsDown && !await pool.TryRecoverAsync(force: false, cancellationToken).ConfigureAwait(false))
+                {
+                    failures.Add($"{node}: {pool.LastError}");
+                    continue;
+                }
+
+                try
+                {
+                    return (pool, await pool.GetAsync(cancellationToken).ConfigureAwait(false));
+                }
+                catch (NodeUnavailableException ex)
+                {
+                    failures.Add(ex.Message);
+                }
+            }
         }
-        catch
+
+        return null;
+    }
+
+    /// <summary>The home node first, then every known node; nodes known to be inactive last.</summary>
+    private NodeAddress[] HomeOrder()
+    {
+        IEnumerable<NodeAddress> order = home is { } current ? [current, .. KnownNodes] : KnownNodes;
+        return [.. order.Distinct().OrderBy(n => pools.GetValueOrDefault(n)?.IsActive == false ? 1 : 0)];
+    }
+
+    private NodeConnectionPool PoolFor(NodeAddress node) => pools.GetOrAdd(node, n => new NodeConnectionPool(n, options));
+
+    /// <summary>Records what a topology tells: whether its source is active, and the nodes of the mesh.</summary>
+    private void Learn(MeshTopologySnapshot topology)
+    {
+        PoolFor(topology.Source).IsActive = topology.SourceIsActive;
+        AddKnown(topology.Nodes.Select(n => n.Address));
+    }
+
+    private void AddKnown(IEnumerable<NodeAddress> learned)
+    {
+        lock (knownSync)
         {
-            client.Dispose();
-            throw;
+            var added = learned.Where(n => !known.Contains(n)).ToArray();
+            if (added.Length > 0)
+            {
+                Volatile.Write(ref known, [.. known, .. added]);
+            }
         }
     }
 
-    private void Disconnect()
+    private void StartWatchdog()
     {
-        connection?.Dispose();
-        connection = null;
-        ConnectedNode = null;
+        if (options.HealthCheckInterval > TimeSpan.Zero && Volatile.Read(ref disposed) == 0 && Interlocked.Exchange(ref watchdogStarted, 1) == 0)
+        {
+            watchdog = WatchdogAsync(lifetime.Token);
+        }
+    }
+
+    /// <summary>Reconnects down nodes, and refreshes the activity of the others through an idle connection.</summary>
+    private async Task WatchdogAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(options.HealthCheckInterval);
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            {
+                await Task.WhenAll(pools.Values.Select(pool => CheckAsync(pool, cancellationToken))).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private async Task CheckAsync(NodeConnectionPool pool, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (pool.IsDown)
+            {
+                if (await pool.TryRecoverAsync(force: true, cancellationToken).ConfigureAwait(false))
+                {
+                    logger.LogInformation("{Node} is reachable again", pool.Node);
+                }
+
+                return;
+            }
+
+            // Only an idle connection: a busy node is evidently up, and the check must not take a caller's place.
+            if (pool.TryGetIdle() is not { } connection)
+            {
+                return;
+            }
+
+            try
+            {
+                var response = await connection.ExchangeAsync(
+                    MessageKind.TopologyRequest, ReadOnlyMemory<byte>.Empty, MessageKind.TopologyResponse, options, cancellationToken)
+                    .ConfigureAwait(false);
+                pool.Return(connection);
+                if (MeshTopologySnapshot.TryParse(response, out var topology))
+                {
+                    Learn(topology);
+                }
+            }
+            catch (TimeoutException)
+            {
+                pool.Discard(connection);
+            }
+            catch (Exception ex) when (WireFormat.IsConnectionError(ex) && !cancellationToken.IsCancellationRequested)
+            {
+                pool.Fail(connection, ex.Message);
+                logger.LogInformation("{Node} is down ({Reason})", pool.Node, ex.Message);
+            }
+            catch
+            {
+                pool.Discard(connection);
+                throw;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref disposed, 1) == 1)
+        {
+            return;
+        }
+
+        await lifetime.CancelAsync().ConfigureAwait(false);
+        await watchdog.ConfigureAwait(false);
+        foreach (var pool in pools.Values)
+        {
+            pool.Dispose();
+        }
+
+        lifetime.Dispose();
     }
 }
