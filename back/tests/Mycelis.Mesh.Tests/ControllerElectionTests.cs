@@ -23,14 +23,28 @@ public class ControllerElectionTests
     [TestCase(NodeRole.ControllerCandidate, ExpectedResult = NodeRole.ControllerCandidate)]
     [TestCase(NodeRole.Controller, ExpectedResult = NodeRole.Controller)]
     public NodeRole In_position_while_some_peer_is_not_a_slave(NodeRole current) =>
-        ControllerElection.NextRole(current, hasActivePeers: true, isInPosition: true, allActivePeersAreSlaves: false);
+        ControllerElection.NextRole(current, hasActivePeers: true, isInPosition: true, hasQuorum: true, allActivePeersAreSlaves: false);
 
     [TestCase(NodeRole.Slave, ExpectedResult = NodeRole.ControllerCandidate)]
     [TestCase(NodeRole.HomeAlone, ExpectedResult = NodeRole.ControllerCandidate)]
     [TestCase(NodeRole.ControllerCandidate, ExpectedResult = NodeRole.Controller)]
     [TestCase(NodeRole.Controller, ExpectedResult = NodeRole.Controller)]
     public NodeRole In_position_with_all_peers_slaves(NodeRole current) =>
-        ControllerElection.NextRole(current, hasActivePeers: true, isInPosition: true, allActivePeersAreSlaves: true);
+        ControllerElection.NextRole(current, hasActivePeers: true, isInPosition: true, hasQuorum: true, allActivePeersAreSlaves: true);
+
+    [TestCase(NodeRole.Slave, ExpectedResult = NodeRole.ControllerCandidate)]
+    [TestCase(NodeRole.HomeAlone, ExpectedResult = NodeRole.ControllerCandidate)]
+    [TestCase(NodeRole.ControllerCandidate, ExpectedResult = NodeRole.ControllerCandidate)]
+    [TestCase(NodeRole.Controller, ExpectedResult = NodeRole.ControllerCandidate)]
+    public NodeRole In_position_without_a_majority_never_controller(NodeRole current) =>
+        ControllerElection.NextRole(current, hasActivePeers: true, isInPosition: true, hasQuorum: false, allActivePeersAreSlaves: true);
+
+    [TestCase(1, ExpectedResult = 1)]
+    [TestCase(2, ExpectedResult = 2)]
+    [TestCase(3, ExpectedResult = 2)]
+    [TestCase(4, ExpectedResult = 3)]
+    [TestCase(5, ExpectedResult = 3)]
+    public int Quorum_is_a_strict_majority(int nodes) => ControllerElection.Quorum(nodes);
 
     [TestCase(NodeRole.Slave)]
     [TestCase(NodeRole.HomeAlone)]
@@ -39,7 +53,7 @@ public class ControllerElectionTests
     public void Not_in_position_means_slave(NodeRole current)
     {
         Assert.That(
-            ControllerElection.NextRole(current, hasActivePeers: true, isInPosition: false, allActivePeersAreSlaves: true),
+            ControllerElection.NextRole(current, hasActivePeers: true, isInPosition: false, hasQuorum: true, allActivePeersAreSlaves: true),
             Is.EqualTo(NodeRole.Slave));
     }
 
@@ -51,7 +65,7 @@ public class ControllerElectionTests
     {
         // Alone, a node is always "in position" and has vacuously only slave peers: it must still not be controller.
         Assert.That(
-            ControllerElection.NextRole(current, hasActivePeers: false, isInPosition: true, allActivePeersAreSlaves: true),
+            ControllerElection.NextRole(current, hasActivePeers: false, isInPosition: true, hasQuorum: true, allActivePeersAreSlaves: true),
             Is.EqualTo(NodeRole.HomeAlone));
     }
 }
@@ -177,6 +191,33 @@ public class MeshControllerTests
         await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
 
         Assert.That(maxSimultaneousControllers, Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task Half_of_the_mesh_elects_no_controller(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(4);
+        mesh.StartAll();
+        await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
+
+        // Nodes 0 and 1 see each other but not 2 and 3: two of four nodes are not a majority.
+        mesh[2].Deactivate();
+        mesh[3].Deactivate();
+        await TestMesh.WaitUntilAsync(() => mesh[0].Role == NodeRole.ControllerCandidate && mesh[1].Controller is null, cancellationToken);
+        await Task.Delay(TestMesh.Options.HeartbeatInterval * 5, cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(mesh[0].Role, Is.EqualTo(NodeRole.ControllerCandidate), "in position, but without a majority");
+            Assert.That(mesh[1].Role, Is.EqualTo(NodeRole.Slave));
+            Assert.That(mesh[0].Controller, Is.Null);
+            Assert.That(
+                (await mesh[1].ExecuteCollectionChangeAsync(CollectionChange.Add("orders"), cancellationToken)).Status,
+                Is.EqualTo(CollectionChangeStatus.NoController));
+        }
+
+        mesh[2].Activate();
+        await mesh.WaitForControllerAsync(mesh[0], [mesh[0], mesh[1], mesh[2]], cancellationToken);
     }
 
     private static void InterlockedMax(ref int target, int value)

@@ -126,4 +126,73 @@ internal enum MessageKind : byte
 
     /// <summary>Peer to node: the outcome of a forwarded command.</summary>
     NodeCommandAck = 7,
+
+    /// <summary>Client to node: a <see cref="CollectionChange"/>.</summary>
+    CollectionChangeRequest = 8,
+
+    /// <summary>Node to client: the <see cref="CollectionChangeResult"/>.</summary>
+    CollectionChangeResponse = 9,
+
+    /// <summary>Node to controller: a client's collection change routed to the controller.</summary>
+    CollectionChangeForward = 10,
+
+    /// <summary>Controller to node: the outcome of a forwarded collection change.</summary>
+    CollectionChangeAck = 11,
+
+    /// <summary>Client or peer to node, empty body: asks for the node's <see cref="MeshMetadata"/>.</summary>
+    MetadataRequest = 12,
+
+    /// <summary>A serialized <see cref="MeshMetadata"/>: the answer to a request, or the controller's push after a change.</summary>
+    Metadata = 13,
+
+    /// <summary>Controller to peer: request id (uint32) + the proposed <see cref="MeshMetadata"/>, not applied yet.</summary>
+    MetadataProposal = 14,
+
+    /// <summary>Peer to controller: request id + 1 if the proposal was accepted, 0 if refused.</summary>
+    MetadataProposalAck = 15,
+
+    /// <summary>Peer to peer: request id; asks for the peer's metadata and data status, to read them (not to adopt them).</summary>
+    PeerContentRequest = 16,
+
+    /// <summary>Peer to peer: request id + the answering node's <see cref="NodeContent"/> (see <see cref="DataMessages"/>).</summary>
+    PeerContentResponse = 17,
+
+    /// <summary>Client to node: put a data item in a collection (see <see cref="DataMessages"/>).</summary>
+    DataPutRequest = 18,
+
+    /// <summary>Node to client: the <see cref="DataChangeResult"/> of a put.</summary>
+    DataPutResponse = 19,
+
+    /// <summary>Node to the collection's master: request id + a client's put.</summary>
+    DataPutForward = 20,
+
+    /// <summary>Master to node: request id + status + version.</summary>
+    DataPutAck = 21,
+
+    /// <summary>Master to peers: one applied change, with the version it made.</summary>
+    DataReplicate = 22,
+
+    /// <summary>Peer to peer: request id + collection + the requester's version; asks for a full copy of the data.</summary>
+    DataSyncRequest = 23,
+
+    /// <summary>Peer to peer: request id + collection + version + every item.</summary>
+    DataSnapshot = 24,
+
+    /// <summary>Master to a peer it sees active again: collection + its data version, so a replica that is behind syncs.</summary>
+    DataVersionNotice = 25,
+
+    /// <summary>Client to node: a <see cref="DataQuery"/> on a collection (see <see cref="DataMessages"/>).</summary>
+    DataQueryRequest = 26,
+
+    /// <summary>Node to client: the <see cref="DataQueryResult"/>, items included, in one frame.</summary>
+    DataQueryResponse = 27,
+
+    /// <summary>Node to the collection's master: request id + a client's query.</summary>
+    DataQueryForward = 28,
+
+    /// <summary>Master to node: request id + status + version + items.</summary>
+    DataQueryAck = 29,
+
+    /// <summary>Replica to master: request id + 1 if it holds the replicated change, 0 if it refused it (it catches up).</summary>
+    DataReplicateAck = 30,
 }

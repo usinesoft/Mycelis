@@ -1,0 +1,730 @@
+using System.Buffers.Binary;
+using System.Diagnostics.CodeAnalysis;
+using System.Text;
+
+namespace Mycelis.Mesh;
+
+public enum DataChangeStatus : byte
+{
+    /// <summary>The master applied the change and at least one replica confirmed it (for a read: done).</summary>
+    Done = 0,
+
+    /// <summary>No collection has that name.</summary>
+    UnknownCollection = 1,
+
+    /// <summary>An operation can not be applied (the test store needs a key), or there is none.</summary>
+    InvalidItem = 2,
+
+    /// <summary>The node the request was routed to is not (or no longer, or not active as) the collection's master.</summary>
+    NotMaster = 3,
+
+    /// <summary>The master is not connected to the node that received the request, or did not answer in time.</summary>
+    Unreachable = 4,
+
+    /// <summary>The frame this operation needs (the change to replicate, or the answer) would exceed <c>MaxMessageSize</c>.</summary>
+    TooLarge = 5,
+
+    /// <summary>
+    /// The master applied the change, but no replica confirmed it within <c>ForwardTimeout</c> (or it has no active
+    /// peer). The change stays on the master and reaches the replicas when they catch up; it is lost if the master
+    /// goes down first.
+    /// </summary>
+    NotReplicated = 6,
+}
+
+/// <summary>A read of a collection's data, answered by the collection's master.</summary>
+public enum DataQuery : byte
+{
+    /// <summary>The item stored under a key.</summary>
+    One = 0,
+
+    /// <summary>Every item.</summary>
+    All = 1,
+}
+
+/// <param name="Version">The collection's data version after the change, or the master's current one if not applied.</param>
+/// <param name="Master">The collection's master as seen by the node that received the change, when known.</param>
+public sealed record DataChangeResult(DataChangeStatus Status, long Version, NodeAddress? Master);
+
+/// <param name="Version">The master's data version the items were read at.</param>
+/// <param name="Master">The collection's master as seen by the node that received the request, when known.</param>
+/// <param name="Entries">The items read, each with the version that put it: for <see cref="DataQuery.One"/> none or one.</param>
+public sealed record DataQueryResult(DataChangeStatus Status, long Version, NodeAddress? Master, IReadOnlyList<DataEntry> Entries)
+{
+    /// <summary>The items read, without their versions.</summary>
+    public IReadOnlyList<DataItem> Items => [.. Entries.Select(e => e.Item!)];
+
+    /// <summary>The item of a <see cref="DataQuery.One"/> read, or null.</summary>
+    public DataItem? Item => Entries.Count > 0 ? Entries[0].Item : null;
+}
+
+/// <summary>Version and size of one collection's data on one node.</summary>
+public sealed record CollectionDataStatus(string Name, long Version, int Count);
+
+/// <summary>What one node holds: its metadata and the data status of each collection it has a store for.</summary>
+public sealed record NodeContent(MeshMetadata Metadata, IReadOnlyList<CollectionDataStatus> Data);
+
+/// <summary>
+/// A run of versions of a collection written by one master: from <see cref="Start"/> up to the next segment's start
+/// (or the current version for the last one). A collection's lineage is the list of its segments, oldest first.
+/// </summary>
+internal readonly record struct LineageSegment(NodeAddress Master, long Start);
+
+/// <summary>How a node answers a sync request.</summary>
+internal enum SnapshotKind : byte
+{
+    /// <summary>Only the entries newer than the requester's version: its data is a prefix of the answering node's.</summary>
+    Changes = 0,
+
+    /// <summary>Every entry, delete markers included: the requester's data took another path.</summary>
+    Full = 1,
+
+    /// <summary>The answer would exceed <c>MaxMessageSize</c>: nothing is sent.</summary>
+    TooLarge = 2,
+}
+
+/// <summary>
+/// Wire format of the data frames (little-endian). Every operation is one data frame on each hop, whatever the number
+/// of items. Building blocks:
+/// <list type="bullet">
+/// <item>name: as in <see cref="MeshMetadata"/> (uint16 length + UTF-8); key: int32 length + UTF-8;</item>
+/// <item>item: key flag (1 byte: 0 = null, 1 = key follows), [key], index count (int32) + int64 values, value length (int32) + bytes;</item>
+/// <item>operation: 0 + item (put) or 1 + key (delete); entry: 0 + version (int64) + item, or 1 + version + key (delete marker);</item>
+/// <item>lists: count (int32) + elements; lineage: count + (master address, start version (int64)) per segment.</item>
+/// </list>
+/// Frames:
+/// <list type="bullet">
+/// <item>change request, client to node: name, operations; response: status (1 byte), version (int64), master (0 or address);</item>
+/// <item>change forward, node to master: request id (uint32), name, operations; ack: id, status, version;</item>
+/// <item>replicate, master to peers: id, name, version, operations (one change); replicate ack: id, applied (1 byte);</item>
+/// <item>query request, client to node: query (1 byte), name, [key]; response: status, version, master, entries;</item>
+/// <item>query forward, node to master: id, query request; ack: id, status, version, entries;</item>
+/// <item>version notice, master to peer: name, version;</item>
+/// <item>sync request: id, name, the requester's version and lineage; snapshot: id, name, kind (1 byte), version, lineage, entries;</item>
+/// <item>content request, peer to peer: id; content: id, metadata length (int32), metadata, count (int32), then per
+/// collection its name, version (int64) and item count (int32).</item>
+/// </list>
+/// </summary>
+internal static class DataMessages
+{
+    private const int MaxKeyBytes = 64 * 1024;
+
+    // ---- Writing ----
+
+    private sealed class Writer : IDisposable
+    {
+        private readonly MemoryStream stream = new();
+
+        public Writer Byte(byte value)
+        {
+            stream.WriteByte(value);
+            return this;
+        }
+
+        public Writer Int32(int value)
+        {
+            Span<byte> buffer = stackalloc byte[sizeof(int)];
+            BinaryPrimitives.WriteInt32LittleEndian(buffer, value);
+            stream.Write(buffer);
+            return this;
+        }
+
+        public Writer Id(uint value)
+        {
+            Span<byte> buffer = stackalloc byte[sizeof(uint)];
+            BinaryPrimitives.WriteUInt32LittleEndian(buffer, value);
+            stream.Write(buffer);
+            return this;
+        }
+
+        public Writer Int64(long value)
+        {
+            Span<byte> buffer = stackalloc byte[sizeof(long)];
+            BinaryPrimitives.WriteInt64LittleEndian(buffer, value);
+            stream.Write(buffer);
+            return this;
+        }
+
+        public Writer Bytes(ReadOnlySpan<byte> bytes)
+        {
+            stream.Write(bytes);
+            return this;
+        }
+
+        public Writer Name(string name)
+        {
+            MeshMetadata.WriteName(stream, name);
+            return this;
+        }
+
+        public Writer Key(string key)
+        {
+            var bytes = Encoding.UTF8.GetBytes(key);
+            if (bytes.Length > MaxKeyBytes)
+            {
+                throw new ArgumentException($"Keys are limited to {MaxKeyBytes} UTF-8 bytes.", nameof(key));
+            }
+
+            return Int32(bytes.Length).Bytes(bytes);
+        }
+
+        public Writer Address(NodeAddress? address)
+        {
+            if (address is null)
+            {
+                return Byte(0);
+            }
+
+            Span<byte> buffer = stackalloc byte[WireFormat.MaxAddressSize];
+            return Bytes(buffer[..WireFormat.WriteAddress(buffer, address)]);
+        }
+
+        public Writer Item(DataItem item)
+        {
+            if (item.Key is null)
+            {
+                Byte(0);
+            }
+            else
+            {
+                Byte(1).Key(item.Key);
+            }
+
+            Int32(item.Indexes.Length);
+            foreach (var index in item.Indexes)
+            {
+                Int64(index);
+            }
+
+            return Int32(item.Value.Length).Bytes(item.Value);
+        }
+
+        public Writer Operations(IReadOnlyList<DataOperation> operations)
+        {
+            Int32(operations.Count);
+            foreach (var operation in operations)
+            {
+                if (operation.IsDelete)
+                {
+                    Byte(1).Key(operation.DeletedKey!);
+                }
+                else
+                {
+                    Byte(0).Item(operation.Item!);
+                }
+            }
+
+            return this;
+        }
+
+        public Writer Entries(IReadOnlyList<DataEntry> entries)
+        {
+            Int32(entries.Count);
+            foreach (var entry in entries)
+            {
+                if (entry.Item is null)
+                {
+                    Byte(1).Int64(entry.Version).Key(entry.Key);
+                }
+                else
+                {
+                    Byte(0).Int64(entry.Version).Item(entry.Item);
+                }
+            }
+
+            return this;
+        }
+
+        public Writer Lineage(IReadOnlyList<LineageSegment> lineage)
+        {
+            Int32(lineage.Count);
+            foreach (var segment in lineage)
+            {
+                Address(segment.Master).Int64(segment.Start);
+            }
+
+            return this;
+        }
+
+        public byte[] ToArray() => stream.ToArray();
+
+        public void Dispose() => stream.Dispose();
+    }
+
+    private static byte[] Build(Action<Writer> write)
+    {
+        using var writer = new Writer();
+        write(writer);
+        return writer.ToArray();
+    }
+
+    public static byte[] SerializeChange(string collection, IReadOnlyList<DataOperation> operations) =>
+        Build(w => w.Name(collection).Operations(operations));
+
+    public static byte[] SerializeForward(uint id, string collection, IReadOnlyList<DataOperation> operations) =>
+        Build(w => w.Id(id).Name(collection).Operations(operations));
+
+    public static byte[] SerializeResult(DataChangeResult result) =>
+        Build(w => w.Byte((byte)result.Status).Int64(result.Version).Address(result.Master));
+
+    public static byte[] SerializeAck(uint id, DataChangeStatus status, long version) =>
+        Build(w => w.Id(id).Byte((byte)status).Int64(version));
+
+    public static byte[] SerializeReplicate(
+        uint id, string collection, long version, IReadOnlyList<LineageSegment> lineage, IReadOnlyList<DataOperation> operations) =>
+        Build(w => w.Id(id).Name(collection).Int64(version).Lineage(lineage).Operations(operations));
+
+    public static byte[] SerializeReplicateAck(uint id, bool applied) =>
+        Build(w => w.Id(id).Byte(applied ? (byte)1 : (byte)0));
+
+    public static byte[] SerializeQuery(DataQuery query, string collection, string? key) =>
+        Build(w =>
+        {
+            w.Byte((byte)query).Name(collection);
+            if (query == DataQuery.One)
+            {
+                w.Key(key ?? throw new ArgumentNullException(nameof(key)));
+            }
+        });
+
+    public static byte[] SerializeQueryForward(uint id, DataQuery query, string collection, string? key) =>
+        Build(w => w.Id(id).Bytes(SerializeQuery(query, collection, key)));
+
+    public static byte[] SerializeQueryResult(DataQueryResult result) =>
+        Build(w => w.Byte((byte)result.Status).Int64(result.Version).Address(result.Master).Entries(result.Entries));
+
+    public static byte[] SerializeQueryAck(uint id, DataChangeStatus status, long version, IReadOnlyList<DataEntry> entries) =>
+        Build(w => w.Id(id).Byte((byte)status).Int64(version).Entries(entries));
+
+    public static byte[] SerializeNotice(string collection, long version) =>
+        Build(w => w.Name(collection).Int64(version));
+
+    public static byte[] SerializeSyncRequest(uint id, string collection, long version, IReadOnlyList<LineageSegment> lineage) =>
+        Build(w => w.Id(id).Name(collection).Int64(version).Lineage(lineage));
+
+    public static byte[] SerializeSnapshot(
+        uint id, string collection, SnapshotKind kind, long version, IReadOnlyList<LineageSegment> lineage, IReadOnlyList<DataEntry> entries) =>
+        Build(w => w.Id(id).Name(collection).Byte((byte)kind).Int64(version).Lineage(lineage).Entries(entries));
+
+    public static byte[] SerializeContent(uint id, MeshMetadata metadata, IReadOnlyList<CollectionDataStatus> data) =>
+        Build(w =>
+        {
+            var bytes = metadata.Serialize();
+            w.Id(id).Int32(bytes.Length).Bytes(bytes).Int32(data.Count);
+            foreach (var status in data)
+            {
+                w.Name(status.Name).Int64(status.Version).Int32(status.Count);
+            }
+        });
+
+    // ---- Reading ----
+
+    private ref struct Reader(ReadOnlySpan<byte> source)
+    {
+        private ReadOnlySpan<byte> rest = source;
+
+        public readonly bool End => rest.IsEmpty;
+
+        public bool Byte(out byte value)
+        {
+            value = 0;
+            if (rest.IsEmpty)
+            {
+                return false;
+            }
+
+            value = rest[0];
+            rest = rest[1..];
+            return true;
+        }
+
+        public bool Int32(out int value)
+        {
+            value = 0;
+            if (rest.Length < sizeof(int))
+            {
+                return false;
+            }
+
+            value = BinaryPrimitives.ReadInt32LittleEndian(rest);
+            rest = rest[sizeof(int)..];
+            return true;
+        }
+
+        public bool Count(out int value) => Int32(out value) && value >= 0;
+
+        public bool Id(out uint value)
+        {
+            value = 0;
+            if (rest.Length < sizeof(uint))
+            {
+                return false;
+            }
+
+            value = BinaryPrimitives.ReadUInt32LittleEndian(rest);
+            rest = rest[sizeof(uint)..];
+            return true;
+        }
+
+        public bool Int64(out long value)
+        {
+            value = 0;
+            if (rest.Length < sizeof(long))
+            {
+                return false;
+            }
+
+            value = BinaryPrimitives.ReadInt64LittleEndian(rest);
+            rest = rest[sizeof(long)..];
+            return true;
+        }
+
+        public bool Bytes(int length, out ReadOnlySpan<byte> bytes)
+        {
+            bytes = default;
+            if (length < 0 || rest.Length < length)
+            {
+                return false;
+            }
+
+            bytes = rest[..length];
+            rest = rest[length..];
+            return true;
+        }
+
+        public bool Name([NotNullWhen(true)] out string? name) =>
+            MeshMetadata.TryReadName(ref rest, out name) && MeshMetadata.NormalizeName(name) == name;
+
+        public bool Key([NotNullWhen(true)] out string? key)
+        {
+            key = null;
+            if (!Int32(out var length) || length > MaxKeyBytes || !Bytes(length, out var bytes))
+            {
+                return false;
+            }
+
+            key = Encoding.UTF8.GetString(bytes);
+            return true;
+        }
+
+        public bool Address(out NodeAddress? address)
+        {
+            address = null;
+            if (rest.IsEmpty)
+            {
+                return false;
+            }
+
+            if (rest[0] == 0)
+            {
+                rest = rest[1..];
+                return true;
+            }
+
+            return WireFormat.TryReadAddress(ref rest, out address);
+        }
+
+        public bool Item([NotNullWhen(true)] out DataItem? item)
+        {
+            item = null;
+            string? key = null;
+            if (!Byte(out var hasKey) || hasKey > 1 || (hasKey == 1 && !Key(out key)))
+            {
+                return false;
+            }
+
+            if (!Count(out var indexCount) || indexCount > rest.Length / sizeof(long))
+            {
+                return false;
+            }
+
+            var indexes = new long[indexCount];
+            for (var i = 0; i < indexCount; i++)
+            {
+                Int64(out indexes[i]);
+            }
+
+            if (!Int32(out var length) || !Bytes(length, out var value))
+            {
+                return false;
+            }
+
+            item = new DataItem(key, indexes, value.ToArray());
+            return true;
+        }
+
+        public bool Operations([NotNullWhen(true)] out IReadOnlyList<DataOperation>? operations)
+        {
+            operations = null;
+            if (!Count(out var count))
+            {
+                return false;
+            }
+
+            var list = new List<DataOperation>(Math.Min(count, 1024));
+            for (var i = 0; i < count; i++)
+            {
+                if (!Byte(out var kind))
+                {
+                    return false;
+                }
+
+                if (kind == 0 && Item(out var item))
+                {
+                    list.Add(DataOperation.Put(item));
+                }
+                else if (kind == 1 && Key(out var key))
+                {
+                    list.Add(DataOperation.Delete(key));
+                }
+                else
+                {
+                    return false;
+                }
+            }
+
+            operations = list;
+            return true;
+        }
+
+        public bool Entries([NotNullWhen(true)] out IReadOnlyList<DataEntry>? entries)
+        {
+            entries = null;
+            if (!Count(out var count))
+            {
+                return false;
+            }
+
+            var list = new List<DataEntry>(Math.Min(count, 1024));
+            for (var i = 0; i < count; i++)
+            {
+                if (!Byte(out var kind) || !Int64(out var version) || version < 0)
+                {
+                    return false;
+                }
+
+                if (kind == 0 && Item(out var item) && item.Key is not null)
+                {
+                    list.Add(new DataEntry(item.Key, version, item));
+                }
+                else if (kind == 1 && Key(out var key))
+                {
+                    list.Add(new DataEntry(key, version, null));
+                }
+                else
+                {
+                    return false;
+                }
+            }
+
+            entries = list;
+            return true;
+        }
+
+        public bool Lineage([NotNullWhen(true)] out IReadOnlyList<LineageSegment>? lineage)
+        {
+            lineage = null;
+            if (!Count(out var count) || count > rest.Length)
+            {
+                return false;
+            }
+
+            var list = new List<LineageSegment>(count);
+            for (var i = 0; i < count; i++)
+            {
+                if (!Address(out var master) || master is null || !Int64(out var start))
+                {
+                    return false;
+                }
+
+                list.Add(new LineageSegment(master, start));
+            }
+
+            lineage = list;
+            return true;
+        }
+
+        public bool Status(out DataChangeStatus status)
+        {
+            status = default;
+            if (!Byte(out var value) || value > (byte)DataChangeStatus.NotReplicated)
+            {
+                return false;
+            }
+
+            status = (DataChangeStatus)value;
+            return true;
+        }
+    }
+
+    public static bool TryParseChange(ReadOnlySpan<byte> body, [NotNullWhen(true)] out string? collection, [NotNullWhen(true)] out IReadOnlyList<DataOperation>? operations)
+    {
+        var reader = new Reader(body);
+        operations = null;
+        return reader.Name(out collection) && reader.Operations(out operations) && reader.End;
+    }
+
+    public static bool TryParseForward(
+        ReadOnlySpan<byte> body, out uint id, [NotNullWhen(true)] out string? collection, [NotNullWhen(true)] out IReadOnlyList<DataOperation>? operations)
+    {
+        var reader = new Reader(body);
+        collection = null;
+        operations = null;
+        return reader.Id(out id) && reader.Name(out collection) && reader.Operations(out operations) && reader.End;
+    }
+
+    public static bool TryParseResult(ReadOnlySpan<byte> body, [NotNullWhen(true)] out DataChangeResult? result)
+    {
+        var reader = new Reader(body);
+        result = null;
+        if (!reader.Status(out var status) || !reader.Int64(out var version) || !reader.Address(out var master) || !reader.End)
+        {
+            return false;
+        }
+
+        result = new DataChangeResult(status, version, master);
+        return true;
+    }
+
+    /// <summary>Parses a change ack body without its request id.</summary>
+    public static bool TryParseAckBody(ReadOnlySpan<byte> body, out DataChangeStatus status, out long version)
+    {
+        var reader = new Reader(body);
+        version = 0;
+        return reader.Status(out status) && reader.Int64(out version) && reader.End;
+    }
+
+    public static bool TryParseReplicate(
+        ReadOnlySpan<byte> body, out uint id, [NotNullWhen(true)] out string? collection, out long version,
+        [NotNullWhen(true)] out IReadOnlyList<LineageSegment>? lineage, [NotNullWhen(true)] out IReadOnlyList<DataOperation>? operations)
+    {
+        var reader = new Reader(body);
+        collection = null;
+        version = 0;
+        lineage = null;
+        operations = null;
+        return reader.Id(out id) && reader.Name(out collection) && reader.Int64(out version) && version > 0
+            && reader.Lineage(out lineage) && reader.Operations(out operations) && reader.End;
+    }
+
+    public static bool TryParseQuery(ReadOnlySpan<byte> body, out DataQuery query, [NotNullWhen(true)] out string? collection, out string? key)
+    {
+        var reader = new Reader(body);
+        query = default;
+        collection = null;
+        key = null;
+        if (!reader.Byte(out var value) || value > (byte)DataQuery.All)
+        {
+            return false;
+        }
+
+        query = (DataQuery)value;
+        return reader.Name(out collection) && (query != DataQuery.One || reader.Key(out key)) && reader.End;
+    }
+
+    public static bool TryParseQueryForward(ReadOnlySpan<byte> body, out uint id, out DataQuery query, [NotNullWhen(true)] out string? collection, out string? key)
+    {
+        query = default;
+        collection = null;
+        key = null;
+        if (body.Length < sizeof(uint))
+        {
+            id = 0;
+            return false;
+        }
+
+        id = BinaryPrimitives.ReadUInt32LittleEndian(body);
+        return TryParseQuery(body[sizeof(uint)..], out query, out collection, out key);
+    }
+
+    public static bool TryParseQueryResult(ReadOnlySpan<byte> body, [NotNullWhen(true)] out DataQueryResult? result)
+    {
+        var reader = new Reader(body);
+        result = null;
+        if (!reader.Status(out var status) || !reader.Int64(out var version) || !reader.Address(out var master)
+            || !reader.Entries(out var entries) || !reader.End)
+        {
+            return false;
+        }
+
+        result = new DataQueryResult(status, version, master, entries);
+        return true;
+    }
+
+    /// <summary>Parses a query ack body without its request id.</summary>
+    public static bool TryParseQueryAckBody(
+        ReadOnlySpan<byte> body, out DataChangeStatus status, out long version, [NotNullWhen(true)] out IReadOnlyList<DataEntry>? entries)
+    {
+        var reader = new Reader(body);
+        version = 0;
+        entries = null;
+        return reader.Status(out status) && reader.Int64(out version) && reader.Entries(out entries) && reader.End;
+    }
+
+    public static bool TryParseNotice(ReadOnlySpan<byte> body, [NotNullWhen(true)] out string? collection, out long version)
+    {
+        var reader = new Reader(body);
+        version = 0;
+        return reader.Name(out collection) && reader.Int64(out version) && reader.End;
+    }
+
+    public static bool TryParseSyncRequest(
+        ReadOnlySpan<byte> body, out uint id, [NotNullWhen(true)] out string? collection, out long version, [NotNullWhen(true)] out IReadOnlyList<LineageSegment>? lineage)
+    {
+        var reader = new Reader(body);
+        collection = null;
+        version = 0;
+        lineage = null;
+        return reader.Id(out id) && reader.Name(out collection) && reader.Int64(out version) && version >= 0
+            && reader.Lineage(out lineage) && reader.End;
+    }
+
+    /// <summary>Parses a snapshot body without its request id.</summary>
+    public static bool TryParseSnapshotBody(
+        ReadOnlySpan<byte> body,
+        [NotNullWhen(true)] out string? collection,
+        out SnapshotKind kind,
+        out long version,
+        [NotNullWhen(true)] out IReadOnlyList<LineageSegment>? lineage,
+        [NotNullWhen(true)] out IReadOnlyList<DataEntry>? entries)
+    {
+        var reader = new Reader(body);
+        kind = default;
+        version = 0;
+        lineage = null;
+        entries = null;
+        if (!reader.Name(out collection) || !reader.Byte(out var value) || value > (byte)SnapshotKind.TooLarge)
+        {
+            return false;
+        }
+
+        kind = (SnapshotKind)value;
+        return reader.Int64(out version) && version >= 0 && reader.Lineage(out lineage) && reader.Entries(out entries) && reader.End;
+    }
+
+    /// <summary>Parses a content body without its request id.</summary>
+    public static bool TryParseContentBody(ReadOnlySpan<byte> body, [NotNullWhen(true)] out NodeContent? content)
+    {
+        var reader = new Reader(body);
+        content = null;
+        if (!reader.Count(out var length) || !reader.Bytes(length, out var bytes) || !MeshMetadata.TryParse(bytes, out var metadata)
+            || !reader.Count(out var count))
+        {
+            return false;
+        }
+
+        var data = new List<CollectionDataStatus>(Math.Min(count, 1024));
+        for (var i = 0; i < count; i++)
+        {
+            if (!reader.Name(out var name) || !reader.Int64(out var version) || !reader.Int32(out var items))
+            {
+                return false;
+            }
+
+            data.Add(new CollectionDataStatus(name, version, items));
+        }
+
+        content = new NodeContent(metadata, data);
+        return reader.End;
+    }
+}

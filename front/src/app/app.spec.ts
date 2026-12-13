@@ -12,6 +12,7 @@ const sample: MeshStatus = {
   role: 'slave',
   controller: '127.0.0.1:6100',
   metadataVersion: 0,
+  collections: [],
   nodeCount: 3,
   connectedPeers: 1,
   activePeers: 1,
@@ -19,9 +20,9 @@ const sample: MeshStatus = {
   messagesSent: 5,
   messagesReceived: 7,
   nodes: [
-    { address: '127.0.0.1:6100', rank: 0, isSelf: false, isConnected: true, direction: 'incoming', state: 'active', metadataVersion: 0, role: 'controller', millisecondsSinceLastHeartbeat: 400, messagesSent: 5, messagesReceived: 7, bytesSent: 50, bytesReceived: 70, heartbeatsSent: 12, heartbeatsReceived: 12 },
-    { address: '127.0.0.1:6101', rank: 1, isSelf: true, isConnected: false, direction: 'none', state: 'active', metadataVersion: 0, role: 'slave', millisecondsSinceLastHeartbeat: null, messagesSent: 0, messagesReceived: 0, bytesSent: 0, bytesReceived: 0, heartbeatsSent: 0, heartbeatsReceived: 0 },
-    { address: '127.0.0.1:6102', rank: 2, isSelf: false, isConnected: true, direction: 'outgoing', state: 'disabled', metadataVersion: 0, role: 'candidate', millisecondsSinceLastHeartbeat: 3500, messagesSent: 0, messagesReceived: 0, bytesSent: 0, bytesReceived: 0, heartbeatsSent: 9, heartbeatsReceived: 9 },
+    { address: '127.0.0.1:6100', rank: 0, isSelf: false, isConnected: true, direction: 'incoming', state: 'active', metadataVersion: 0, collections: [], role: 'controller', millisecondsSinceLastHeartbeat: 400, messagesSent: 5, messagesReceived: 7, bytesSent: 50, bytesReceived: 70, heartbeatsSent: 12, heartbeatsReceived: 12 },
+    { address: '127.0.0.1:6101', rank: 1, isSelf: true, isConnected: false, direction: 'none', state: 'active', metadataVersion: 0, collections: [], role: 'slave', millisecondsSinceLastHeartbeat: null, messagesSent: 0, messagesReceived: 0, bytesSent: 0, bytesReceived: 0, heartbeatsSent: 0, heartbeatsReceived: 0 },
+    { address: '127.0.0.1:6102', rank: 2, isSelf: false, isConnected: true, direction: 'outgoing', state: 'disabled', metadataVersion: 0, collections: null, role: 'candidate', millisecondsSinceLastHeartbeat: 3500, messagesSent: 0, messagesReceived: 0, bytesSent: 0, bytesReceived: 0, heartbeatsSent: 9, heartbeatsReceived: 9 },
   ],
 };
 
@@ -33,7 +34,7 @@ describe('App', () => {
     }).compileComponents();
   });
 
-  it('renders one row per node with its heartbeat state', async () => {
+  it('renders one card per node with its heartbeat state', async () => {
     const fixture = TestBed.createComponent(App);
     const http = TestBed.inject(HttpTestingController);
 
@@ -41,16 +42,18 @@ describe('App', () => {
     http.expectOne('/api/mesh').flush(sample);
     await fixture.whenStable();
 
-    const rows = (fixture.nativeElement as HTMLElement).querySelectorAll('tbody tr');
-    expect(rows.length).toBe(3);
-    expect(rows[0].textContent).toContain('active');
-    expect(rows[0].textContent).toContain('0.4 s ago');
-    expect(rows[1].textContent).toContain('self');
-    expect(rows[2].textContent).toContain('disabled');
+    const cards = (fixture.nativeElement as HTMLElement).querySelectorAll('.node-card');
+    expect(cards.length).toBe(3);
+    expect(cards[0].textContent).toContain('active');
+    expect(cards[0].textContent).toContain('0.4 s ago');
+    expect(cards[1].classList).toContain('self');
+    expect(cards[1].textContent).toContain('this node');
+    expect(cards[2].classList).toContain('down');
+    expect(cards[2].textContent).toContain('disabled');
     fixture.destroy();
   });
 
-  it('shows the controller and highlights its row', async () => {
+  it('shows the controller and highlights its card', async () => {
     const fixture = TestBed.createComponent(App);
     const http = TestBed.inject(HttpTestingController);
 
@@ -59,12 +62,12 @@ describe('App', () => {
     await fixture.whenStable();
 
     const page = fixture.nativeElement as HTMLElement;
-    const rows = page.querySelectorAll('tbody tr');
+    const cards = page.querySelectorAll('.node-card');
     expect(page.querySelector('.controller-tile')?.textContent).toContain('127.0.0.1:6100');
-    expect(rows[0].classList).toContain('controller-row');
-    expect(rows[0].querySelector('.role-controller')).toBeTruthy();
+    expect(cards[0].classList).toContain('controller');
+    expect(cards[0].querySelector('.role-controller')).toBeTruthy();
     expect(page.textContent).toContain('Clients');
-    expect(rows[2].querySelector('.badge.role-candidate')).toBeNull(); // a disabled node's last role is not shown
+    expect(cards[2].querySelector('.badge.role-candidate')).toBeNull(); // a disabled node's last role is not shown
     fixture.destroy();
   });
 
@@ -82,6 +85,54 @@ describe('App', () => {
     expect(svg.querySelectorAll('line.link.down').length).toBe(1); // to the disabled peer
     expect(svg.querySelectorAll('.controller-ring').length).toBe(1);
     expect(svg.querySelector('g.node.self')?.textContent).toContain('1');
+    fixture.destroy();
+  });
+
+  it('lists each node\'s collections and flags a node behind the latest version', async () => {
+    const fixture = TestBed.createComponent(App);
+    const http = TestBed.inject(HttpTestingController);
+    const orders = { name: 'orders', master: '127.0.0.1:6100', dataVersion: 7, itemCount: 2 };
+    const myUsers = { name: 'my users', master: '127.0.0.1:6101', dataVersion: null, itemCount: null };
+    const nodes = [
+      { ...sample.nodes[0], metadataVersion: 3, collections: [orders, myUsers] },
+      { ...sample.nodes[1], metadataVersion: 3, collections: [orders, myUsers] },
+      { ...sample.nodes[2], metadataVersion: 1, collections: [{ ...orders, master: '127.0.0.1:6102' }] },
+    ];
+
+    await new Promise((resolve) => setTimeout(resolve));
+    http.expectOne('/api/mesh').flush({ ...sample, metadataVersion: 3, collections: [orders, myUsers], nodes });
+    await fixture.whenStable();
+
+    const page = fixture.nativeElement as HTMLElement;
+    const cards = page.querySelectorAll('.node-card');
+    expect(page.querySelector('.section-head')?.textContent).toContain('latest metadata v3');
+    expect(cards[0].querySelectorAll('.chips li').length).toBe(2);
+    expect(cards[0].textContent).toContain('my users');
+    expect(cards[0].querySelector('.badge.synced')).toBeTruthy();
+    expect(cards[2].querySelector('.version')?.textContent).toContain('v1');
+    expect(cards[2].querySelector('.badge.behind')).toBeTruthy();
+    // Each card highlights the collections its node is master of, from its own metadata.
+    expect(cards[0].querySelector('.chips li.mastered')?.textContent).toContain('orders');
+    expect(cards[1].querySelector('.chips li.mastered')?.textContent).toContain('my users');
+    expect(cards[1].querySelector('.master-of')?.textContent).toContain('Master of 1 of 2');
+    expect(cards[2].querySelectorAll('.chips li.mastered').length).toBe(1);
+    // The data version and item count of each node's copy.
+    expect(cards[0].querySelector('.chips li .data')?.textContent).toContain('v7 · 2');
+    expect(cards[0].querySelectorAll('.chips li .data').length).toBe(1);
+    fixture.destroy();
+  });
+
+  it('says when a node\'s collections are unknown', async () => {
+    const fixture = TestBed.createComponent(App);
+    const http = TestBed.inject(HttpTestingController);
+
+    await new Promise((resolve) => setTimeout(resolve));
+    http.expectOne('/api/mesh').flush(sample);
+    await fixture.whenStable();
+
+    const cards = (fixture.nativeElement as HTMLElement).querySelectorAll('.node-card');
+    expect(cards[2].textContent).toContain('did not answer');
+    expect(cards[0].textContent).toContain('No collections');
     fixture.destroy();
   });
 

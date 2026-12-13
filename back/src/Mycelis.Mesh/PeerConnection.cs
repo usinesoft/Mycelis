@@ -11,6 +11,7 @@ internal sealed class PeerCounters
     private long bytesReceived;
     private long heartbeatsSent;
     private long heartbeatsReceived;
+    private readonly long[] framesSent = new long[byte.MaxValue + 1];
 
     public long MessagesSent => Interlocked.Read(ref messagesSent);
 
@@ -23,6 +24,11 @@ internal sealed class PeerCounters
     public long HeartbeatsSent => Interlocked.Read(ref heartbeatsSent);
 
     public long HeartbeatsReceived => Interlocked.Read(ref heartbeatsReceived);
+
+    /// <summary>Frames of <paramref name="kind"/> written to this peer, every kind included (tests check frame counts).</summary>
+    public long FramesSent(MessageKind kind) => Interlocked.Read(ref framesSent[(byte)kind]);
+
+    public void OnFrameSent(MessageKind kind) => Interlocked.Increment(ref framesSent[(byte)kind]);
 
     public void OnHeartbeatSent() => Interlocked.Increment(ref heartbeatsSent);
 
@@ -69,6 +75,7 @@ internal sealed class PeerConnection(NodeAddress remote, TcpClient client, Conne
         try
         {
             await MessageFraming.WriteAsync(stream, kind, body, linked.Token).ConfigureAwait(false);
+            Counters.OnFrameSent(kind);
         }
         catch
         {

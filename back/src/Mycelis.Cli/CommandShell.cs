@@ -1,3 +1,4 @@
+using System.Text;
 using Mycelis.Mesh;
 
 namespace Mycelis.Cli;
@@ -40,6 +41,39 @@ internal sealed class CommandShell
         {
             Arguments = "<rank>",
         });
+        Add(new Command("collections", "List the collections (metadata held by the connected node).", CollectionsAsync));
+        Add(new Command("add", "Add a collection. Quote names with spaces: add \"my orders\".", (a, ct) => ChangeAsync(CollectionOperation.Add, a, ct))
+        {
+            Arguments = "<name>",
+        });
+        Add(new Command("remove", "Remove a collection.", (a, ct) => ChangeAsync(CollectionOperation.Remove, a, ct))
+        {
+            Arguments = "<name>",
+        });
+        Add(new Command("rename", "Rename a collection.", (a, ct) => ChangeAsync(CollectionOperation.Rename, a, ct))
+        {
+            Arguments = "<name> <new-name>",
+        });
+        Add(new Command("change", "Set a key of a collection to a value (UTF-8 bytes), on the collection's master.", ChangeDataAsync)
+        {
+            Arguments = "<collection> <key> <value>",
+        });
+        Add(new Command("changemany", "Set many keys at once, as one change (one version) on the collection's master.", ChangeManyAsync)
+        {
+            Arguments = "<collection> <key>=<value>...",
+        });
+        Add(new Command("delete", "Delete a key of a collection, on the collection's master.", DeleteAsync)
+        {
+            Arguments = "<collection> <key>",
+        });
+        Add(new Command("get", "Show the value of a key, read on the collection's master.", GetAsync)
+        {
+            Arguments = "<collection> <key>",
+        });
+        Add(new Command("getall", "List every key and value of a collection, read on its master.", GetAllAsync)
+        {
+            Arguments = "<collection>",
+        });
         Add(new Command("exit", "Leave the client.", (_, _) => Task.FromResult(false), "quit"));
     }
 
@@ -67,7 +101,13 @@ internal sealed class CommandShell
     /// <summary>Runs one command line. Returns <c>false</c> when the shell should stop.</summary>
     public async Task<bool> ExecuteAsync(string line, CancellationToken cancellationToken)
     {
-        var words = line.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var words = Tokenize(line);
+        if (words is null)
+        {
+            await output.WriteLineAsync("Unbalanced double quote.");
+            return true;
+        }
+
         if (words.Length == 0)
         {
             return true;
@@ -158,5 +198,258 @@ internal sealed class CommandShell
             _ => $"{node}: unexpected status {result.Status}.",
         });
         return true;
+    }
+
+    private async Task<bool> CollectionsAsync(string[] arguments, CancellationToken cancellationToken)
+    {
+        if (arguments.Length > 0)
+        {
+            await output.WriteLineAsync("'collections' takes no arguments.");
+            return true;
+        }
+
+        var metadata = await client.GetMetadataAsync(cancellationToken);
+        var count = metadata.Collections.Count;
+        await output.WriteLineAsync($"Metadata v{metadata.Version} on {client.ConnectedNode}: {count} collection{(count == 1 ? "" : "s")}");
+        var width = metadata.Collections.Select(n => n.Length).DefaultIfEmpty(0).Max();
+        foreach (var name in metadata.Collections)
+        {
+            await output.WriteLineAsync($"  {name.PadRight(width)}  master {metadata.MasterOf(name)}");
+        }
+
+        return true;
+    }
+
+    private async Task<bool> ChangeAsync(CollectionOperation operation, string[] arguments, CancellationToken cancellationToken)
+    {
+        var verb = operation.ToString().ToLowerInvariant();
+        var expected = operation == CollectionOperation.Rename ? 2 : 1;
+        if (arguments.Length != expected)
+        {
+            await output.WriteLineAsync(operation == CollectionOperation.Rename ? "Usage: rename <name> <new-name>" : $"Usage: {verb} <name>");
+            return true;
+        }
+
+        var invalid = arguments.FirstOrDefault(a => MeshMetadata.NormalizeName(a) is null);
+        if (invalid is not null)
+        {
+            await output.WriteLineAsync($"'{invalid}' is not a valid collection name.");
+            return true;
+        }
+
+        var name = MeshMetadata.NormalizeName(arguments[0])!;
+        var newName = expected == 2 ? MeshMetadata.NormalizeName(arguments[1]) : null;
+        var before = client.ConnectedNode;
+        var result = await client.ChangeCollectionAsync(new CollectionChange(operation, name, newName), cancellationToken);
+        if (before is not null && client.ConnectedNode is { } now && now != before)
+        {
+            await output.WriteLineAsync($"note: {before} is inactive or unreachable; now connected to {now}.");
+        }
+
+        var where = $"metadata v{result.MetadataVersion}, controller {result.Controller}";
+        var master = "";
+        if (result.Status == CollectionChangeStatus.Done && operation == CollectionOperation.Add)
+        {
+            // The controller pushed the new metadata before answering, so the connected node has it.
+            var assigned = (await client.GetMetadataAsync(cancellationToken)).MasterOf(name);
+            master = assigned is null ? "" : $", master {assigned}";
+        }
+
+        await output.WriteLineAsync(result.Status switch
+        {
+            CollectionChangeStatus.Done => operation switch
+            {
+                CollectionOperation.Add => $"Collection '{name}' added{master} ({where}).",
+                CollectionOperation.Remove => $"Collection '{name}' removed ({where}).",
+                _ => $"Collection '{name}' renamed to '{newName}' ({where}).",
+            },
+            CollectionChangeStatus.AlreadyExists => $"A collection named '{newName ?? name}' already exists.",
+            CollectionChangeStatus.NotFound => $"No collection named '{name}'.",
+            CollectionChangeStatus.InvalidName => "The controller rejected the name as invalid.",
+            CollectionChangeStatus.NoController => $"{client.ConnectedNode} sees no controller (election under way, or no active peer).",
+            CollectionChangeStatus.Unreachable => $"The controller {result.Controller} did not answer.",
+            CollectionChangeStatus.NotController => $"{result.Controller?.ToString() ?? "That node"} is no longer the controller; try again.",
+            CollectionChangeStatus.NoQuorum => $"The controller {result.Controller} could not reach a majority of the nodes; nothing was changed.",
+            _ => $"Unexpected status {result.Status}.",
+        });
+        return true;
+    }
+
+    private async Task<bool> ChangeDataAsync(string[] arguments, CancellationToken cancellationToken)
+    {
+        if (arguments.Length != 3)
+        {
+            await output.WriteLineAsync("Usage: change <collection> <key> <value>");
+            return true;
+        }
+
+        var collection = MeshMetadata.NormalizeName(arguments[0]);
+        if (collection is null)
+        {
+            await output.WriteLineAsync($"'{arguments[0]}' is not a valid collection name.");
+            return true;
+        }
+
+        var key = arguments[1];
+        var result = await client.PutAsync(collection, new DataItem(key, [], Encoding.UTF8.GetBytes(arguments[2])), cancellationToken);
+        await output.WriteLineAsync(result.Status == DataChangeStatus.Done
+            ? $"'{collection}': '{key}' set (version {result.Version}, master {result.Master})."
+            : Refused(result.Status, collection, result.Master));
+        return true;
+    }
+
+    private async Task<bool> ChangeManyAsync(string[] arguments, CancellationToken cancellationToken)
+    {
+        var pairs = arguments.Skip(1).Select(a => a.Split('=', 2)).ToList();
+        if (arguments.Length < 2 || pairs.Any(p => p.Length != 2))
+        {
+            await output.WriteLineAsync("Usage: changemany <collection> <key>=<value>...");
+            return true;
+        }
+
+        if (MeshMetadata.NormalizeName(arguments[0]) is not { } collection)
+        {
+            await output.WriteLineAsync($"'{arguments[0]}' is not a valid collection name.");
+            return true;
+        }
+
+        DataItem[] items = [.. pairs.Select(p => new DataItem(p[0], [], Encoding.UTF8.GetBytes(p[1])))];
+        var result = await client.PutManyAsync(collection, items, cancellationToken);
+        await output.WriteLineAsync(result.Status == DataChangeStatus.Done
+            ? $"'{collection}': {items.Length} key{(items.Length == 1 ? "" : "s")} set in one change (version {result.Version}, master {result.Master})."
+            : Refused(result.Status, collection, result.Master));
+        return true;
+    }
+
+    private async Task<bool> DeleteAsync(string[] arguments, CancellationToken cancellationToken)
+    {
+        if (arguments.Length != 2)
+        {
+            await output.WriteLineAsync("Usage: delete <collection> <key>");
+            return true;
+        }
+
+        if (MeshMetadata.NormalizeName(arguments[0]) is not { } collection)
+        {
+            await output.WriteLineAsync($"'{arguments[0]}' is not a valid collection name.");
+            return true;
+        }
+
+        var key = arguments[1];
+        var result = await client.DeleteAsync(collection, key, cancellationToken);
+        await output.WriteLineAsync(result.Status == DataChangeStatus.Done
+            ? $"'{collection}': '{key}' deleted (version {result.Version}, master {result.Master})."
+            : Refused(result.Status, collection, result.Master));
+        return true;
+    }
+
+    private async Task<bool> GetAsync(string[] arguments, CancellationToken cancellationToken)
+    {
+        if (arguments.Length != 2)
+        {
+            await output.WriteLineAsync("Usage: get <collection> <key>");
+            return true;
+        }
+
+        if (MeshMetadata.NormalizeName(arguments[0]) is not { } collection)
+        {
+            await output.WriteLineAsync($"'{arguments[0]}' is not a valid collection name.");
+            return true;
+        }
+
+        var result = await client.GetOneAsync(collection, arguments[1], cancellationToken);
+        await output.WriteLineAsync(result.Status != DataChangeStatus.Done
+            ? Refused(result.Status, collection, result.Master)
+            : result.Entries is [{ Item: { } item } entry]
+                ? $"{item.Key} = {Encoding.UTF8.GetString(item.Value)}  (set at version {entry.Version}; collection version {result.Version}, master {result.Master})"
+                : $"No key '{arguments[1]}' in '{collection}' (version {result.Version}, master {result.Master}).");
+        return true;
+    }
+
+    private async Task<bool> GetAllAsync(string[] arguments, CancellationToken cancellationToken)
+    {
+        if (arguments.Length != 1)
+        {
+            await output.WriteLineAsync("Usage: getall <collection>");
+            return true;
+        }
+
+        if (MeshMetadata.NormalizeName(arguments[0]) is not { } collection)
+        {
+            await output.WriteLineAsync($"'{arguments[0]}' is not a valid collection name.");
+            return true;
+        }
+
+        var result = await client.GetAllAsync(collection, cancellationToken);
+        if (result.Status != DataChangeStatus.Done)
+        {
+            await output.WriteLineAsync(Refused(result.Status, collection, result.Master));
+            return true;
+        }
+
+        var count = result.Entries.Count;
+        await output.WriteLineAsync($"'{collection}' version {result.Version} on master {result.Master}: {count} item{(count == 1 ? "" : "s")}");
+        var width = result.Entries.Select(e => e.Key.Length).DefaultIfEmpty(0).Max();
+        foreach (var entry in result.Entries.Where(e => e.Item is not null).OrderBy(e => e.Key, StringComparer.Ordinal))
+        {
+            await output.WriteLineAsync($"  {entry.Key.PadRight(width)} = {Encoding.UTF8.GetString(entry.Item!.Value)}  (v{entry.Version})");
+        }
+
+        return true;
+    }
+
+    /// <summary>The message for a data operation the mesh did not carry out.</summary>
+    private static string Refused(DataChangeStatus status, string collection, NodeAddress? master) => status switch
+    {
+        DataChangeStatus.UnknownCollection => $"No collection named '{collection}'.",
+        DataChangeStatus.InvalidItem => $"The store of '{collection}' refused the item.",
+        DataChangeStatus.NotMaster => $"{master?.ToString() ?? "That node"} is not the master of '{collection}' (any more); try again.",
+        DataChangeStatus.Unreachable => $"The master {master} of '{collection}' did not answer.",
+        DataChangeStatus.TooLarge => $"Too large for one message (MaxMessageSize).",
+        DataChangeStatus.NotReplicated => $"The master {master} applied the change to '{collection}', but no other node confirmed it: it is lost if the master fails now.",
+        _ => $"Unexpected status {status}.",
+    };
+
+    /// <summary>Splits a command line on spaces; double quotes group words. Returns null on an unbalanced quote.</summary>
+    internal static string[]? Tokenize(string line)
+    {
+        List<string> words = [];
+        var current = new System.Text.StringBuilder();
+        var quoted = false;
+        var inWord = false;
+        foreach (var c in line)
+        {
+            if (c == '"')
+            {
+                quoted = !quoted;
+                inWord = true;
+            }
+            else if (char.IsWhiteSpace(c) && !quoted)
+            {
+                if (inWord)
+                {
+                    words.Add(current.ToString());
+                    current.Clear();
+                    inWord = false;
+                }
+            }
+            else
+            {
+                current.Append(c);
+                inWord = true;
+            }
+        }
+
+        if (quoted)
+        {
+            return null;
+        }
+
+        if (inWord)
+        {
+            words.Add(current.ToString());
+        }
+
+        return [.. words];
     }
 }

@@ -46,6 +46,63 @@ public interface IMeshClient
     /// </summary>
     /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
     Task<NodeCommandResult> SendCommandAsync(NodeCommand command, int rank, CancellationToken cancellationToken = default);
+
+    /// <summary>Reads the metadata (version and collections) held by the connected node.</summary>
+    /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
+    Task<MeshMetadata> GetMetadataAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Asks for a collection change. The connected node applies it if it is the controller, otherwise routes it to the
+    /// controller. Names are trimmed. If the connected node sees no controller because it is inactive (it gets no
+    /// heartbeats, so it can not know), the client moves to an active node as <see cref="GetTopologyAsync"/> does and
+    /// sends the change once more from there.
+    /// </summary>
+    /// <exception cref="ArgumentException">A name is not valid (<see cref="MeshMetadata.NormalizeName"/>).</exception>
+    /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
+    Task<CollectionChangeResult> ChangeCollectionAsync(CollectionChange change, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Adds or replaces <paramref name="item"/> in <paramref name="collection"/>. The connected node applies it if it is
+    /// the collection's master, otherwise routes it to the master, which replicates it to the other nodes.
+    /// </summary>
+    /// <exception cref="ArgumentException">The collection name is not valid.</exception>
+    /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
+    Task<DataChangeResult> PutAsync(string collection, DataItem item, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Adds or replaces many items at once: one request frame, applied by the collection's master as one change (one
+    /// version), replicated in one frame per node. All or nothing.
+    /// </summary>
+    /// <exception cref="ArgumentException">The collection name is not valid, there are no items, or the request is over <see cref="MeshClientOptions.MaxMessageSize"/>.</exception>
+    /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
+    Task<DataChangeResult> PutManyAsync(string collection, IReadOnlyList<DataItem> items, CancellationToken cancellationToken = default);
+
+    /// <summary>Deletes the item stored under <paramref name="key"/> (the master keeps a delete marker so replicas catch up).</summary>
+    /// <exception cref="ArgumentException">The collection name is not valid.</exception>
+    /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
+    Task<DataChangeResult> DeleteAsync(string collection, string key, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Applies puts and deletes as one change (one version, all or nothing), routed to the collection's master. Done
+    /// means the master applied it and at least one replica confirmed it; NotReplicated means the master applied it but
+    /// no replica confirmed it in time.
+    /// </summary>
+    /// <exception cref="ArgumentException">The collection name is not valid, there are no operations, or the request is over <see cref="MeshClientOptions.MaxMessageSize"/>.</exception>
+    /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
+    Task<DataChangeResult> ApplyAsync(string collection, IReadOnlyList<DataOperation> operations, CancellationToken cancellationToken = default);
+
+    /// <summary>The item stored under <paramref name="key"/>, read on the collection's master (the request is routed there).</summary>
+    /// <exception cref="ArgumentException">The collection name is not valid.</exception>
+    /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
+    Task<DataQueryResult> GetOneAsync(string collection, string key, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Every item of the collection, read on its master (the request is routed there) and returned in one frame:
+    /// TooLarge if they do not fit in <c>MaxMessageSize</c>.
+    /// </summary>
+    /// <exception cref="ArgumentException">The collection name is not valid.</exception>
+    /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
+    Task<DataQueryResult> GetAllAsync(string collection, CancellationToken cancellationToken = default);
 }
 
 /// <summary>
@@ -164,6 +221,109 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
         return NodeCommandMessages.TryParseResult(response, out var result)
             ? result
             : throw new MeshClientException($"Malformed command result received from {ConnectedNode}.");
+    }
+
+    public async Task<MeshMetadata> GetMetadataAsync(CancellationToken cancellationToken = default)
+    {
+        var response = await RequestAsync(MessageKind.MetadataRequest, ReadOnlyMemory<byte>.Empty, MessageKind.Metadata, cancellationToken)
+            .ConfigureAwait(false);
+        return MeshMetadata.TryParse(response, out var metadata)
+            ? metadata
+            : throw new MeshClientException($"Malformed metadata received from {ConnectedNode}.");
+    }
+
+    public async Task<CollectionChangeResult> ChangeCollectionAsync(CollectionChange change, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(change);
+        var name = MeshMetadata.NormalizeName(change.Name)
+            ?? throw new ArgumentException($"'{change.Name}' is not a valid collection name.", nameof(change));
+        var newName = change.Operation == CollectionOperation.Rename
+            ? MeshMetadata.NormalizeName(change.NewName) ?? throw new ArgumentException($"'{change.NewName}' is not a valid collection name.", nameof(change))
+            : null;
+
+        var request = CollectionChangeMessages.SerializeRequest(change with { Name = name, NewName = newName });
+        var result = await SendChangeAsync(request, cancellationToken).ConfigureAwait(false);
+        if (result.Status == CollectionChangeStatus.NoController)
+        {
+            var before = ConnectedNode;
+            var topology = await GetTopologyAsync(cancellationToken).ConfigureAwait(false);
+            if (topology.SourceIsActive && topology.Source != before)
+            {
+                result = await SendChangeAsync(request, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        return result;
+    }
+
+    public Task<DataChangeResult> PutAsync(string collection, DataItem item, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        return ApplyAsync(collection, [DataOperation.Put(item)], cancellationToken);
+    }
+
+    public Task<DataChangeResult> PutManyAsync(string collection, IReadOnlyList<DataItem> items, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        return ApplyAsync(collection, [.. items.Select(DataOperation.Put)], cancellationToken);
+    }
+
+    public Task<DataChangeResult> DeleteAsync(string collection, string key, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        return ApplyAsync(collection, [DataOperation.Delete(key)], cancellationToken);
+    }
+
+    public async Task<DataChangeResult> ApplyAsync(string collection, IReadOnlyList<DataOperation> operations, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(operations);
+        var name = ValidCollection(collection);
+        if (operations.Count == 0)
+        {
+            throw new ArgumentException("A change needs at least one operation.", nameof(operations));
+        }
+
+        var request = DataMessages.SerializeChange(name, operations);
+        if (request.Length + 1L > options.MaxMessageSize)
+        {
+            throw new ArgumentException($"The request ({request.Length} bytes) exceeds the {options.MaxMessageSize}-byte message limit.", nameof(operations));
+        }
+
+        var response = await RequestAsync(MessageKind.DataPutRequest, request, MessageKind.DataPutResponse, cancellationToken).ConfigureAwait(false);
+        return DataMessages.TryParseResult(response, out var result)
+            ? result
+            : throw new MeshClientException($"Malformed data change result received from {ConnectedNode}.");
+    }
+
+    public Task<DataQueryResult> GetOneAsync(string collection, string key, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        return QueryAsync(DataQuery.One, collection, key, cancellationToken);
+    }
+
+    public Task<DataQueryResult> GetAllAsync(string collection, CancellationToken cancellationToken = default) =>
+        QueryAsync(DataQuery.All, collection, null, cancellationToken);
+
+    private async Task<DataQueryResult> QueryAsync(DataQuery query, string collection, string? key, CancellationToken cancellationToken)
+    {
+        var request = DataMessages.SerializeQuery(query, ValidCollection(collection), key);
+        var response = await RequestAsync(MessageKind.DataQueryRequest, request, MessageKind.DataQueryResponse, cancellationToken).ConfigureAwait(false);
+        return DataMessages.TryParseQueryResult(response, out var result)
+            ? result
+            : throw new MeshClientException($"Malformed data query result received from {ConnectedNode}.");
+    }
+
+    private static string ValidCollection(string collection) =>
+        MeshMetadata.NormalizeName(collection)
+            ?? throw new ArgumentException($"'{collection}' is not a valid collection name.", nameof(collection));
+
+    private async Task<CollectionChangeResult> SendChangeAsync(byte[] request, CancellationToken cancellationToken)
+    {
+        var response = await RequestAsync(MessageKind.CollectionChangeRequest, request, MessageKind.CollectionChangeResponse, cancellationToken)
+            .ConfigureAwait(false);
+        return CollectionChangeMessages.TryParseResult(response, out var result)
+            ? result
+            : throw new MeshClientException($"Malformed collection change result received from {ConnectedNode}.");
     }
 
     public async ValueTask DisposeAsync()

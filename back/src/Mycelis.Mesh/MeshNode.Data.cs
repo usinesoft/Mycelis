@@ -1,0 +1,852 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging;
+
+namespace Mycelis.Mesh;
+
+/// <summary>
+/// Collection data: every node keeps a <see cref="CollectionStore"/> per collection of its metadata. Only the
+/// collection's master changes the data.
+/// <list type="bullet">
+/// <item><b>Changes.</b> The master applies a change at the next version, sends it to its active peers in one frame
+/// each, and answers Done once at least one replica confirmed it (NotReplicated otherwise).</item>
+/// <item><b>Lineage.</b> Each node knows, per collection, the masters its data came from: a list of (master, first
+/// version written). Data A is a prefix of data B when A's lineage is a prefix of B's and A's version does not go
+/// past the segment it ends in. A replica applies a change only when its data is a prefix of the master's and the
+/// change makes the next version; otherwise it syncs.</item>
+/// <item><b>Sync (catch-up).</b> The requester sends its version and lineage. When its data is a prefix of the
+/// answering node's, the answer holds only the entries changed after its version (delete markers included);
+/// otherwise every entry.</item>
+/// <item><b>Take-over.</b> A node named master is not <c>Ready</c> until it caught up with the most advanced active
+/// peer (all active peers must answer); until then it serves no change and no read. It retries at every heartbeat
+/// cycle.</item>
+/// </list>
+/// </summary>
+public sealed partial class MeshNode
+{
+    private readonly Func<string, CollectionStore> storeFactory;
+    private readonly ConcurrentDictionary<string, CollectionState> stores = new(StringComparer.Ordinal);
+    private readonly Lock storesSync = new();
+
+    // Entries received in sync answers (changes or full copies), for tests.
+    private long entriesSynced;
+
+    // The metadata the stores were last reconciled with (under storesSync).
+    private MeshMetadata reconciled = MeshMetadata.Initial;
+
+    private sealed class CollectionState(CollectionStore store, LineageSegment[] lineage)
+    {
+        public CollectionStore Store { get; } = store;
+
+        /// <summary>Guards <see cref="Store"/> and <see cref="Lineage"/>.</summary>
+        public Lock Sync { get; } = new();
+
+        /// <summary>Master side: one change, read or take-over at a time, so changes reach every peer in version order.</summary>
+        public SemaphoreSlim Writes { get; } = new(1, 1);
+
+        /// <summary>The masters this node's data came from, oldest first.</summary>
+        public LineageSegment[] Lineage { get; set; } = lineage;
+
+        /// <summary>As master: caught up with the most advanced active peer, so it may serve changes and reads.</summary>
+        public volatile bool Ready;
+
+        /// <summary>1 while a sync request is under way.</summary>
+        public int Syncing;
+
+        /// <summary>1 if another sync was asked for during the current one: it runs again when that one ends.</summary>
+        public int SyncAgain;
+    }
+
+    /// <summary>The data version of <paramref name="collection"/> on this node, or null if it has no such collection.</summary>
+    public long? GetDataVersion(string collection) =>
+        stores.TryGetValue(collection, out var state) ? Read(state, s => s.Version) : null;
+
+    /// <summary>This node's copy of the item stored under <paramref name="key"/>, or null (it may be behind the master).</summary>
+    public DataItem? GetItem(string collection, string key) => GetEntry(collection, key)?.Item;
+
+    /// <summary>This node's copy of the item stored under <paramref name="key"/>, with its version, or null.</summary>
+    public DataEntry? GetEntry(string collection, string key) =>
+        stores.TryGetValue(collection, out var state) ? Read(state, s => s.Get(key)) : null;
+
+    /// <summary>Version and item count of every collection on this node, in metadata order.</summary>
+    public IReadOnlyList<CollectionDataStatus> DataStatus =>
+        [.. Metadata.Collections
+            .Select(name => stores.TryGetValue(name, out var state)
+                ? Read(state, s => new CollectionDataStatus(name, s.Version, s.Count))
+                : null)
+            .OfType<CollectionDataStatus>()];
+
+    private static T Read<T>(CollectionState state, Func<CollectionStore, T> read)
+    {
+        lock (state.Sync)
+        {
+            return read(state.Store);
+        }
+    }
+
+    /// <summary>
+    /// Whether data at (<paramref name="version"/>, <paramref name="lineage"/>) is a prefix of the data at
+    /// (<paramref name="ofVersion"/>, <paramref name="ofLineage"/>): same masters for the same versions, not further.
+    /// </summary>
+    internal static bool IsPrefix(IReadOnlyList<LineageSegment> lineage, long version, IReadOnlyList<LineageSegment> ofLineage, long ofVersion)
+    {
+        if (lineage.Count == 0)
+        {
+            return version == 0;
+        }
+
+        if (lineage.Count > ofLineage.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < lineage.Count; i++)
+        {
+            if (lineage[i] != ofLineage[i])
+            {
+                return false;
+            }
+        }
+
+        var last = lineage.Count - 1;
+        var end = last + 1 < ofLineage.Count ? ofLineage[last + 1].Start - 1 : ofVersion;
+        return version <= end;
+    }
+
+    // ---- Changes ----
+
+    /// <summary>Adds or replaces <paramref name="item"/>; see <see cref="ApplyAsync"/>.</summary>
+    public Task<DataChangeResult> PutAsync(string collection, DataItem item, CancellationToken cancellationToken = default) =>
+        ApplyAsync(collection, [DataOperation.Put(item)], cancellationToken);
+
+    /// <summary>Adds or replaces every item, as one change; see <see cref="ApplyAsync"/>.</summary>
+    public Task<DataChangeResult> PutManyAsync(string collection, IReadOnlyList<DataItem> items, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        return ApplyAsync(collection, [.. items.Select(DataOperation.Put)], cancellationToken);
+    }
+
+    /// <summary>Deletes the item stored under <paramref name="key"/> (a delete marker records it); see <see cref="ApplyAsync"/>.</summary>
+    public Task<DataChangeResult> DeleteAsync(string collection, string key, CancellationToken cancellationToken = default) =>
+        ApplyAsync(collection, [DataOperation.Delete(key)], cancellationToken);
+
+    /// <summary>
+    /// Applies <paramref name="operations"/> to <paramref name="collection"/> as one change (one version, one frame on
+    /// each hop, all or nothing): here if this node is the collection's master, otherwise by routing it to the master
+    /// and waiting up to <see cref="MeshOptions.ForwardTimeout"/> for the answer. Done means the master applied it and at
+    /// least one replica confirmed it.
+    /// </summary>
+    public async Task<DataChangeResult> ApplyAsync(string collection, IReadOnlyList<DataOperation> operations, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(collection);
+        ArgumentNullException.ThrowIfNull(operations);
+        var master = Metadata.MasterOf(collection);
+        if (master is null)
+        {
+            return new DataChangeResult(DataChangeStatus.UnknownCollection, 0, null);
+        }
+
+        if (master == Self)
+        {
+            return await ApplyAsMasterAsync(collection, operations, cancellationToken).ConfigureAwait(false);
+        }
+
+        var ack = ConnectionTo(master) is { } connection
+            ? await RequestFromPeerAsync(
+                connection, MessageKind.DataPutForward, id => DataMessages.SerializeForward(id, collection, operations), cancellationToken)
+                .ConfigureAwait(false)
+            : null;
+
+        return ack is not null && DataMessages.TryParseAckBody(ack, out var status, out var version)
+            ? new DataChangeResult(status, version, master)
+            : new DataChangeResult(DataChangeStatus.Unreachable, GetDataVersion(collection) ?? 0, master);
+    }
+
+    /// <summary>The master's side of a change: apply at the next version, replicate, wait for one confirmation.</summary>
+    private async Task<DataChangeResult> ApplyAsMasterAsync(string collection, IReadOnlyList<DataOperation> operations, CancellationToken cancellationToken)
+    {
+        if (!stores.TryGetValue(collection, out var state))
+        {
+            return new DataChangeResult(DataChangeStatus.UnknownCollection, 0, Metadata.MasterOf(collection));
+        }
+
+        await EnsureReadyAsync(state, collection, cancellationToken).ConfigureAwait(false);
+        await state.Writes.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!IsActive || Metadata.MasterOf(collection) != Self || !state.Ready)
+            {
+                return new DataChangeResult(DataChangeStatus.NotMaster, Read(state, s => s.Version), Metadata.MasterOf(collection));
+            }
+
+            long current;
+            LineageSegment[] lineage;
+            lock (state.Sync)
+            {
+                current = state.Store.Version;
+                lineage = state.Lineage;
+                if (operations.Count == 0 || !operations.All(state.Store.CanApply))
+                {
+                    return new DataChangeResult(DataChangeStatus.InvalidItem, current, Self);
+                }
+            }
+
+            // Check the frame before changing anything: a peer drops a connection that sends a frame over its limit.
+            var version = current + 1;
+            if (DataMessages.SerializeReplicate(0, collection, version, lineage, operations).Length + 1L > options.MaxMessageSize)
+            {
+                return new DataChangeResult(DataChangeStatus.TooLarge, current, Self);
+            }
+
+            lock (state.Sync)
+            {
+                state.Store.Apply(operations, version);
+            }
+
+            logger.LogDebug("{Collection} v{Version}: {Count} operation(s)", collection, version, operations.Count);
+            var confirmed = await ReplicateAsync(collection, version, lineage, operations, cancellationToken).ConfigureAwait(false);
+            if (!confirmed)
+            {
+                logger.LogWarning("{Collection} v{Version}: no replica confirmed the change", collection, version);
+            }
+
+            return new DataChangeResult(confirmed ? DataChangeStatus.Done : DataChangeStatus.NotReplicated, version, Self);
+        }
+        finally
+        {
+            state.Writes.Release();
+        }
+    }
+
+    /// <summary>
+    /// Sends the change to every active peer (all sends complete before returning, so the next change follows it on
+    /// every connection), then waits up to <see cref="MeshOptions.ForwardTimeout"/> for one replica to confirm it.
+    /// </summary>
+    private async Task<bool> ReplicateAsync(
+        string collection, long version, LineageSegment[] lineage, IReadOnlyList<DataOperation> operations, CancellationToken cancellationToken)
+    {
+        PeerConnection[] targets;
+        lock (sync)
+        {
+            targets = [.. connections.Values.Where(c => health.IsActive(c.Remote))];
+        }
+
+        var requests = targets.Select(connection =>
+        {
+            var id = (uint)Interlocked.Increment(ref lastRequestId);
+            var answer = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            pendingRequests[id] = answer;
+            return (Connection: connection, Id: id, Answer: answer);
+        }).ToList();
+
+        try
+        {
+            await Task.WhenAll(requests.Select(r =>
+                SendQuietlyAsync(r.Connection, MessageKind.DataReplicate, DataMessages.SerializeReplicate(r.Id, collection, version, lineage, operations))))
+                .ConfigureAwait(false);
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
+            var deadline = Task.Delay(options.ForwardTimeout, timeProvider, timeout.Token);
+            List<Task<byte[]>> waiting = [.. requests.Select(r => r.Answer.Task)];
+            while (waiting.Count > 0)
+            {
+                var done = await Task.WhenAny([.. waiting, deadline]).ConfigureAwait(false);
+                if (done == deadline)
+                {
+                    return false;
+                }
+
+                var answer = (Task<byte[]>)done;
+                waiting.Remove(answer);
+                if (await answer.ConfigureAwait(false) is [1])
+                {
+                    await timeout.CancelAsync().ConfigureAwait(false);
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+        finally
+        {
+            foreach (var request in requests)
+            {
+                pendingRequests.TryRemove(request.Id, out _);
+            }
+        }
+    }
+
+    private void OnForwardedChange(PeerConnection connection, ReadOnlySpan<byte> body)
+    {
+        if (!DataMessages.TryParseForward(body, out var id, out var collection, out var operations))
+        {
+            logger.LogWarning("Ignored invalid data change from {Remote}", connection.Remote);
+            return;
+        }
+
+        _ = ApplyForwardedChangeAsync(connection, id, collection, operations);
+    }
+
+    private async Task ApplyForwardedChangeAsync(PeerConnection connection, uint id, string collection, IReadOnlyList<DataOperation> operations)
+    {
+        try
+        {
+            var result = await ApplyAsMasterAsync(collection, operations, lifetime.Token).ConfigureAwait(false);
+            await SendQuietlyAsync(connection, MessageKind.DataPutAck, DataMessages.SerializeAck(id, result.Status, result.Version)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// A replica receives a change from the master: applied (and confirmed) if this node's data is a prefix of the
+    /// master's and the change makes the next version; confirmed without applying if already held; otherwise refused,
+    /// and the replica catches up.
+    /// </summary>
+    private void OnDataReplicate(PeerConnection connection, ReadOnlySpan<byte> body)
+    {
+        if (!DataMessages.TryParseReplicate(body, out var id, out var collection, out var version, out var lineage, out var operations))
+        {
+            logger.LogWarning("Ignored invalid data change from {Remote}", connection.Remote);
+            return;
+        }
+
+        var applied = false;
+        if (IsActive && Metadata.MasterOf(collection) == connection.Remote && stores.TryGetValue(collection, out var state))
+        {
+            lock (state.Sync)
+            {
+                var local = state.Store.Version;
+                if (version == local + 1 && IsPrefix(state.Lineage, local, lineage, version) && operations.All(state.Store.CanApply))
+                {
+                    state.Store.Apply(operations, version);
+                    state.Lineage = [.. lineage];
+                    applied = true;
+                }
+                else if (version <= local && IsPrefix(lineage, version, state.Lineage, local))
+                {
+                    applied = true; // Already held.
+                }
+            }
+
+            if (!applied)
+            {
+                _ = SyncAsync(state, collection, connection);
+            }
+        }
+
+        _ = SendQuietlyAsync(connection, MessageKind.DataReplicateAck, DataMessages.SerializeReplicateAck(id, applied));
+    }
+
+    // ---- Reads ----
+
+    /// <summary>The item stored under <paramref name="key"/>, read on the collection's master (routed if needed).</summary>
+    public Task<DataQueryResult> GetOneAsync(string collection, string key, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        return QueryAsync(DataQuery.One, collection, key, cancellationToken);
+    }
+
+    /// <summary>Every item of <paramref name="collection"/>, read on its master (routed if needed), in one frame.</summary>
+    public Task<DataQueryResult> GetAllAsync(string collection, CancellationToken cancellationToken = default) =>
+        QueryAsync(DataQuery.All, collection, null, cancellationToken);
+
+    private async Task<DataQueryResult> QueryAsync(DataQuery query, string collection, string? key, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(collection);
+        var master = Metadata.MasterOf(collection);
+        if (master is null)
+        {
+            return new DataQueryResult(DataChangeStatus.UnknownCollection, 0, null, []);
+        }
+
+        if (master == Self)
+        {
+            var (status, version, entries) = await QueryAsMasterAsync(query, collection, key, cancellationToken).ConfigureAwait(false);
+            return new DataQueryResult(status, version, Self, entries);
+        }
+
+        var ack = ConnectionTo(master) is { } connection
+            ? await RequestFromPeerAsync(
+                connection, MessageKind.DataQueryForward, id => DataMessages.SerializeQueryForward(id, query, collection, key), cancellationToken)
+                .ConfigureAwait(false)
+            : null;
+
+        return ack is not null && DataMessages.TryParseQueryAckBody(ack, out var ackStatus, out var ackVersion, out var ackEntries)
+            ? new DataQueryResult(ackStatus, ackVersion, master, ackEntries)
+            : new DataQueryResult(DataChangeStatus.Unreachable, GetDataVersion(collection) ?? 0, master, []);
+    }
+
+    /// <summary>
+    /// The master's side of a read. Takes <c>Writes</c> and needs <c>Ready</c>, so a read never sees data a take-over
+    /// has not caught up yet. The answer must fit one frame, or the result is TooLarge.
+    /// </summary>
+    private async Task<(DataChangeStatus Status, long Version, IReadOnlyList<DataEntry> Entries)> QueryAsMasterAsync(
+        DataQuery query, string collection, string? key, CancellationToken cancellationToken)
+    {
+        if (!stores.TryGetValue(collection, out var state))
+        {
+            return (DataChangeStatus.UnknownCollection, 0, []);
+        }
+
+        await EnsureReadyAsync(state, collection, cancellationToken).ConfigureAwait(false);
+        await state.Writes.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!IsActive || Metadata.MasterOf(collection) != Self || !state.Ready)
+            {
+                return (DataChangeStatus.NotMaster, Read(state, s => s.Version), []);
+            }
+
+            var (version, entries) = Read(state, s => (s.Version, query == DataQuery.One ? One(s.Get(key!)) : s.Items));
+
+            // The forwarded answer is the biggest frame: id + status + version + entries.
+            var size = DataMessages.SerializeQueryAck(0, DataChangeStatus.Done, version, entries).Length + 1L + WireFormat.MaxAddressSize;
+            return size > options.MaxMessageSize
+                ? (DataChangeStatus.TooLarge, version, [])
+                : (DataChangeStatus.Done, version, entries);
+        }
+        finally
+        {
+            state.Writes.Release();
+        }
+    }
+
+    private static IReadOnlyList<DataEntry> One(DataEntry? entry) => entry is null ? [] : [entry];
+
+    private void OnForwardedQuery(PeerConnection connection, ReadOnlySpan<byte> body)
+    {
+        if (!DataMessages.TryParseQueryForward(body, out var id, out var query, out var collection, out var key))
+        {
+            logger.LogWarning("Ignored invalid data query from {Remote}", connection.Remote);
+            return;
+        }
+
+        _ = ApplyForwardedQueryAsync(connection, id, query, collection, key);
+    }
+
+    private async Task ApplyForwardedQueryAsync(PeerConnection connection, uint id, DataQuery query, string collection, string? key)
+    {
+        try
+        {
+            var (status, version, entries) = await QueryAsMasterAsync(query, collection, key, lifetime.Token).ConfigureAwait(false);
+            await SendQuietlyAsync(connection, MessageKind.DataQueryAck, DataMessages.SerializeQueryAck(id, status, version, entries)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    // ---- Catch-up ----
+
+    /// <summary>
+    /// Catches up from <paramref name="connection"/>'s peer. If a sync is already under way, it runs once more when that
+    /// one ends: its answer may predate what led to this call.
+    /// </summary>
+    private async Task SyncAsync(CollectionState state, string collection, PeerConnection connection)
+    {
+        if (Interlocked.Exchange(ref state.Syncing, 1) == 1)
+        {
+            Volatile.Write(ref state.SyncAgain, 1);
+            return;
+        }
+
+        try
+        {
+            do
+            {
+                Volatile.Write(ref state.SyncAgain, 0);
+                await SyncOnceAsync(state, collection, connection).ConfigureAwait(false);
+            }
+            while (Volatile.Read(ref state.SyncAgain) == 1 && !lifetime.IsCancellationRequested);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            Volatile.Write(ref state.Syncing, 0);
+        }
+    }
+
+    /// <summary>
+    /// Asks the peer for what this node lacks: the changes after its version, or a full copy if its data is not a prefix
+    /// of the peer's. Returns whether this node now holds the peer's version.
+    /// </summary>
+    /// <param name="takeOver">
+    /// This node is master and catching up before it serves. Otherwise a master never loads data: its own is the
+    /// reference, and a sync started before it took over must not overwrite later changes.
+    /// </param>
+    private async Task<bool> SyncOnceAsync(CollectionState state, string collection, PeerConnection connection, bool takeOver = false)
+    {
+        var (local, lineage) = ReadVersionAndLineage(state);
+        var answer = await RequestFromPeerAsync(
+            connection, MessageKind.DataSyncRequest, id => DataMessages.SerializeSyncRequest(id, collection, local, lineage), lifetime.Token)
+            .ConfigureAwait(false);
+        if (answer is null)
+        {
+            return false;
+        }
+
+        if (!DataMessages.TryParseSnapshotBody(answer, out var name, out var kind, out var version, out var theirs, out var entries) || name != collection)
+        {
+            logger.LogWarning("Ignored invalid copy of {Collection} from {Remote}", collection, connection.Remote);
+            return false;
+        }
+
+        Interlocked.Add(ref entriesSynced, entries.Count);
+        if (kind == SnapshotKind.TooLarge)
+        {
+            logger.LogError("{Collection}: the data to catch up from {Remote} exceeds MaxMessageSize", collection, connection.Remote);
+            return false;
+        }
+
+        lock (state.Sync)
+        {
+            if (!takeOver && Metadata.MasterOf(collection) == Self)
+            {
+                return false;
+            }
+
+            if (kind == SnapshotKind.Changes && version >= state.Store.Version && IsPrefix(state.Lineage, state.Store.Version, theirs, version))
+            {
+                state.Store.CatchUp(entries, version);
+                state.Lineage = [.. theirs];
+                logger.LogInformation("{Collection}: caught up to v{Version} with {Count} entries from {Remote}", collection, version, entries.Count, connection.Remote);
+            }
+            else if (kind == SnapshotKind.Full && (version > state.Store.Version || !state.Lineage.SequenceEqual(theirs)))
+            {
+                state.Store.Load(entries, version);
+                state.Lineage = [.. theirs];
+                logger.LogInformation("{Collection}: loaded v{Version} ({Count} entries) from {Remote}", collection, version, entries.Count, connection.Remote);
+            }
+
+            return state.Store.Version >= version;
+        }
+    }
+
+    private static (long Version, LineageSegment[] Lineage) ReadVersionAndLineage(CollectionState state)
+    {
+        lock (state.Sync)
+        {
+            return (state.Store.Version, state.Lineage);
+        }
+    }
+
+    /// <summary>Answers a sync request with the changes the requester lacks, or a full copy.</summary>
+    private void OnDataSyncRequest(PeerConnection connection, ReadOnlySpan<byte> body)
+    {
+        if (!DataMessages.TryParseSyncRequest(body, out var id, out var collection, out var version, out var lineage)
+            || !stores.TryGetValue(collection, out var state))
+        {
+            return; // The requester times out.
+        }
+
+        byte[] snapshot;
+        lock (state.Sync)
+        {
+            var current = state.Store.Version;
+            var changes = IsPrefix(lineage, version, state.Lineage, current);
+            snapshot = DataMessages.SerializeSnapshot(
+                id, collection, changes ? SnapshotKind.Changes : SnapshotKind.Full, current, state.Lineage,
+                changes ? state.Store.ChangesSince(version) : state.Store.Entries);
+            if (snapshot.Length + 1L > options.MaxMessageSize)
+            {
+                snapshot = DataMessages.SerializeSnapshot(id, collection, SnapshotKind.TooLarge, current, state.Lineage, []);
+            }
+        }
+
+        _ = SendQuietlyAsync(connection, MessageKind.DataSnapshot, snapshot);
+    }
+
+    /// <summary>
+    /// A peer became active in our view. We may have missed its changes, and it may have missed ours (we sent none
+    /// while it was disabled here, even if it never saw us disabled): catch up on the collections it is master of, and
+    /// tell it our version of the collections we serve as master.
+    /// </summary>
+    private void OnPeerActivated(PeerConnection connection)
+    {
+        var current = Metadata;
+        foreach (var collection in current.CollectionsOf(connection.Remote))
+        {
+            if (stores.TryGetValue(collection, out var state))
+            {
+                _ = SyncAsync(state, collection, connection);
+            }
+        }
+
+        foreach (var collection in current.CollectionsOf(Self))
+        {
+            if (stores.TryGetValue(collection, out var state) && state.Ready)
+            {
+                _ = SendQuietlyAsync(connection, MessageKind.DataVersionNotice, DataMessages.SerializeNotice(collection, Read(state, s => s.Version)));
+            }
+        }
+    }
+
+    /// <summary>A master tells us its version of a collection: catch up if we are behind it.</summary>
+    private void OnDataVersionNotice(PeerConnection connection, ReadOnlySpan<byte> body)
+    {
+        if (!DataMessages.TryParseNotice(body, out var collection, out var version)
+            || Metadata.MasterOf(collection) != connection.Remote
+            || !stores.TryGetValue(collection, out var state))
+        {
+            return;
+        }
+
+        var (local, lineage) = ReadVersionAndLineage(state);
+        if (version > local || lineage.Length == 0 || lineage[^1].Master != connection.Remote)
+        {
+            _ = SyncAsync(state, collection, connection);
+        }
+    }
+
+    // ---- Stores and masters ----
+
+    /// <summary>
+    /// Brings the stores in line with the metadata after it changed: creates stores for new collections, moves the
+    /// store of a renamed one, drops removed ones; a replica of a collection that changed master catches up from it,
+    /// and this node, when it became master, is not Ready until it took over.
+    /// </summary>
+    private void ReconcileStores()
+    {
+        List<(string Collection, NodeAddress Master)> toSync = [];
+        List<string> toTakeOver = [];
+        lock (storesSync)
+        {
+            var previous = reconciled;
+            var current = Metadata;
+            if (current.Version <= previous.Version)
+            {
+                return;
+            }
+
+            reconciled = current;
+            var oneStep = current.Version == previous.Version + 1;
+            var removed = previous.Collections.Where(c => !current.Contains(c)).ToList();
+            var added = current.Collections.Where(c => !previous.Contains(c)).ToList();
+
+            // One step from the previous version, one name out and one in at the same position: a rename.
+            if (oneStep && removed.Count == 1 && added.Count == 1
+                && previous.Collections.ToList().IndexOf(removed[0]) == current.Collections.ToList().IndexOf(added[0])
+                && stores.TryRemove(removed[0], out var renamed))
+            {
+                stores[added[0]] = renamed;
+                removed.Clear();
+                added.Clear();
+            }
+
+            foreach (var name in removed)
+            {
+                stores.TryRemove(name, out _);
+            }
+
+            foreach (var name in current.Collections)
+            {
+                var master = current.MasterOf(name)!;
+                if (!stores.TryGetValue(name, out var state))
+                {
+                    // Added by this very metadata step: the collection is new and empty at version 0 everywhere, so the
+                    // master is ready and the replicas follow it at once. Otherwise it may already hold data: catch up.
+                    var isNew = oneStep && added.Contains(name);
+                    state = new CollectionState(storeFactory(name), isNew ? [new LineageSegment(master, 1)] : []) { Ready = isNew && master == Self };
+                    stores[name] = state;
+                    if (!isNew)
+                    {
+                        if (master == Self)
+                        {
+                            toTakeOver.Add(name);
+                        }
+                        else
+                        {
+                            toSync.Add((name, master));
+                        }
+                    }
+                }
+                else if (master == Self && (previous.MasterOf(name) != Self || !oneStep))
+                {
+                    // Became master, or may have been master all along with versions skipped (another node may have
+                    // been master meanwhile): take over before serving.
+                    state.Ready = false;
+                    toTakeOver.Add(name);
+                }
+                else if (master != Self)
+                {
+                    state.Ready = false;
+                    if (previous.MasterOf(name) != master)
+                    {
+                        toSync.Add((name, master));
+                    }
+                }
+            }
+        }
+
+        foreach (var (collection, master) in toSync)
+        {
+            if (stores.TryGetValue(collection, out var state) && ConnectionTo(master) is { } connection)
+            {
+                _ = SyncAsync(state, collection, connection);
+            }
+        }
+
+        foreach (var collection in toTakeOver)
+        {
+            _ = TakeOverAsync(collection);
+        }
+    }
+
+    /// <summary>A change or read reached this node as master before it is Ready: take over now rather than at the next cycle.</summary>
+    private Task EnsureReadyAsync(CollectionState state, string collection, CancellationToken cancellationToken) =>
+        state.Ready || !IsActive || Metadata.MasterOf(collection) != Self
+            ? Task.CompletedTask
+            : TakeOverAsync(collection, wait: true, cancellationToken);
+
+    /// <summary>Retries the take-over of every collection this node is master of but not Ready for (heartbeat cycle).</summary>
+    private void RetryTakeOvers()
+    {
+        foreach (var collection in Metadata.CollectionsOf(Self))
+        {
+            if (stores.TryGetValue(collection, out var state) && !state.Ready)
+            {
+                _ = TakeOverAsync(collection);
+            }
+        }
+    }
+
+    /// <summary>After <see cref="Activate"/>: the data may have changed elsewhere meanwhile, take every collection over again.</summary>
+    private void TakeOverAgain()
+    {
+        foreach (var collection in Metadata.CollectionsOf(Self))
+        {
+            if (stores.TryGetValue(collection, out var state))
+            {
+                state.Ready = false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// This node is master of the collection but not Ready: ask every active peer for its version, catch up from the
+    /// most advanced one, then start a new lineage segment and become Ready. If an active peer does not answer, or the
+    /// catch-up fails, it stays not Ready; the next heartbeat cycle retries.
+    /// </summary>
+    private async Task TakeOverAsync(string collection, bool wait = false, CancellationToken cancellationToken = default)
+    {
+        if (!stores.TryGetValue(collection, out var state) || state.Ready)
+        {
+            return;
+        }
+
+        if (wait)
+        {
+            await state.Writes.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else if (!await state.Writes.WaitAsync(0, CancellationToken.None).ConfigureAwait(false))
+        {
+            return; // A take-over (or a change) is under way.
+        }
+
+        try
+        {
+            if (state.Ready || !IsActive || Metadata.MasterOf(collection) != Self)
+            {
+                return;
+            }
+
+            PeerConnection[] peers;
+            lock (sync)
+            {
+                peers = [.. connections.Values.Where(c => health.IsActive(c.Remote))];
+            }
+
+            var answers = await Task.WhenAll(peers.Select(async peer =>
+            {
+                var answer = await RequestFromPeerAsync(peer, MessageKind.PeerContentRequest, id => WithId(id, []), lifetime.Token).ConfigureAwait(false);
+                return (Peer: peer, Content: answer is not null && DataMessages.TryParseContentBody(answer, out var content) ? content : null);
+            })).ConfigureAwait(false);
+
+            if (answers.Any(a => a.Content is null))
+            {
+                logger.LogWarning("{Collection}: not every active peer answered; take-over postponed", collection);
+                return;
+            }
+
+            var best = answers
+                .Select(a => (a.Peer, Version: a.Content!.Data.FirstOrDefault(d => d.Name == collection)?.Version ?? -1))
+                .OrderByDescending(a => a.Version)
+                .FirstOrDefault();
+
+            var local = Read(state, s => s.Version);
+            if (best.Peer is not null && best.Version > local
+                && !await SyncOnceAsync(state, collection, best.Peer, takeOver: true).ConfigureAwait(false))
+            {
+                logger.LogWarning("{Collection}: could not catch up from {Peer}; take-over postponed", collection, best.Peer.Remote);
+                return;
+            }
+
+            long version;
+            lock (state.Sync)
+            {
+                version = state.Store.Version;
+                if (state.Lineage.Length == 0 || state.Lineage[^1].Master != Self)
+                {
+                    state.Lineage = [.. state.Lineage, new LineageSegment(Self, version + 1)];
+                }
+            }
+
+            state.Ready = true;
+            logger.LogInformation("Now master of {Collection} at v{Version}", collection, version);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            state.Writes.Release();
+        }
+    }
+
+    private PeerConnection? ConnectionTo(NodeAddress node)
+    {
+        lock (sync)
+        {
+            return connections.GetValueOrDefault(node);
+        }
+    }
+
+    /// <summary>Entries this node received in sync answers since it started.</summary>
+    internal long EntriesSynced => Interlocked.Read(ref entriesSynced);
+
+    /// <summary>Frames of <paramref name="kind"/> this node sent to its peers since it started.</summary>
+    internal long FramesSent(MessageKind kind) => counters.Values.Sum(c => c.FramesSent(kind));
+
+    private static uint ReadId(ReadOnlySpan<byte> body) => BinaryPrimitives.ReadUInt32LittleEndian(body);
+
+    /// <summary>
+    /// Reads the content of every node: this node's from memory, each peer's over its connection (disabled and
+    /// inactive peers answer too). A peer that is not connected, or does not answer within <paramref name="timeout"/>,
+    /// maps to null.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<NodeAddress, NodeContent?>> ReadAllContentAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        var reads = Topology.Peers.Select(async peer =>
+        {
+            var connection = ConnectionTo(peer);
+            var answer = connection is null
+                ? null
+                : await RequestFromPeerAsync(connection, MessageKind.PeerContentRequest, id => WithId(id, []), cancellationToken, timeout)
+                    .ConfigureAwait(false);
+            return (Peer: peer, Content: answer is not null && DataMessages.TryParseContentBody(answer, out var read) ? read : null);
+        });
+
+        var results = await Task.WhenAll(reads).ConfigureAwait(false);
+        var all = results.ToDictionary(r => r.Peer, r => r.Content);
+        all[Self] = new NodeContent(Metadata, DataStatus);
+        return all;
+    }
+}

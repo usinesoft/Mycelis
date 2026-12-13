@@ -116,73 +116,109 @@
       </div>
     </section>
 
-    <section class="card nodes">
-      <h2>Nodes</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th class="num">Rank</th>
-              <th>Address</th>
-              <th>State</th>
-              <th>Role</th>
-              <th>Connection</th>
-              <th class="num">Metadata</th>
-              <th class="num">Last heartbeat</th>
-              <th class="num">Heartbeats out / in</th>
-              <th class="num">Messages out / in</th>
-              <th class="num">Bytes out / in</th>
-            </tr>
-          </thead>
-          <tbody>
-            @for (node of s.nodes; track node.address) {
-              <tr [class.self-row]="node.isSelf" [class.controller-row]="node.address === s.controller">
-                <td class="num">{{ node.rank }}</td>
-                <td class="mono">{{ node.address }}</td>
-                <td>
-                  @if (node.isSelf) {
-                    <span class="badge self">self</span>
-                  } @else if (node.state === 'active') {
+    <section class="nodes">
+      <div class="section-head">
+        <h2>Nodes</h2>
+        <span class="muted">latest metadata v{{ latestVersion() }}</span>
+      </div>
+
+      <div class="node-grid">
+        @for (node of s.nodes; track node.address) {
+          <article
+            class="card node-card"
+            [class.self]="node.isSelf"
+            [class.controller]="node.address === s.controller"
+            [class.down]="!isUp(node, s)"
+          >
+            <header>
+              <span class="rank-chip" [attr.aria-label]="'rank ' + node.rank">{{ node.rank }}</span>
+              <div class="who">
+                <span class="mono address">{{ node.address }}</span>
+                <span class="sub">
+                  @if (isUp(node, s)) {
                     <span class="state up"><span class="dot" aria-hidden="true"></span>active</span>
                   } @else {
-                    <span class="state down"><span class="dot" aria-hidden="true"></span>disabled</span>
+                    <span class="state down"><span class="dot" aria-hidden="true"></span>{{ node.isSelf ? 'inactive' : 'disabled' }}</span>
                   }
-                </td>
-                <td>
-                  @if (node.role && (node.isSelf || node.state === 'active')) {
-                    <span class="badge role-{{ node.role }}">{{ node.role }}</span>
+                  <span class="muted">·
+                    @if (node.isSelf) {
+                      this node
+                    } @else {
+                      {{ node.isConnected ? node.direction : 'not connected' }}
+                    }
+                  </span>
+                </span>
+              </div>
+              @if (node.role && isUp(node, s)) {
+                <span class="badge role-{{ node.role }}">{{ node.role }}</span>
+              }
+            </header>
+
+            <div class="metadata">
+              <div class="metadata-head">
+                <span class="label">Metadata</span>
+                @if (node.metadataVersion === null) {
+                  <span class="version muted">unknown</span>
+                } @else {
+                  <span class="version">v{{ node.metadataVersion }}</span>
+                  @if (node.metadataVersion < latestVersion()) {
+                    <span class="badge behind">behind</span>
+                  } @else {
+                    <span class="badge synced">up to date</span>
                   }
-                </td>
-                <td class="muted">
-                  @if (!node.isSelf) {
-                    {{ node.isConnected ? node.direction : 'not connected' }}
+                }
+              </div>
+              @if (node.collections?.length) {
+                <p class="master-of">
+                  Master of <strong>{{ masterCount(node) }}</strong> of {{ node.collections!.length }}
+                </p>
+              }
+              @if (node.collections === null) {
+                <p class="muted small">Collections unknown: the node did not answer.</p>
+              } @else if (node.collections.length === 0) {
+                <p class="muted small">No collections.</p>
+              } @else {
+                <ul class="chips">
+                  @for (collection of node.collections; track collection.name) {
+                    <li
+                      class="mono"
+                      [class.mastered]="collection.master === node.address"
+                      [attr.title]="'master: ' + (collection.master ?? 'none')"
+                    >
+                      {{ collection.name }}
+                      @if (collection.dataVersion !== null) {
+                        <span class="data" [attr.title]="'data v' + collection.dataVersion + ', ' + collection.itemCount + ' items'">
+                          v{{ collection.dataVersion }} · {{ collection.itemCount }}
+                        </span>
+                      }
+                    </li>
                   }
-                </td>
-                <td class="num">{{ node.metadataVersion === null ? '' : 'v' + node.metadataVersion }}</td>
-                <td class="num">
-                  @if (node.millisecondsSinceLastHeartbeat !== null) {
-                    {{ node.millisecondsSinceLastHeartbeat / 1000 | number: '1.1-1' }} s ago
-                  }
-                </td>
-                <td class="num">
-                  @if (!node.isSelf) {
-                    {{ node.heartbeatsSent | number }} / {{ node.heartbeatsReceived | number }}
-                  }
-                </td>
-                <td class="num">
-                  @if (!node.isSelf) {
-                    {{ node.messagesSent | number }} / {{ node.messagesReceived | number }}
-                  }
-                </td>
-                <td class="num">
-                  @if (!node.isSelf) {
-                    {{ bytes(node.bytesSent) }} / {{ bytes(node.bytesReceived) }}
-                  }
-                </td>
-              </tr>
-            }
-          </tbody>
-        </table>
+                </ul>
+              }
+            </div>
+
+            <dl class="stats">
+              @if (node.isSelf) {
+                <div><dt>Clients</dt><dd>{{ s.connectedClients }}</dd></div>
+                <div><dt>Messages out / in</dt><dd>{{ s.messagesSent | number }} / {{ s.messagesReceived | number }}</dd></div>
+              } @else {
+                <div>
+                  <dt>Heartbeat</dt>
+                  <dd>
+                    @if (node.millisecondsSinceLastHeartbeat !== null) {
+                      {{ node.millisecondsSinceLastHeartbeat / 1000 | number: '1.1-1' }} s ago
+                    } @else {
+                      never
+                    }
+                  </dd>
+                </div>
+                <div><dt>Beats out / in</dt><dd>{{ node.heartbeatsSent | number }} / {{ node.heartbeatsReceived | number }}</dd></div>
+                <div><dt>Messages out / in</dt><dd>{{ node.messagesSent | number }} / {{ node.messagesReceived | number }}</dd></div>
+                <div><dt>Bytes out / in</dt><dd>{{ bytes(node.bytesSent) }} / {{ bytes(node.bytesReceived) }}</dd></div>
+              }
+            </dl>
+          </article>
+        }
       </div>
     </section>
   } @else if (!error()) {

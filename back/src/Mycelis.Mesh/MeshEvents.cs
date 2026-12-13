@@ -19,6 +19,14 @@ public sealed class RoleChangedEventArgs(NodeRole previous, NodeRole current) : 
     public NodeRole Current { get; } = current;
 }
 
+/// <param name="source">Where the new metadata came from: this node (it applied a change as controller) or a peer.</param>
+public sealed class MetadataChangedEventArgs(MeshMetadata metadata, NodeAddress source) : EventArgs
+{
+    public MeshMetadata Metadata { get; } = metadata;
+
+    public NodeAddress Source { get; } = source;
+}
+
 public sealed class MessageReceivedEventArgs(NodeAddress from, ReadOnlyMemory<byte> payload) : EventArgs
 {
     public NodeAddress From { get; } = from;

@@ -28,7 +28,7 @@ public class CommandShellTests
         {
             Assert.That(output.ToString(), Does.Contain("help").And.Contain("mesh").And.Contain("exit, quit"));
             Assert.That(output.ToString(), Does.Contain("start <rank>").And.Contain("stop <rank>"));
-            Assert.That(shell.Commands.Select(c => c.Name), Is.EqualTo(new[] { "help", "mesh", "start", "stop", "exit" }));
+            Assert.That(shell.Commands.Select(c => c.Name), Is.EqualTo(new[] { "help", "mesh", "start", "stop", "collections", "add", "remove", "rename", "change", "changemany", "delete", "get", "getall", "exit" }));
         }
     }
 
@@ -40,6 +40,168 @@ public class CommandShellTests
         await shell.ExecuteAsync("mesh", CancellationToken.None);
 
         Assert.That(output.ToString(), Is.EqualTo(TopologyFormatter.Format(Topology)));
+    }
+
+    [Test]
+    public async Task Change_puts_the_value_as_utf8_bytes_under_the_key()
+    {
+        var client = new FakeClient { PutResult = new DataChangeResult(DataChangeStatus.Done, 4, Node0) };
+        var (shell, output) = CreateShell(client);
+
+        await shell.ExecuteAsync("change \" orders \" k1 \"hé llo\"", CancellationToken.None);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(client.Puts.Single().Collection, Is.EqualTo("orders"));
+            Assert.That(client.Puts.Single().Item, Is.EqualTo(new DataItem("k1", [], System.Text.Encoding.UTF8.GetBytes("hé llo"))));
+            Assert.That(output.ToString(), Is.EqualTo("'orders': 'k1' set (version 4, master 127.0.0.1:6100)." + Environment.NewLine));
+        }
+    }
+
+    [TestCase(DataChangeStatus.UnknownCollection, "No collection named 'orders'.")]
+    [TestCase(DataChangeStatus.NotMaster, "127.0.0.1:6100 is not the master of 'orders' (any more); try again.")]
+    [TestCase(DataChangeStatus.Unreachable, "The master 127.0.0.1:6100 of 'orders' did not answer.")]
+    public async Task Change_reports_a_refused_put(DataChangeStatus status, string expected)
+    {
+        var (shell, output) = CreateShell(new FakeClient { PutResult = new DataChangeResult(status, 0, Node0) });
+
+        await shell.ExecuteAsync("change orders k v", CancellationToken.None);
+
+        Assert.That(output.ToString(), Is.EqualTo(expected + Environment.NewLine));
+    }
+
+    [Test]
+    public async Task Changemany_sends_every_pair_in_one_batch()
+    {
+        var client = new FakeClient { PutResult = new DataChangeResult(DataChangeStatus.Done, 5, Node0) };
+        var (shell, output) = CreateShell(client);
+
+        await shell.ExecuteAsync("changemany orders a=1 b=x=y \"c=two words\"", CancellationToken.None);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(client.Batches.Single().Items.Select(i => (i.Key, System.Text.Encoding.UTF8.GetString(i.Value))),
+                Is.EqualTo(new[] { ("a", "1"), ("b", "x=y"), ("c", "two words") }));
+            Assert.That(output.ToString(), Is.EqualTo("'orders': 3 keys set in one change (version 5, master 127.0.0.1:6100)." + Environment.NewLine));
+        }
+    }
+
+    [TestCase("changemany orders")]
+    [TestCase("changemany orders novalue")]
+    public async Task Changemany_needs_key_value_pairs(string line)
+    {
+        var client = new FakeClient();
+        var (shell, output) = CreateShell(client);
+
+        await shell.ExecuteAsync(line, CancellationToken.None);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(output.ToString(), Does.StartWith("Usage: changemany"));
+            Assert.That(client.Batches, Is.Empty);
+        }
+    }
+
+    [Test]
+    public async Task Get_shows_the_value_or_says_the_key_is_missing()
+    {
+        var found = new DataQueryResult(DataChangeStatus.Done, 3, Node0, [new DataEntry("k1", 2, new DataItem("k1", [], System.Text.Encoding.UTF8.GetBytes("hello")))]);
+        var (shell, output) = CreateShell(new FakeClient { QueryResult = found });
+        var (missingShell, missingOutput) = CreateShell(new FakeClient { QueryResult = found with { Entries = [] } });
+
+        await shell.ExecuteAsync("get orders k1", CancellationToken.None);
+        await missingShell.ExecuteAsync("get orders k9", CancellationToken.None);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(output.ToString(), Is.EqualTo("k1 = hello  (set at version 2; collection version 3, master 127.0.0.1:6100)" + Environment.NewLine));
+            Assert.That(missingOutput.ToString(), Is.EqualTo("No key 'k9' in 'orders' (version 3, master 127.0.0.1:6100)." + Environment.NewLine));
+        }
+    }
+
+    [Test]
+    public async Task Getall_lists_the_items_by_key()
+    {
+        DataEntry Item(string key, string value) => new(key, key.Length, new DataItem(key, [], System.Text.Encoding.UTF8.GetBytes(value)));
+        var client = new FakeClient { QueryResult = new DataQueryResult(DataChangeStatus.Done, 4, Node0, [Item("b", "2"), Item("aa", "1")]) };
+        var (shell, output) = CreateShell(client);
+
+        await shell.ExecuteAsync("getall orders", CancellationToken.None);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(client.Queries.Single(), Is.EqualTo(("orders", (string?)null)));
+            Assert.That(output.ToString().ReplaceLineEndings("\n"), Is.EqualTo("'orders' version 4 on master 127.0.0.1:6100: 2 items\n  aa = 1  (v2)\n  b  = 2  (v1)\n"));
+        }
+    }
+
+    [Test]
+    public async Task Delete_sends_the_key_to_the_client()
+    {
+        var client = new FakeClient { PutResult = new DataChangeResult(DataChangeStatus.Done, 7, Node0) };
+        var (shell, output) = CreateShell(client);
+
+        await shell.ExecuteAsync("delete orders k1", CancellationToken.None);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(client.Deletes.Single(), Is.EqualTo(("orders", "k1")));
+            Assert.That(output.ToString(), Is.EqualTo("'orders': 'k1' deleted (version 7, master 127.0.0.1:6100)." + Environment.NewLine));
+        }
+    }
+
+    [Test]
+    public async Task Change_reports_a_change_no_replica_confirmed()
+    {
+        var (shell, output) = CreateShell(new FakeClient { PutResult = new DataChangeResult(DataChangeStatus.NotReplicated, 2, Node0) });
+
+        await shell.ExecuteAsync("change orders k v", CancellationToken.None);
+
+        Assert.That(output.ToString(), Does.Contain("no other node confirmed it"));
+    }
+
+    [Test]
+    public async Task Getall_reports_a_refused_read()
+    {
+        var (shell, output) = CreateShell(new FakeClient { QueryResult = new DataQueryResult(DataChangeStatus.TooLarge, 4, Node0, []) });
+
+        await shell.ExecuteAsync("getall orders", CancellationToken.None);
+
+        Assert.That(output.ToString(), Is.EqualTo("Too large for one message (MaxMessageSize)." + Environment.NewLine));
+    }
+
+    [TestCase("change orders k")]
+    [TestCase("change orders k v extra")]
+    public async Task Change_needs_three_arguments(string line)
+    {
+        var client = new FakeClient();
+        var (shell, output) = CreateShell(client);
+
+        await shell.ExecuteAsync(line, CancellationToken.None);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(output.ToString(), Does.StartWith("Usage: change <collection> <key> <value>"));
+            Assert.That(client.Puts, Is.Empty);
+        }
+    }
+
+    [Test]
+    public async Task Change_notes_a_switch_away_from_the_connected_node()
+    {
+        var node1 = NodeAddress.Parse("127.0.0.1:6101");
+        var (shell, output) = CreateShell(new FakeClient
+        {
+            ConnectedNode = Node0,
+            SwitchTo = node1,
+            ChangeResult = new CollectionChangeResult(CollectionChangeStatus.Done, 1, node1),
+        });
+
+        await shell.ExecuteAsync("add catalog", CancellationToken.None);
+
+        Assert.That(output.ToString(), Is.EqualTo(
+            "note: 127.0.0.1:6100 is inactive or unreachable; now connected to 127.0.0.1:6101." + Environment.NewLine
+            + "Collection 'catalog' added (metadata v1, controller 127.0.0.1:6101)." + Environment.NewLine));
     }
 
     [Test]
@@ -147,6 +309,81 @@ public class CommandShellTests
     }
 
     [Test]
+    public async Task Collections_lists_the_metadata_of_the_connected_node()
+    {
+        var metadata = MeshMetadata.Initial;
+        metadata.TryApply(CollectionChange.Add("orders"), [Node0, Node1], out metadata);
+        metadata!.TryApply(CollectionChange.Add("my users"), [Node0, Node1], out metadata);
+        var (shell, output) = CreateShell(new FakeClient { ConnectedNode = Node1, Metadata = metadata! });
+
+        await shell.ExecuteAsync("collections", CancellationToken.None);
+
+        Assert.That(output.ToString().ReplaceLineEndings("\n"), Is.EqualTo(
+            "Metadata v2 on 127.0.0.1:6101: 2 collections\n  orders    master 127.0.0.1:6100\n  my users  master 127.0.0.1:6101\n"));
+    }
+
+    [TestCase("add orders", CollectionOperation.Add, "orders", null, "Collection 'orders' added (metadata v3, controller 127.0.0.1:6100).")]
+    [TestCase("add \"my orders\"", CollectionOperation.Add, "my orders", null, "Collection 'my orders' added (metadata v3, controller 127.0.0.1:6100).")]
+    [TestCase("remove orders", CollectionOperation.Remove, "orders", null, "Collection 'orders' removed (metadata v3, controller 127.0.0.1:6100).")]
+    [TestCase("rename a \" b \"", CollectionOperation.Rename, "a", "b", "Collection 'a' renamed to 'b' (metadata v3, controller 127.0.0.1:6100).")]
+    public async Task Collection_changes_are_sent_trimmed_and_reported(string line, CollectionOperation operation, string name, string? newName, string expected)
+    {
+        var client = new FakeClient { ChangeResult = new CollectionChangeResult(CollectionChangeStatus.Done, 3, Node0) };
+        var (shell, output) = CreateShell(client);
+
+        await shell.ExecuteAsync(line, CancellationToken.None);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(client.Changes, Is.EqualTo(new[] { new CollectionChange(operation, name, newName) }));
+            Assert.That(output.ToString().TrimEnd(), Is.EqualTo(expected));
+        }
+    }
+
+    [TestCase(CollectionChangeStatus.AlreadyExists, "A collection named 'b' already exists.")]
+    [TestCase(CollectionChangeStatus.NotFound, "No collection named 'a'.")]
+    [TestCase(CollectionChangeStatus.NoController, "127.0.0.1:6101 sees no controller")]
+    [TestCase(CollectionChangeStatus.Unreachable, "The controller 127.0.0.1:6100 did not answer.")]
+    public async Task Refused_changes_are_explained(CollectionChangeStatus status, string expected)
+    {
+        var client = new FakeClient { ConnectedNode = Node1, ChangeResult = new CollectionChangeResult(status, 1, Node0) };
+        var (shell, output) = CreateShell(client);
+
+        await shell.ExecuteAsync("rename a b", CancellationToken.None);
+
+        Assert.That(output.ToString(), Does.StartWith(expected));
+    }
+
+    [TestCase("add", "Usage: add <name>")]
+    [TestCase("add a b", "Usage: add <name>")]
+    [TestCase("rename a", "Usage: rename <name> <new-name>")]
+    [TestCase("add \"  \"", "'  ' is not a valid collection name.")]
+    [TestCase("add \"open", "Unbalanced double quote.")]
+    public async Task Bad_collection_commands_send_nothing(string line, string expected)
+    {
+        var client = new FakeClient();
+        var (shell, output) = CreateShell(client);
+
+        await shell.ExecuteAsync(line, CancellationToken.None);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(output.ToString().TrimEnd(), Is.EqualTo(expected));
+            Assert.That(client.Changes, Is.Empty);
+        }
+    }
+
+    [TestCase("a b  c", new[] { "a", "b", "c" })]
+    [TestCase("add \"my orders\" x", new[] { "add", "my orders", "x" })]
+    [TestCase("a\"b c\"d", new[] { "ab cd" })]
+    [TestCase("x \"\"", new[] { "x", "" })]
+    [TestCase("   ", new string[0])]
+    public void Tokenize_splits_on_spaces_and_honours_quotes(string line, string[] expected)
+    {
+        Assert.That(CommandShell.Tokenize(line), Is.EqualTo(expected));
+    }
+
+    [Test]
     public async Task Run_executes_lines_until_exit()
     {
         var client = new FakeClient { Topology = Topology };
@@ -197,6 +434,69 @@ public class CommandShellTests
         public NodeCommandResult? CommandResult { get; init; }
 
         public List<(NodeCommand Command, int Rank)> Commands { get; } = [];
+
+        public MeshMetadata Metadata { get; init; } = MeshMetadata.Initial;
+
+        public CollectionChangeResult? ChangeResult { get; init; }
+
+        public List<CollectionChange> Changes { get; } = [];
+
+        public Task<MeshMetadata> GetMetadataAsync(CancellationToken cancellationToken = default) => Task.FromResult(Metadata);
+
+        public Task<CollectionChangeResult> ChangeCollectionAsync(CollectionChange change, CancellationToken cancellationToken = default)
+        {
+            Changes.Add(change);
+            ConnectedNode = SwitchTo ?? ConnectedNode;
+            return Task.FromResult(ChangeResult!);
+        }
+
+        public DataChangeResult? PutResult { get; init; }
+
+        public List<(string Collection, DataItem Item)> Puts { get; } = [];
+
+        public Task<DataChangeResult> PutAsync(string collection, DataItem item, CancellationToken cancellationToken = default)
+        {
+            Puts.Add((collection, item));
+            return Task.FromResult(PutResult!);
+        }
+
+        public List<(string Collection, IReadOnlyList<DataItem> Items)> Batches { get; } = [];
+
+        public Task<DataChangeResult> PutManyAsync(string collection, IReadOnlyList<DataItem> items, CancellationToken cancellationToken = default)
+        {
+            Batches.Add((collection, items));
+            return Task.FromResult(PutResult!);
+        }
+
+        public List<(string Collection, string Key)> Deletes { get; } = [];
+
+        public Task<DataChangeResult> DeleteAsync(string collection, string key, CancellationToken cancellationToken = default)
+        {
+            Deletes.Add((collection, key));
+            return Task.FromResult(PutResult!);
+        }
+
+        public Task<DataChangeResult> ApplyAsync(string collection, IReadOnlyList<DataOperation> operations, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public DataQueryResult? QueryResult { get; init; }
+
+        public List<(string Collection, string? Key)> Queries { get; } = [];
+
+        public Task<DataQueryResult> GetOneAsync(string collection, string key, CancellationToken cancellationToken = default)
+        {
+            Queries.Add((collection, key));
+            return Task.FromResult(QueryResult!);
+        }
+
+        public Task<DataQueryResult> GetAllAsync(string collection, CancellationToken cancellationToken = default)
+        {
+            Queries.Add((collection, null));
+            return Task.FromResult(QueryResult!);
+        }
+
+        /// <summary>The node the client moves to during a collection change.</summary>
+        public NodeAddress? SwitchTo { get; init; }
 
         public IReadOnlyList<NodeAddress> Nodes => [Node0];
 

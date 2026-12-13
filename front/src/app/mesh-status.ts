@@ -8,6 +8,8 @@ export interface MeshStatus {
   /** Controller as seen by this node; null while none is elected. */
   controller: string | null;
   metadataVersion: number;
+  /** Collections of this node's metadata, in creation order. */
+  collections: Collection[];
   nodeCount: number;
   connectedPeers: number;
   activePeers: number;
@@ -23,6 +25,15 @@ export interface MeshStatus {
   nodes: NodeStatus[];
 }
 
+/** A collection and its master: the node that manages its data changes. */
+export interface Collection {
+  name: string;
+  master: string | null;
+  /** Version of this node's copy of the data: + 1 for every change; null if the node has no store for it yet. */
+  dataVersion: number | null;
+  itemCount: number | null;
+}
+
 export type NodeRole = 'slave' | 'candidate' | 'controller' | 'home-alone';
 
 export interface NodeStatus {
@@ -32,7 +43,10 @@ export interface NodeStatus {
   isConnected: boolean;
   direction: 'none' | 'outgoing' | 'incoming';
   state: 'active' | 'disabled';
+  /** Read from the node itself; else the version of its last heartbeat; null if never heard from. */
   metadataVersion: number | null;
+  /** The collections of the node's own metadata, read from it; null if it did not answer. */
+  collections: Collection[] | null;
   role: NodeRole | null;
   millisecondsSinceLastHeartbeat: number | null;
   messagesSent: number;

@@ -1,0 +1,505 @@
+namespace Mycelis.Mesh.Tests;
+
+public class MeshMetadataTests
+{
+    private static readonly NodeAddress A = NodeAddress.Parse("10.0.0.1:6100");
+    private static readonly NodeAddress B = NodeAddress.Parse("10.0.0.2:6100");
+    private static readonly NodeAddress C = NodeAddress.Parse("10.0.0.3:6100");
+    private static readonly NodeAddress[] Nodes = [A, B, C];
+
+    private static MeshMetadata With(params string[] names) => With(Nodes, names);
+
+    private static MeshMetadata With(NodeAddress[] nodes, params string[] names)
+    {
+        var metadata = MeshMetadata.Initial;
+        foreach (var name in names)
+        {
+            Assert.That(metadata.TryApply(CollectionChange.Add(name), nodes, out var next), Is.EqualTo(CollectionChangeStatus.Done));
+            metadata = next!;
+        }
+
+        return metadata;
+    }
+
+    private static int[] Loads(MeshMetadata metadata, params NodeAddress[] nodes) =>
+        [.. nodes.Select(n => metadata.CollectionsOf(n).Count)];
+
+    [Test]
+    public void New_collections_go_to_the_least_loaded_node_lowest_rank_first()
+    {
+        var metadata = With("a", "b", "c", "d");
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(metadata.Collections.Select(metadata.MasterOf), Is.EqualTo(new[] { A, B, C, A }));
+            Assert.That(metadata.CollectionsOf(A), Is.EqualTo(new[] { "a", "d" }));
+            Assert.That(metadata.MasterOf("nope"), Is.Null);
+        }
+    }
+
+    [Test]
+    public void Rename_keeps_the_master_and_remove_frees_its_slot()
+    {
+        var metadata = With("a", "b", "c");
+        metadata.TryApply(CollectionChange.Rename("b", "x"), Nodes, out var renamed);
+        renamed!.TryApply(CollectionChange.Remove("a"), Nodes, out var removed);
+        removed!.TryApply(CollectionChange.Add("d"), Nodes, out var added);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(renamed.MasterOf("x"), Is.EqualTo(B));
+            Assert.That(added!.MasterOf("d"), Is.EqualTo(A), "A has no collection left");
+        }
+    }
+
+    [Test]
+    public void Balanced_masters_need_no_rebalance()
+    {
+        Assert.That(With("a", "b", "c", "d").Rebalance(Nodes), Is.Null);
+    }
+
+    [Test]
+    public void Collections_of_a_node_that_left_move_to_the_least_loaded_nodes()
+    {
+        var metadata = With("a", "b", "c", "d", "e", "f"); // A: a d, B: b e, C: c f
+
+        var rebalanced = metadata.Rebalance([A, C]);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(rebalanced!.Version, Is.EqualTo(metadata.Version + 1));
+            Assert.That(Loads(rebalanced, A, B, C), Is.EqualTo(new[] { 3, 0, 3 }));
+            Assert.That(rebalanced.MasterOf("a"), Is.EqualTo(A), "collections of the remaining nodes stay put");
+            Assert.That(rebalanced.MasterOf("f"), Is.EqualTo(C));
+            Assert.That(rebalanced.Rebalance([A, C]), Is.Null);
+        }
+    }
+
+    [Test]
+    public void A_joining_node_takes_collections_until_the_spread_is_at_most_one()
+    {
+        var metadata = With([A], "a", "b", "c", "d", "e");
+
+        var rebalanced = metadata.Rebalance(Nodes)!;
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(Loads(rebalanced, A, B, C), Is.EqualTo(new[] { 1, 2, 2 }).Or.EqualTo(new[] { 2, 2, 1 }).Or.EqualTo(new[] { 2, 1, 2 }));
+            Assert.That(rebalanced.Collections, Is.EqualTo(metadata.Collections), "only masters change");
+            Assert.That(rebalanced.Rebalance(Nodes), Is.Null);
+        }
+    }
+
+    [Test]
+    public void Adding_a_collection_without_any_node_is_refused()
+    {
+        Assert.That(() => MeshMetadata.Initial.TryApply(CollectionChange.Add("a"), [], out _), Throws.ArgumentException);
+    }
+
+    [Test]
+    public void Initial_metadata_is_version_0_without_collections()
+    {
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(MeshMetadata.Initial.Version, Is.Zero);
+            Assert.That(MeshMetadata.Initial.Collections, Is.Empty);
+        }
+    }
+
+    [Test]
+    public void Each_change_increments_the_version_and_keeps_the_original()
+    {
+        var one = With("orders");
+
+        Assert.That(one.TryApply(CollectionChange.Rename("orders", "sales"), Nodes, out var two), Is.EqualTo(CollectionChangeStatus.Done));
+        Assert.That(two!.TryApply(CollectionChange.Add("users"), Nodes, out var three), Is.EqualTo(CollectionChangeStatus.Done));
+        Assert.That(three!.TryApply(CollectionChange.Remove("sales"), Nodes, out var four), Is.EqualTo(CollectionChangeStatus.Done));
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(new[] { one.Version, two.Version, three.Version, four!.Version }, Is.EqualTo(new long[] { 1, 2, 3, 4 }));
+            Assert.That(one.Collections, Is.EqualTo(new[] { "orders" }), "immutable");
+            Assert.That(three.Collections, Is.EqualTo(new[] { "sales", "users" }));
+            Assert.That(four.Collections, Is.EqualTo(new[] { "users" }));
+        }
+    }
+
+    [Test]
+    public void Rename_keeps_the_position()
+    {
+        var metadata = With("a", "b", "c");
+
+        metadata.TryApply(CollectionChange.Rename("b", "x"), Nodes, out var renamed);
+
+        Assert.That(renamed!.Collections, Is.EqualTo(new[] { "a", "x", "c" }));
+    }
+
+    [Test]
+    public void Names_are_trimmed_and_case_sensitive()
+    {
+        var metadata = With("  Orders ", "orders");
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(metadata.Collections, Is.EqualTo(new[] { "Orders", "orders" }));
+            Assert.That(metadata.TryApply(CollectionChange.Add("Orders"), Nodes, out _), Is.EqualTo(CollectionChangeStatus.AlreadyExists));
+            Assert.That(metadata.TryApply(CollectionChange.Remove(" orders"), Nodes, out _), Is.EqualTo(CollectionChangeStatus.Done));
+            Assert.That(metadata.TryApply(CollectionChange.Remove("ORDERS"), Nodes, out _), Is.EqualTo(CollectionChangeStatus.NotFound));
+        }
+    }
+
+    [Test]
+    public void Failed_changes_produce_no_new_metadata()
+    {
+        var metadata = With("a", "b");
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(metadata.TryApply(CollectionChange.Add("a"), Nodes, out var added), Is.EqualTo(CollectionChangeStatus.AlreadyExists));
+            Assert.That(added, Is.Null);
+            Assert.That(metadata.TryApply(CollectionChange.Remove("z"), Nodes, out _), Is.EqualTo(CollectionChangeStatus.NotFound));
+            Assert.That(metadata.TryApply(CollectionChange.Rename("z", "y"), Nodes, out _), Is.EqualTo(CollectionChangeStatus.NotFound));
+            Assert.That(metadata.TryApply(CollectionChange.Rename("a", "b"), Nodes, out _), Is.EqualTo(CollectionChangeStatus.AlreadyExists));
+            Assert.That(metadata.TryApply(CollectionChange.Rename("a", " "), Nodes, out _), Is.EqualTo(CollectionChangeStatus.InvalidName));
+        }
+    }
+
+    [TestCase("")]
+    [TestCase("   ")]
+    [TestCase("tab\there")]
+    [TestCase(null)]
+    public void Invalid_names_are_rejected(string? name)
+    {
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(MeshMetadata.NormalizeName(name), Is.Null);
+            Assert.That(MeshMetadata.Initial.TryApply(new CollectionChange(CollectionOperation.Add, name!), Nodes, out _), Is.EqualTo(CollectionChangeStatus.InvalidName));
+        }
+    }
+
+    [Test]
+    public void Name_length_is_limited_in_utf8_bytes()
+    {
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(MeshMetadata.NormalizeName(new string('a', MeshMetadata.MaxNameBytes)), Is.Not.Null);
+            Assert.That(MeshMetadata.NormalizeName(new string('a', MeshMetadata.MaxNameBytes + 1)), Is.Null);
+            Assert.That(MeshMetadata.NormalizeName(new string('é', MeshMetadata.MaxNameBytes / 2 + 1)), Is.Null, "2 bytes each");
+        }
+    }
+
+    [Test]
+    public void Metadata_round_trips()
+    {
+        var metadata = With("orders", "my users", "Ünïcødé");
+
+        Assert.That(MeshMetadata.TryParse(metadata.Serialize(), out var parsed), Is.True);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(parsed!.Version, Is.EqualTo(3));
+            Assert.That(parsed.Collections, Is.EqualTo(metadata.Collections));
+            Assert.That(parsed.Collections.Select(parsed.MasterOf), Is.EqualTo(metadata.Collections.Select(metadata.MasterOf)));
+        }
+    }
+
+    [Test]
+    public void Malformed_metadata_is_rejected()
+    {
+        var bytes = With("a", "b").Serialize();
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(MeshMetadata.TryParse(bytes.AsSpan(0, bytes.Length - 1), out _), Is.False, "truncated");
+            Assert.That(MeshMetadata.TryParse([.. bytes, 0], out _), Is.False, "trailing byte");
+            Assert.That(MeshMetadata.TryParse([], out _), Is.False, "empty");
+        }
+    }
+}
+
+public class CollectionChangeMessagesTests
+{
+    [TestCase(CollectionOperation.Add, "orders", null)]
+    [TestCase(CollectionOperation.Remove, "my users", null)]
+    [TestCase(CollectionOperation.Rename, "a", "b")]
+    public void Request_and_forward_round_trip(CollectionOperation operation, string name, string? newName)
+    {
+        var change = new CollectionChange(operation, name, newName);
+
+        Assert.That(CollectionChangeMessages.TryParseRequest(CollectionChangeMessages.SerializeRequest(change), out var parsed), Is.True);
+        Assert.That(CollectionChangeMessages.TryParseForward(CollectionChangeMessages.SerializeForward(7, change), out var id, out var forwarded), Is.True);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(parsed, Is.EqualTo(change));
+            Assert.That(id, Is.EqualTo(7u));
+            Assert.That(forwarded, Is.EqualTo(change));
+        }
+    }
+
+    [TestCase(CollectionChangeStatus.Done, "127.0.0.1:6100")]
+    [TestCase(CollectionChangeStatus.NoController, null)]
+    public void Result_round_trips(CollectionChangeStatus status, string? controller)
+    {
+        var result = new CollectionChangeResult(status, 42, controller is null ? null : NodeAddress.Parse(controller));
+
+        Assert.That(CollectionChangeMessages.TryParseResult(CollectionChangeMessages.SerializeResult(result), out var parsed), Is.True);
+        Assert.That(parsed, Is.EqualTo(result));
+    }
+
+    [Test]
+    public void Ack_body_parses_after_the_id()
+    {
+        var ack = CollectionChangeMessages.SerializeAck(9, CollectionChangeStatus.NotFound, 5);
+
+        Assert.That(CollectionChangeMessages.TryParseAckBody(ack.AsSpan(sizeof(uint)), out var status, out var version), Is.True);
+        Assert.That((status, version), Is.EqualTo((CollectionChangeStatus.NotFound, 5L)));
+    }
+
+    [Test]
+    public void Malformed_requests_are_rejected()
+    {
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(CollectionChangeMessages.TryParseRequest([], out _), Is.False);
+            Assert.That(CollectionChangeMessages.TryParseRequest([9, 1, 0, (byte)'a'], out _), Is.False, "unknown operation");
+            Assert.That(CollectionChangeMessages.TryParseRequest([2, 1, 0, (byte)'a'], out _), Is.False, "rename without a new name");
+            Assert.That(CollectionChangeMessages.TryParseRequest([0, 5, 0, (byte)'a'], out _), Is.False, "truncated name");
+        }
+    }
+}
+
+[CancelAfter(30_000)]
+public class MeshMetadataReplicationTests
+{
+    private static readonly MeshClientOptions ClientOptions = new()
+    {
+        ConnectTimeout = TimeSpan.FromSeconds(2),
+        RequestTimeout = TimeSpan.FromSeconds(3),
+    };
+
+    private static Task WaitForMetadataAsync(TestMesh mesh, long version, CancellationToken cancellationToken) =>
+        TestMesh.WaitUntilAsync(() => mesh.Nodes.All(n => n.Metadata.Version == version), cancellationToken);
+
+    [Test]
+    public async Task Change_sent_to_a_slave_is_routed_to_the_controller_and_replicated(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(3);
+        mesh.StartAll();
+        await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
+        await using var client = new MeshClient([mesh[2].Self], ClientOptions);
+
+        var result = await client.ChangeCollectionAsync(CollectionChange.Add("  orders "), cancellationToken);
+        await WaitForMetadataAsync(mesh, 1, cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(result, Is.EqualTo(new CollectionChangeResult(CollectionChangeStatus.Done, 1, mesh[0].Self)));
+            Assert.That(mesh.Nodes.Select(n => n.Metadata.Collections.Single()), Is.All.EqualTo("orders"));
+        }
+    }
+
+    [Test]
+    public async Task Client_of_a_stopped_node_moves_to_an_active_node_to_change_collections(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(3);
+        mesh.StartAll();
+        await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
+        await using var client = new MeshClient([mesh[0].Self], ClientOptions);
+        await client.ConnectAsync(cancellationToken);
+
+        mesh[0].Deactivate();
+        await TestMesh.WaitUntilAsync(() => mesh[1].Role == NodeRole.Controller && mesh[0].Controller is null, cancellationToken);
+        var result = await client.ChangeCollectionAsync(CollectionChange.Add("catalog"), cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(result, Is.EqualTo(new CollectionChangeResult(CollectionChangeStatus.Done, 1, mesh[1].Self)));
+            Assert.That(client.ConnectedNode, Is.Not.EqualTo(mesh[0].Self));
+        }
+    }
+
+    [Test]
+    public async Task Every_node_metadata_can_be_read_including_a_stopped_one(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(3);
+        mesh.StartAll();
+        await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
+
+        mesh[2].Deactivate();
+        await TestMesh.WaitForStateAsync(mesh[0], mesh[2].Self, NodeState.Disabled, cancellationToken);
+        await mesh[0].ExecuteCollectionChangeAsync(CollectionChange.Add("orders"), cancellationToken);
+        await TestMesh.WaitUntilAsync(() => mesh[1].Metadata.Version == 1, cancellationToken);
+
+        var all = await mesh[1].ReadAllContentAsync(TimeSpan.FromSeconds(1), cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(all.Keys, Is.EquivalentTo(mesh.Nodes.Select(n => n.Self)));
+            Assert.That(all[mesh[0].Self]?.Metadata.Collections, Is.EqualTo(new[] { "orders" }));
+            Assert.That(all[mesh[0].Self]?.Data, Is.EqualTo(new[] { new CollectionDataStatus("orders", 0, 0) }));
+            Assert.That(all[mesh[1].Self]?.Metadata.Version, Is.EqualTo(1));
+            Assert.That(all[mesh[2].Self]?.Metadata.Version, Is.Zero, "the stopped node answers with its own, older metadata");
+        }
+    }
+
+    [Test]
+    public async Task Masters_are_spread_over_the_mesh_and_move_when_a_node_stops_and_returns(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(3);
+        mesh.StartAll();
+        await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
+        await mesh.WaitUntilAllActiveAsync(cancellationToken);
+        foreach (var name in new[] { "a", "b", "c", "d", "e", "f" })
+        {
+            Assert.That((await mesh[1].ExecuteCollectionChangeAsync(CollectionChange.Add(name), cancellationToken)).Status, Is.EqualTo(CollectionChangeStatus.Done));
+        }
+
+        int[] Loads() => [.. mesh.Nodes.Select(n => mesh[1].Metadata.CollectionsOf(n.Self).Count)];
+        Assert.That(Loads(), Is.EqualTo(new[] { 2, 2, 2 }));
+
+        mesh[2].Deactivate();
+        await TestMesh.WaitUntilAsync(() => Loads() is [3, 3, 0], cancellationToken);
+
+        mesh[2].Activate();
+        await TestMesh.WaitUntilAsync(() => Loads() is [2, 2, 2] && mesh.Nodes.All(n => n.Metadata.Version == mesh[0].Metadata.Version), cancellationToken);
+        Assert.That(mesh[2].Metadata.CollectionsOf(mesh[2].Self), Has.Count.EqualTo(2));
+    }
+
+    [Test]
+    public async Task Controller_cut_off_from_the_majority_changes_nothing(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(3);
+        mesh.StartAll();
+        await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
+
+        // Node 0 still sees its peers active (and itself controller) for a few heartbeats, but they refuse its proposal.
+        mesh[1].Deactivate();
+        mesh[2].Deactivate();
+        var result = await mesh[0].ExecuteCollectionChangeAsync(CollectionChange.Add("orders"), cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(result, Is.EqualTo(new CollectionChangeResult(CollectionChangeStatus.NoQuorum, 0, mesh[0].Self)));
+            Assert.That(mesh.Nodes.Select(n => n.Metadata.Version), Is.All.Zero);
+        }
+    }
+
+    [Test]
+    public async Task Controller_commits_with_a_majority_while_one_node_is_down(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(3);
+        mesh.StartAll();
+        await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
+
+        // Node 2 refuses the proposal; nodes 0 and 1 are a majority of three.
+        mesh[2].Deactivate();
+        await TestMesh.WaitForStateAsync(mesh[0], mesh[2].Self, NodeState.Disabled, cancellationToken);
+        var result = await mesh[0].ExecuteCollectionChangeAsync(CollectionChange.Add("orders"), cancellationToken);
+
+        Assert.That(result, Is.EqualTo(new CollectionChangeResult(CollectionChangeStatus.Done, 1, mesh[0].Self)));
+        await TestMesh.WaitUntilAsync(() => mesh[1].Metadata.Version == 1, cancellationToken);
+
+        // Back, node 2 catches up from the heartbeats.
+        mesh[2].Activate();
+        await WaitForMetadataAsync(mesh, 1, cancellationToken);
+    }
+
+    [Test]
+    public async Task Add_rename_remove_each_increment_the_version_on_every_node(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(3);
+        mesh.StartAll();
+        await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
+        await using var client = new MeshClient([mesh[0].Self], ClientOptions);
+
+        await client.ChangeCollectionAsync(CollectionChange.Add("a"), cancellationToken);
+        await client.ChangeCollectionAsync(CollectionChange.Add("b"), cancellationToken);
+        await client.ChangeCollectionAsync(CollectionChange.Rename("a", "c"), cancellationToken);
+        var removed = await client.ChangeCollectionAsync(CollectionChange.Remove("b"), cancellationToken);
+        await WaitForMetadataAsync(mesh, 4, cancellationToken);
+        var read = await client.GetMetadataAsync(cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(removed.MetadataVersion, Is.EqualTo(4));
+            Assert.That(mesh.Nodes.Select(n => string.Join(",", n.Metadata.Collections)), Is.All.EqualTo("c"));
+            Assert.That(read.Version, Is.EqualTo(4));
+            Assert.That(read.Collections, Is.EqualTo(new[] { "c" }));
+            Assert.That(mesh[0].Role, Is.EqualTo(NodeRole.Controller), "the controller keeps its role as the version grows");
+        }
+    }
+
+    [Test]
+    public async Task Rejected_changes_leave_the_version_unchanged(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(2);
+        mesh.StartAll();
+        await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
+        await using var client = new MeshClient([mesh[1].Self], ClientOptions);
+        await client.ChangeCollectionAsync(CollectionChange.Add("a"), cancellationToken);
+
+        var duplicate = await client.ChangeCollectionAsync(CollectionChange.Add("a"), cancellationToken);
+        var missing = await client.ChangeCollectionAsync(CollectionChange.Remove("zzz"), cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(duplicate, Is.EqualTo(new CollectionChangeResult(CollectionChangeStatus.AlreadyExists, 1, mesh[0].Self)));
+            Assert.That(missing.Status, Is.EqualTo(CollectionChangeStatus.NotFound));
+            Assert.That(mesh[0].Metadata.Version, Is.EqualTo(1));
+        }
+    }
+
+    [Test]
+    public async Task Without_a_controller_changes_are_refused(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(1);
+        mesh.StartAll();
+        await using var client = new MeshClient([mesh[0].Self], ClientOptions);
+
+        var result = await client.ChangeCollectionAsync(CollectionChange.Add("a"), cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(result.Status, Is.EqualTo(CollectionChangeStatus.NoController), "a home-alone node is not a controller");
+            Assert.That(mesh[0].Metadata.Version, Is.Zero);
+        }
+    }
+
+    [Test]
+    public async Task Node_that_missed_changes_catches_up_from_heartbeats(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(3);
+        mesh.StartAll();
+        await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
+        await using var client = new MeshClient([mesh[1].Self], ClientOptions);
+
+        mesh[2].Deactivate();
+        await TestMesh.WaitForStateAsync(mesh[0], mesh[2].Self, NodeState.Disabled, cancellationToken);
+        await client.ChangeCollectionAsync(CollectionChange.Add("a"), cancellationToken);
+        await client.ChangeCollectionAsync(CollectionChange.Add("b"), cancellationToken);
+        await TestMesh.WaitUntilAsync(() => mesh[1].Metadata.Version == 2, cancellationToken);
+        Assert.That(mesh[2].Metadata.Version, Is.Zero, "a disabled node gets no push");
+
+        mesh[2].Activate();
+        await WaitForMetadataAsync(mesh, 2, cancellationToken);
+
+        Assert.That(mesh[2].Metadata.Collections, Is.EqualTo(new[] { "a", "b" }));
+    }
+
+    [Test]
+    public async Task Metadata_changed_event_reports_the_source(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(2);
+        var events = new System.Collections.Concurrent.ConcurrentQueue<(NodeAddress Node, long Version, NodeAddress Source)>();
+        foreach (var node in mesh.Nodes)
+        {
+            node.MetadataChanged += (_, e) => events.Enqueue((node.Self, e.Metadata.Version, e.Source));
+        }
+
+        mesh.StartAll();
+        await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
+        await mesh[1].ExecuteCollectionChangeAsync(CollectionChange.Add("a"), cancellationToken);
+        await TestMesh.WaitUntilAsync(() => events.Count == 2, cancellationToken);
+
+        Assert.That(events, Is.EquivalentTo(new[] { (mesh[0].Self, 1L, mesh[0].Self), (mesh[1].Self, 1L, mesh[0].Self) }));
+    }
+}

@@ -27,9 +27,22 @@ builder.Services.AddHostedService<MeshService>();
 
 var app = builder.Build();
 
+// index.html names the current hashed bundles: browsers must check it on every load, or after a rebuild they keep
+// running the old dashboard against the new API. The hashed bundles themselves can be cached.
+var staticFiles = new StaticFileOptions
+{
+    OnPrepareResponse = context =>
+    {
+        if (context.File.Name.EndsWith(".html", StringComparison.OrdinalIgnoreCase))
+        {
+            context.Context.Response.Headers.CacheControl = "no-cache";
+        }
+    },
+};
+
 app.UseDefaultFiles();
-app.UseStaticFiles();
+app.UseStaticFiles(staticFiles);
 app.MapMonitoringApi();
-app.MapFallbackToFile("index.html");
+app.MapFallbackToFile("index.html", staticFiles);
 
 await app.RunAsync();

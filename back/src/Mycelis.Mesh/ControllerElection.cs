@@ -31,17 +31,25 @@ internal readonly record struct Contender(NodeAddress Node, int Rank, long Metad
 /// <list type="bullet">
 /// <item>A node without any active peer is <see cref="NodeRole.HomeAlone"/>, whatever its previous role.</item>
 /// <item>The node in position to be controller is, among the node itself and its active peers, the lowest-rank
-/// node of those with the highest metadata version.</item>
-/// <item>A slave (or home-alone node) in that position becomes <see cref="NodeRole.ControllerCandidate"/>.</item>
-/// <item>A candidate becomes <see cref="NodeRole.Controller"/> once every active peer reports <see cref="NodeRole.Slave"/>.
-/// A sitting controller therefore blocks any candidate until it steps down: one controller at a time.</item>
+/// node of those with the highest metadata version. Each node follows (votes for) the node it sees in position and
+/// sends it in its heartbeats.</item>
 /// <item>A node not in that position becomes a slave.</item>
+/// <item>A slave (or home-alone node) in that position becomes <see cref="NodeRole.ControllerCandidate"/>.</item>
+/// <item>A candidate becomes <see cref="NodeRole.Controller"/> once a majority of all the nodes in the inventory
+/// (itself included) follows it as slaves, and every active peer reports <see cref="NodeRole.Slave"/>.
+/// A sitting controller therefore blocks any candidate until it steps down.</item>
+/// <item>A controller that loses that majority goes back to candidate.</item>
 /// </list>
+/// Every node votes for one node at a time and two majorities always share a node, so two groups that can not see
+/// each other can not both elect a controller.
 /// During startup (the first <c>HeartbeatInterval × MissedHeartbeatsBeforeDisabled</c>) a node keeps its role until
 /// it has heard from every known peer: a peer not heard from yet is not known to be absent.
 /// </summary>
 internal static class ControllerElection
 {
+    /// <summary>Smallest majority of <paramref name="nodeCount"/> nodes.</summary>
+    public static int Quorum(int nodeCount) => (nodeCount / 2) + 1;
+
     public static NodeAddress InPosition(IEnumerable<Contender> contenders) =>
         contenders
             .OrderByDescending(c => c.MetadataVersion)
@@ -49,7 +57,8 @@ internal static class ControllerElection
             .First()
             .Node;
 
-    public static NodeRole NextRole(NodeRole current, bool hasActivePeers, bool isInPosition, bool allActivePeersAreSlaves)
+    /// <param name="hasQuorum">The node and the active slave peers that follow it make a majority of all nodes.</param>
+    public static NodeRole NextRole(NodeRole current, bool hasActivePeers, bool isInPosition, bool hasQuorum, bool allActivePeersAreSlaves)
     {
         if (!hasActivePeers)
         {
@@ -64,7 +73,8 @@ internal static class ControllerElection
         return current switch
         {
             NodeRole.Slave or NodeRole.HomeAlone => NodeRole.ControllerCandidate,
-            NodeRole.ControllerCandidate when allActivePeersAreSlaves => NodeRole.Controller,
+            NodeRole.ControllerCandidate when hasQuorum && allActivePeersAreSlaves => NodeRole.Controller,
+            NodeRole.Controller when !hasQuorum => NodeRole.ControllerCandidate,
             _ => current,
         };
     }

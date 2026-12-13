@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
@@ -29,7 +30,7 @@ namespace Mycelis.Mesh;
 /// its <see cref="Role"/> travels in its heartbeats.
 /// </para>
 /// </summary>
-public sealed class MeshNode : IAsyncDisposable
+public sealed partial class MeshNode : IAsyncDisposable
 {
     private readonly INodeInventory inventory;
     private readonly MeshOptions options;
@@ -53,15 +54,31 @@ public sealed class MeshNode : IAsyncDisposable
     private int role = (int)NodeRole.HomeAlone;
     private long startTimestamp;
     private int inactive; // 0 = active, 1 = inactive (Deactivate)
-    private int lastCommandId;
-    private readonly ConcurrentDictionary<uint, TaskCompletionSource<NodeCommandStatus>> pendingCommands = new();
+    private int lastRequestId;
+    private long lastMetadataPull;
+    private MeshMetadata metadata = MeshMetadata.Initial;
+    private readonly Lock metadataSync = new();
+
+    // Collection changes run one at a time on the controller: propose, wait for a majority, commit.
+    private readonly SemaphoreSlim changeGate = new(1, 1);
+
+    // The node this one follows (votes for) in the election, sent in heartbeats; null when it has no active peer.
+    private NodeAddress? leader;
+
+    // The last proposal this node accepted (under metadataSync): it refuses another controller's proposal for the
+    // same version until the first controller had time to commit it.
+    private (long Version, NodeAddress From, long Timestamp)? acceptedProposal;
+
+    // Requests routed to a peer (node commands, collection changes), by id; completed with the ack body after the id.
+    private readonly ConcurrentDictionary<uint, TaskCompletionSource<byte[]>> pendingRequests = new();
 
     public MeshNode(
         NodeAddress self,
         INodeInventory inventory,
         MeshOptions options,
         ILogger<MeshNode>? logger = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        Func<string, CollectionStore>? storeFactory = null)
     {
         ArgumentNullException.ThrowIfNull(self);
         ArgumentNullException.ThrowIfNull(inventory);
@@ -74,6 +91,7 @@ public sealed class MeshNode : IAsyncDisposable
         this.options = options;
         this.logger = logger ?? NullLogger<MeshNode>.Instance;
         this.timeProvider = timeProvider ?? TimeProvider.System;
+        this.storeFactory = storeFactory ?? (_ => new MemoryCollectionStore());
         health = new HeartbeatMonitor(this.timeProvider, options.HeartbeatInterval * options.MissedHeartbeatsBeforeDisabled);
         topology = new MeshTopology(self, inventory.Nodes);
     }
@@ -95,8 +113,14 @@ public sealed class MeshNode : IAsyncDisposable
 
     public NodeAddress Self { get; }
 
-    /// <summary>Metadata shared by all nodes; its version travels in every heartbeat.</summary>
-    public MeshMetadata Metadata { get; } = MeshMetadata.Initial;
+    /// <summary>
+    /// Metadata shared by all nodes; its version travels in every heartbeat. Only the controller changes it; the other
+    /// nodes receive it from the controller's push, or ask a peer whose heartbeat shows a newer version.
+    /// </summary>
+    public MeshMetadata Metadata => Volatile.Read(ref metadata);
+
+    /// <summary>This node's metadata changed: it applied a change as controller, or received a newer version.</summary>
+    public event EventHandler<MetadataChangedEventArgs>? MetadataChanged;
 
     /// <summary>
     /// False after <see cref="Deactivate"/>: the node sends no heartbeats and takes no election step, so its peers see
@@ -148,6 +172,7 @@ public sealed class MeshNode : IAsyncDisposable
         logger.LogWarning("Node deactivated: heartbeats and election suspended");
 
         // Out of the mesh, the node holds no role in the election: when activated it competes again from scratch.
+        Volatile.Write(ref leader, null);
         var previous = Role;
         if (previous != NodeRole.HomeAlone)
         {
@@ -171,6 +196,7 @@ public sealed class MeshNode : IAsyncDisposable
         logger.LogInformation("Node activated: heartbeats and election resumed");
         // Peers disabled us and, while inactive, we disabled them: announce ourselves to every connected peer.
         // Each re-activates us and replies at once, which re-activates it here.
+        TakeOverAgain();
         _ = SendHeartbeatsAsync(activeOnly: false);
         return true;
     }
@@ -203,28 +229,315 @@ public sealed class MeshNode : IAsyncDisposable
             return NodeCommandStatus.Unreachable;
         }
 
-        var id = (uint)Interlocked.Increment(ref lastCommandId);
-        var answer = new TaskCompletionSource<NodeCommandStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
-        pendingCommands[id] = answer;
+        var ack = await RequestFromPeerAsync(
+            connection, MessageKind.NodeCommandForward, id => NodeCommandMessages.SerializeForward(id, command), cancellationToken)
+            .ConfigureAwait(false);
+        return ack is [var status] && status <= (byte)NodeCommandStatus.Unreachable
+            ? (NodeCommandStatus)status
+            : NodeCommandStatus.Unreachable;
+    }
+
+    /// <summary>
+    /// Applies a collection change: here if this node is the controller, otherwise by routing it to the controller it
+    /// sees and waiting up to <see cref="MeshOptions.ForwardTimeout"/> for its answer.
+    /// </summary>
+    public async Task<CollectionChangeResult> ExecuteCollectionChangeAsync(CollectionChange change, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(change);
+        var controller = Controller;
+        if (controller == Self)
+        {
+            return await ApplyCollectionChangeAsync(change, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (controller is null)
+        {
+            return new CollectionChangeResult(CollectionChangeStatus.NoController, Metadata.Version, null);
+        }
+
+        PeerConnection? connection;
+        lock (sync)
+        {
+            connections.TryGetValue(controller, out connection);
+        }
+
+        var ack = connection is null
+            ? null
+            : await RequestFromPeerAsync(
+                connection, MessageKind.CollectionChangeForward, id => CollectionChangeMessages.SerializeForward(id, change), cancellationToken)
+                .ConfigureAwait(false);
+
+        return ack is not null && CollectionChangeMessages.TryParseAckBody(ack, out var status, out var version)
+            ? new CollectionChangeResult(status, version, controller)
+            : new CollectionChangeResult(CollectionChangeStatus.Unreachable, Metadata.Version, controller);
+    }
+
+    /// <summary>
+    /// The controller's side of a collection change: propose the new metadata to the active peers, and commit it
+    /// (apply it here and push it to the peers) only once a majority of all the nodes, this one included, accepted it.
+    /// A controller cut off from the majority, which still believes it is controller, can therefore change nothing.
+    /// </summary>
+    private async Task<CollectionChangeResult> ApplyCollectionChangeAsync(CollectionChange change, CancellationToken cancellationToken)
+    {
+        await changeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await connection.SendAsync(MessageKind.NodeCommandForward, NodeCommandMessages.SerializeForward(id, command), cancellationToken)
-                .ConfigureAwait(false);
-            return await answer.Task.WaitAsync(options.ForwardTimeout, timeProvider, cancellationToken).ConfigureAwait(false);
-        }
-        catch (TimeoutException)
-        {
-            logger.LogWarning("Node {Target} did not acknowledge {Command} in time", target, command);
-            return NodeCommandStatus.Unreachable;
-        }
-        catch (Exception ex) when (IsConnectionError(ex) && !cancellationToken.IsCancellationRequested)
-        {
-            logger.LogDebug("Routing {Command} to {Target} failed: {Reason}", command, target, ex.Message);
-            return NodeCommandStatus.Unreachable;
+            if (Role != NodeRole.Controller || !IsActive)
+            {
+                return new CollectionChangeResult(CollectionChangeStatus.NotController, Metadata.Version, null);
+            }
+
+            var current = Metadata;
+            var status = current.TryApply(change, ActiveNodes(), out var proposed);
+            if (proposed is null)
+            {
+                return new CollectionChangeResult(status, current.Version, Self);
+            }
+
+            var outcome = await CommitAsync(proposed, cancellationToken).ConfigureAwait(false);
+            if (outcome != CollectionChangeStatus.Done)
+            {
+                logger.LogWarning("{Operation} {Name} not applied: {Outcome}", change.Operation, change.Name, outcome);
+                return new CollectionChangeResult(outcome, Metadata.Version, outcome == CollectionChangeStatus.NoQuorum ? Self : null);
+            }
+
+            logger.LogInformation("Metadata v{Version}: {Operation} {Name}{NewName}{Master}", proposed.Version, change.Operation, change.Name,
+                change.NewName is null ? "" : " -> " + change.NewName,
+                change.Operation == CollectionOperation.Add ? ", master " + proposed.MasterOf(change.Name.Trim()) : "");
+            return new CollectionChangeResult(status, proposed.Version, Self);
         }
         finally
         {
-            pendingCommands.TryRemove(id, out _);
+            changeGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Proposes <paramref name="proposed"/> and, once a majority accepted it, applies it here and pushes it to the active
+    /// peers. Returns Done, NoQuorum (nothing changed) or NotController (newer metadata arrived meanwhile). Call under
+    /// <see cref="changeGate"/>.
+    /// </summary>
+    private async Task<CollectionChangeStatus> CommitAsync(MeshMetadata proposed, CancellationToken cancellationToken)
+    {
+        if (!await ProposeAsync(proposed, cancellationToken).ConfigureAwait(false))
+        {
+            logger.LogWarning("Metadata v{Version} not accepted by a majority", proposed.Version);
+            return CollectionChangeStatus.NoQuorum;
+        }
+
+        lock (metadataSync)
+        {
+            if (Metadata.Version >= proposed.Version)
+            {
+                // Newer metadata arrived meanwhile: another controller was elected.
+                return CollectionChangeStatus.NotController;
+            }
+
+            Volatile.Write(ref metadata, proposed);
+        }
+
+        ReconcileStores();
+        Raise(MetadataChanged, new MetadataChangedEventArgs(proposed, Self));
+        await PushMetadataAsync(proposed).ConfigureAwait(false);
+        return CollectionChangeStatus.Done;
+    }
+
+    /// <summary>This node and its active peers, in rank order: the nodes that can be collection masters.</summary>
+    private NodeAddress[] ActiveNodes() =>
+        [.. Topology.Nodes.Where(n => n == Self || health.IsActive(n))];
+
+    /// <summary>
+    /// The controller's side of master distribution, run at every heartbeat cycle: if a master is down, or the masters
+    /// are uneven over the active nodes, commit a rebalanced metadata. Skipped while a change is under way.
+    /// </summary>
+    private async Task RebalanceMastersAsync()
+    {
+        if (!await changeGate.WaitAsync(0).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        try
+        {
+            if (Role != NodeRole.Controller || !IsActive || Metadata.Rebalance(ActiveNodes()) is not { } proposed)
+            {
+                return;
+            }
+
+            var before = Metadata;
+            var moved = before.Collections.Where(c => before.MasterOf(c) != proposed.MasterOf(c)).ToList();
+            if (await CommitAsync(proposed, lifetime.Token).ConfigureAwait(false) == CollectionChangeStatus.Done)
+            {
+                logger.LogInformation("Metadata v{Version}: masters rebalanced ({Moves})", proposed.Version,
+                    string.Join(", ", moved.Select(c => $"{c} -> {proposed.MasterOf(c)}")));
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            changeGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Sends <paramref name="proposed"/> to every active peer and returns <c>true</c> as soon as enough of them accepted
+    /// it to make, with this node, a majority of all the nodes; <c>false</c> if they did not within <see cref="MeshOptions.ForwardTimeout"/>.
+    /// </summary>
+    private async Task<bool> ProposeAsync(MeshMetadata proposed, CancellationToken cancellationToken)
+    {
+        var needed = ControllerElection.Quorum(Topology.Nodes.Count) - 1;
+        PeerConnection[] targets;
+        lock (sync)
+        {
+            targets = [.. connections.Values.Where(c => health.IsActive(c.Remote))];
+        }
+
+        var body = proposed.Serialize();
+        var answers = targets
+            .Select(c => RequestFromPeerAsync(c, MessageKind.MetadataProposal, id => WithId(id, body), cancellationToken))
+            .ToList();
+
+        var accepted = 0;
+        while (accepted < needed && answers.Count > 0)
+        {
+            var answer = await Task.WhenAny(answers).ConfigureAwait(false);
+            answers.Remove(answer);
+            if (await answer.ConfigureAwait(false) is [1])
+            {
+                accepted++;
+            }
+        }
+
+        return accepted >= needed;
+    }
+
+    /// <summary>
+    /// A peer proposes new metadata. Accepted only from the node this one follows, if it is newer than ours, and if no
+    /// other node's proposal for that version was accepted within <see cref="MeshOptions.ForwardTimeout"/> (it may
+    /// still be committed). An accepted proposal is not applied: the controller's push commits it.
+    /// </summary>
+    private bool AcceptProposal(MeshMetadata proposed, NodeAddress from)
+    {
+        if (!IsActive || Volatile.Read(ref leader) != from)
+        {
+            return false;
+        }
+
+        lock (metadataSync)
+        {
+            var now = timeProvider.GetTimestamp();
+            if (proposed.Version <= Metadata.Version
+                || (acceptedProposal is { } previous
+                    && previous.From != from
+                    && previous.Version >= proposed.Version
+                    && timeProvider.GetElapsedTime(previous.Timestamp, now) < options.ForwardTimeout))
+            {
+                return false;
+            }
+
+            acceptedProposal = (proposed.Version, from, now);
+            return true;
+        }
+    }
+
+    private void OnMetadataProposal(PeerConnection connection, ReadOnlySpan<byte> body)
+    {
+        if (body.Length < sizeof(uint) || !MeshMetadata.TryParse(body[sizeof(uint)..], out var proposed))
+        {
+            logger.LogWarning("Ignored invalid metadata proposal from {Remote}", connection.Remote);
+            return;
+        }
+
+        var accepted = AcceptProposal(proposed, connection.Remote);
+        if (!accepted)
+        {
+            logger.LogInformation("Refused metadata v{Version} proposed by {Remote}", proposed.Version, connection.Remote);
+        }
+
+        _ = SendQuietlyAsync(connection, MessageKind.MetadataProposalAck, WithId(BinaryPrimitives.ReadUInt32LittleEndian(body), [accepted ? (byte)1 : (byte)0]));
+    }
+
+    private static byte[] WithId(uint id, ReadOnlySpan<byte> body)
+    {
+        var buffer = new byte[sizeof(uint) + body.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(buffer, id);
+        body.CopyTo(buffer.AsSpan(sizeof(uint)));
+        return buffer;
+    }
+
+    private Task PushMetadataAsync(MeshMetadata pushed)
+    {
+        PeerConnection[] targets;
+        lock (sync)
+        {
+            targets = [.. connections.Values.Where(c => health.IsActive(c.Remote))];
+        }
+
+        var body = pushed.Serialize();
+        return Task.WhenAll(targets.Select(c => SendQuietlyAsync(c, MessageKind.Metadata, body)));
+    }
+
+    /// <summary>Adopts <paramref name="received"/> if it is newer than this node's metadata.</summary>
+    private void AdoptMetadata(MeshMetadata received, NodeAddress source)
+    {
+        lock (metadataSync)
+        {
+            if (received.Version <= Metadata.Version)
+            {
+                return;
+            }
+
+            Volatile.Write(ref metadata, received);
+        }
+
+        logger.LogInformation("Metadata v{Version} received from {Source} ({Count} collections)", received.Version, source, received.Collections.Count);
+        ReconcileStores();
+        Raise(MetadataChanged, new MetadataChangedEventArgs(received, source));
+    }
+
+    /// <summary>
+    /// Sends a request with a fresh id to <paramref name="connection"/>'s peer and waits for the ack carrying that id.
+    /// Returns the ack body after the id, or null if the peer did not answer in time (<see cref="MeshOptions.ForwardTimeout"/>
+    /// unless <paramref name="timeout"/> is given) or the connection failed.
+    /// </summary>
+    private async Task<byte[]?> RequestFromPeerAsync(
+        PeerConnection connection, MessageKind kind, Func<uint, byte[]> body, CancellationToken cancellationToken, TimeSpan? timeout = null)
+    {
+        var id = (uint)Interlocked.Increment(ref lastRequestId);
+        var answer = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        pendingRequests[id] = answer;
+        try
+        {
+            await connection.SendAsync(kind, body(id), cancellationToken).ConfigureAwait(false);
+            return await answer.Task.WaitAsync(timeout ?? options.ForwardTimeout, timeProvider, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            logger.LogWarning("{Remote} did not answer {Kind} in time", connection.Remote, kind);
+            return null;
+        }
+        catch (Exception ex) when (IsConnectionError(ex) && !cancellationToken.IsCancellationRequested)
+        {
+            logger.LogDebug("{Kind} to {Remote} failed: {Reason}", kind, connection.Remote, ex.Message);
+            return null;
+        }
+        finally
+        {
+            pendingRequests.TryRemove(id, out _);
+        }
+    }
+
+    private async Task SendQuietlyAsync(PeerConnection connection, MessageKind kind, byte[] body)
+    {
+        try
+        {
+            await connection.SendAsync(kind, body, lifetime.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsConnectionError(ex))
+        {
+            logger.LogDebug("{Kind} to {Remote} failed: {Reason}", kind, connection.Remote, ex.Message);
         }
     }
 
@@ -551,6 +864,34 @@ public sealed class MeshNode : IAsyncDisposable
                             .ConfigureAwait(false);
                         break;
 
+                    case MessageKind.CollectionChangeRequest:
+                        var change = CollectionChangeMessages.TryParseRequest(frame.AsSpan(1), out var parsed)
+                            ? await ExecuteCollectionChangeAsync(parsed, lifetime.Token).ConfigureAwait(false)
+                            : new CollectionChangeResult(CollectionChangeStatus.InvalidName, Metadata.Version, null);
+                        await MessageFraming.WriteAsync(stream, MessageKind.CollectionChangeResponse, CollectionChangeMessages.SerializeResult(change), lifetime.Token)
+                            .ConfigureAwait(false);
+                        break;
+
+                    case MessageKind.MetadataRequest:
+                        await MessageFraming.WriteAsync(stream, MessageKind.Metadata, Metadata.Serialize(), lifetime.Token).ConfigureAwait(false);
+                        break;
+
+                    case MessageKind.DataPutRequest:
+                        var put = DataMessages.TryParseChange(frame.AsSpan(1), out var collection, out var operations)
+                            ? await ApplyAsync(collection, operations, lifetime.Token).ConfigureAwait(false)
+                            : new DataChangeResult(DataChangeStatus.InvalidItem, 0, null);
+                        await MessageFraming.WriteAsync(stream, MessageKind.DataPutResponse, DataMessages.SerializeResult(put), lifetime.Token)
+                            .ConfigureAwait(false);
+                        break;
+
+                    case MessageKind.DataQueryRequest:
+                        var read = DataMessages.TryParseQuery(frame.AsSpan(1), out var query, out var queried, out var key)
+                            ? await QueryAsync(query, queried, key, lifetime.Token).ConfigureAwait(false)
+                            : new DataQueryResult(DataChangeStatus.UnknownCollection, 0, null, []);
+                        await MessageFraming.WriteAsync(stream, MessageKind.DataQueryResponse, DataMessages.SerializeQueryResult(read), lifetime.Token)
+                            .ConfigureAwait(false);
+                        break;
+
                     default:
                         logger.LogWarning("Ignored unexpected frame from client {EndPoint}", endPoint);
                         break;
@@ -717,10 +1058,61 @@ public sealed class MeshNode : IAsyncDisposable
                 OnForwardedCommand(connection, payload.AsSpan(1));
                 break;
 
-            case MessageKind.NodeCommandAck:
-                if (NodeCommandMessages.TryParseAck(payload.AsSpan(1), out var id, out var status) && pendingCommands.TryGetValue(id, out var answer))
+            case MessageKind.NodeCommandAck or MessageKind.CollectionChangeAck or MessageKind.MetadataProposalAck or MessageKind.PeerContentResponse
+                or MessageKind.DataPutAck or MessageKind.DataSnapshot or MessageKind.DataQueryAck or MessageKind.DataReplicateAck:
+                if (payload.Length >= 1 + sizeof(uint)
+                    && pendingRequests.TryGetValue(BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(1)), out var answer))
                 {
-                    answer.TrySetResult(status);
+                    answer.TrySetResult(payload[(1 + sizeof(uint))..]);
+                }
+
+                break;
+
+            case MessageKind.CollectionChangeForward:
+                OnForwardedCollectionChange(connection, payload.AsSpan(1));
+                break;
+
+            case MessageKind.PeerContentRequest when payload.Length == 1 + sizeof(uint):
+                _ = SendQuietlyAsync(connection, MessageKind.PeerContentResponse,
+                    DataMessages.SerializeContent(BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(1)), Metadata, DataStatus));
+                break;
+
+            case MessageKind.DataPutForward:
+                OnForwardedChange(connection, payload.AsSpan(1));
+                break;
+
+            case MessageKind.DataQueryForward:
+                OnForwardedQuery(connection, payload.AsSpan(1));
+                break;
+
+            case MessageKind.DataReplicate:
+                OnDataReplicate(connection, payload.AsSpan(1));
+                break;
+
+            case MessageKind.DataSyncRequest:
+                OnDataSyncRequest(connection, payload.AsSpan(1));
+                break;
+
+            case MessageKind.DataVersionNotice:
+                OnDataVersionNotice(connection, payload.AsSpan(1));
+                break;
+
+            case MessageKind.MetadataProposal:
+                OnMetadataProposal(connection, payload.AsSpan(1));
+                break;
+
+            case MessageKind.MetadataRequest:
+                _ = SendQuietlyAsync(connection, MessageKind.Metadata, Metadata.Serialize());
+                break;
+
+            case MessageKind.Metadata:
+                if (MeshMetadata.TryParse(payload.AsSpan(1), out var received))
+                {
+                    AdoptMetadata(received, connection.Remote);
+                }
+                else
+                {
+                    logger.LogWarning("Ignored invalid metadata from {Remote}", connection.Remote);
                 }
 
                 break;
@@ -740,10 +1132,12 @@ public sealed class MeshNode : IAsyncDisposable
         }
 
         connection.Counters.OnHeartbeatReceived();
-        if (health.OnHeartbeat(connection.Remote, heartbeat.MetadataVersion, heartbeat.Role))
+        RequestMetadataIfNewer(connection, heartbeat.MetadataVersion);
+        if (health.OnHeartbeat(connection.Remote, heartbeat.MetadataVersion, heartbeat.Role, heartbeat.Leader))
         {
             logger.LogInformation("Node {Remote} is active (metadata version {Version})", connection.Remote, heartbeat.MetadataVersion);
             Raise(NodeStateChanged, new NodeStateChangedEventArgs(connection.Remote, NodeState.Active));
+            OnPeerActivated(connection);
 
             // We stopped sending to this peer while it was disabled, so it may have disabled us too: reply now.
             _ = SendHeartbeatAsync(connection);
@@ -764,16 +1158,54 @@ public sealed class MeshNode : IAsyncDisposable
         _ = AcknowledgeAsync(connection, ack);
     }
 
-    private async Task AcknowledgeAsync(PeerConnection connection, byte[] ack)
+    private Task AcknowledgeAsync(PeerConnection connection, byte[] ack) => SendQuietlyAsync(connection, MessageKind.NodeCommandAck, ack);
+
+    /// <summary>A peer routes a client's collection change to this node, which it sees as the controller.</summary>
+    private void OnForwardedCollectionChange(PeerConnection connection, ReadOnlySpan<byte> body)
+    {
+        if (!CollectionChangeMessages.TryParseForward(body, out var id, out var change))
+        {
+            logger.LogWarning("Ignored invalid collection change from {Remote}", connection.Remote);
+            return;
+        }
+
+        _ = ApplyForwardedCollectionChangeAsync(connection, id, change);
+    }
+
+    private async Task ApplyForwardedCollectionChangeAsync(PeerConnection connection, uint id, CollectionChange change)
     {
         try
         {
-            await connection.SendAsync(MessageKind.NodeCommandAck, ack, lifetime.Token).ConfigureAwait(false);
+            var result = await ApplyCollectionChangeAsync(change, lifetime.Token).ConfigureAwait(false);
+            await SendQuietlyAsync(connection, MessageKind.CollectionChangeAck, CollectionChangeMessages.SerializeAck(id, result.Status, result.MetadataVersion))
+                .ConfigureAwait(false);
         }
-        catch (Exception ex) when (IsConnectionError(ex))
+        catch (OperationCanceledException)
         {
-            logger.LogDebug("Command acknowledgement to {Remote} failed: {Reason}", connection.Remote, ex.Message);
         }
+    }
+
+    /// <summary>
+    /// Asks the peer for its metadata when its heartbeat shows a newer version than ours: a push was missed (the node
+    /// was disabled, inactive or not yet connected). At most one request per heartbeat interval.
+    /// </summary>
+    private void RequestMetadataIfNewer(PeerConnection connection, long peerVersion)
+    {
+        if (peerVersion <= Metadata.Version)
+        {
+            return;
+        }
+
+        var last = Interlocked.Read(ref lastMetadataPull);
+        var now = timeProvider.GetTimestamp();
+        if ((last != 0 && timeProvider.GetElapsedTime(last, now) < options.HeartbeatInterval)
+            || Interlocked.CompareExchange(ref lastMetadataPull, now, last) != last)
+        {
+            return;
+        }
+
+        logger.LogInformation("{Remote} has metadata v{Version} (ours v{Ours}): requesting it", connection.Remote, peerVersion, Metadata.Version);
+        _ = SendQuietlyAsync(connection, MessageKind.MetadataRequest, []);
     }
 
     private async Task HeartbeatLoopAsync(CancellationToken cancellationToken)
@@ -795,8 +1227,19 @@ public sealed class MeshNode : IAsyncDisposable
 
                 if (IsActive && UpdateRole())
                 {
-                    // Announce the new role now rather than at the next cycle.
+                    // Announce the new role or leader now rather than at the next cycle.
                     await SendHeartbeatsToActivePeersAsync().ConfigureAwait(false);
+                }
+
+                if (IsActive && Role == NodeRole.Controller)
+                {
+                    // In the background: a proposal waits for acks, the heartbeats must not.
+                    _ = RebalanceMastersAsync();
+                }
+
+                if (IsActive)
+                {
+                    RetryTakeOvers();
                 }
             }
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false));
@@ -819,7 +1262,9 @@ public sealed class MeshNode : IAsyncDisposable
         return Task.WhenAll(targets.Select(SendHeartbeatAsync));
     }
 
-    /// <summary>Applies one step of the controller election. Returns <c>true</c> if this node's role changed.</summary>
+    /// <summary>
+    /// Applies one step of the controller election. Returns <c>true</c> if this node's role or the node it follows changed.
+    /// </summary>
     private bool UpdateRole()
     {
         var current = Topology;
@@ -843,12 +1288,22 @@ public sealed class MeshNode : IAsyncDisposable
             .. activePeers.Select(p => new Contender(p.Peer, current.RankOf(p.Peer), p.Health.MetadataVersion ?? 0)),
         ];
 
-        var isInPosition = ControllerElection.InPosition(contenders) == Self;
+        var inPosition = ControllerElection.InPosition(contenders);
+        var newLeader = activePeers.Count > 0 ? inPosition : null;
+        var leaderChanged = Interlocked.Exchange(ref leader, newLeader) != newLeader;
+        if (leaderChanged)
+        {
+            logger.LogInformation("Now following {Leader}", newLeader?.ToString() ?? "nobody");
+        }
+
+        var followers = 1 + activePeers.Count(p => p.Health.Role == NodeRole.Slave && p.Health.Leader == Self);
+        var hasQuorum = followers >= ControllerElection.Quorum(current.Nodes.Count);
         var allActivePeersAreSlaves = activePeers.All(p => p.Health.Role == NodeRole.Slave);
 
         var previous = Role;
-        var next = ControllerElection.NextRole(previous, activePeers.Count > 0, isInPosition, allActivePeersAreSlaves);
-        return next != previous && TrySetRole(previous, next);
+        var next = ControllerElection.NextRole(previous, activePeers.Count > 0, inPosition == Self, hasQuorum, allActivePeersAreSlaves);
+        var roleChanged = next != previous && TrySetRole(previous, next);
+        return roleChanged || leaderChanged;
     }
 
     /// <summary>
@@ -881,7 +1336,7 @@ public sealed class MeshNode : IAsyncDisposable
 
         try
         {
-            var heartbeat = new HeartbeatMessage(Self, Metadata.Version, Role).Serialize();
+            var heartbeat = new HeartbeatMessage(Self, Metadata.Version, Role, Volatile.Read(ref leader)).Serialize();
             await connection.SendAsync(MessageKind.Heartbeat, heartbeat, lifetime.Token).ConfigureAwait(false);
             connection.Counters.OnHeartbeatSent();
         }

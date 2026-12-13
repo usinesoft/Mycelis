@@ -91,6 +91,12 @@ export class App {
     return { nodes, links };
   });
 
+  /** Highest metadata version among the nodes: a node below it has not caught up yet. */
+  protected readonly latestVersion = computed(() => {
+    const s = this.status();
+    return s ? Math.max(s.metadataVersion, ...s.nodes.map((n) => n.metadataVersion ?? 0)) : 0;
+  });
+
   constructor() {
     timer(0, REFRESH_INTERVAL_MS)
       .pipe(
@@ -127,6 +133,16 @@ export class App {
     }
 
     return `${scaled.toFixed(scaled < 10 ? 1 : 0)} ${units[unit]}`;
+  }
+
+  /** Whether a node is up: for this node, whether it is active; for a peer, whether its heartbeats arrive. */
+  protected isUp(node: NodeStatus, s: MeshStatus): boolean {
+    return node.isSelf ? s.active : node.state === 'active';
+  }
+
+  /** How many collections the node is master of, according to its own metadata. */
+  protected masterCount(node: NodeStatus): number {
+    return node.collections?.filter((c) => c.master === node.address).length ?? 0;
   }
 
   protected peers(nodes: NodeStatus[]): number {
