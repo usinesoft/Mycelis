@@ -129,6 +129,14 @@ public interface IMeshClient
     /// <exception cref="ArgumentException">The collection name is not valid.</exception>
     /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
     Task<DataQueryResult> GetAllAsync(string collection, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Sends a product request (<see cref="MeshProduct.HandleRequestAsync"/>): run by the master of the collection,
+    /// the answer in one frame. Without a product on the master the status is UnknownOperation.
+    /// </summary>
+    /// <exception cref="ArgumentException">The collection name is not valid, the operation is empty, or the request is too large.</exception>
+    /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
+    Task<ProductResult> RequestAsync(string collection, string operation, byte[] body, CancellationToken cancellationToken = default);
 }
 
 /// <summary>
@@ -376,6 +384,32 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
             ParseQuery, r => (r.Status, r.Master), cancellationToken);
     }
 
+    public Task<ProductResult> RequestAsync(string collection, string operation, byte[] body, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(operation);
+        ArgumentNullException.ThrowIfNull(body);
+        var request = DataMessages.SerializeProductRequest(new ProductRequest(ValidCollection(collection), operation, body));
+        if (request.Length + 1L > options.MaxMessageSize)
+        {
+            throw new ArgumentException($"The request ({request.Length} bytes) exceeds the {options.MaxMessageSize}-byte message limit.", nameof(body));
+        }
+
+        return SendDataAsync(MeshMetadata.NormalizeName(collection)!, MessageKind.ProductRequest, request, MessageKind.ProductResponse,
+            ParseProduct, r => (AsDataStatus(r.Status), r.Master), cancellationToken);
+    }
+
+    private static ProductResult ParseProduct(NodeAddress node, byte[] response) =>
+        DataMessages.TryParseProductResult(response, out var result) ? result : throw new MeshClientException($"Malformed product result received from {node}.");
+
+    /// <summary>How a product status tells where the master is, in the terms <see cref="LearnMaster"/> uses.</summary>
+    private static DataChangeStatus AsDataStatus(ProductStatus status) => status switch
+    {
+        ProductStatus.UnknownCollection => DataChangeStatus.UnknownCollection,
+        ProductStatus.NotMaster => DataChangeStatus.NotMaster,
+        ProductStatus.Unreachable => DataChangeStatus.Unreachable,
+        _ => DataChangeStatus.Done, // Answered by the master.
+    };
+
     private static DataChangeResult ParseChange(NodeAddress node, byte[] response) =>
         DataMessages.TryParseResult(response, out var result) ? result : throw new MeshClientException($"Malformed data change result received from {node}.");
 
@@ -420,6 +454,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
     private void LearnMaster(string collection, (DataChangeStatus Status, NodeAddress? Master) outcome)
     {
         if (outcome.Status is DataChangeStatus.Done or DataChangeStatus.NotReplicated or DataChangeStatus.Unchanged or DataChangeStatus.InvalidItem or DataChangeStatus.TooLarge
+                or DataChangeStatus.Rejected or DataChangeStatus.StorageFailed
             && outcome.Master is { } master)
         {
             masters[collection] = master;

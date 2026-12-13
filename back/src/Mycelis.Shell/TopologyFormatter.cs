@@ -1,7 +1,7 @@
 using System.Text;
 using Mycelis.Mesh;
 
-namespace Mycelis.Cli;
+namespace Mycelis.Shell;
 
 /// <summary>Renders a <see cref="MeshTopologySnapshot"/> as a text table.</summary>
 internal static class TopologyFormatter

@@ -22,7 +22,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\Mycelis.Cli\Mycelis.Cli.csproj" />
+    <ProjectReference Include="..\..\src\Mycelis.Shell\Mycelis.Shell.csproj" />
   </ItemGroup>
 
 </Project>

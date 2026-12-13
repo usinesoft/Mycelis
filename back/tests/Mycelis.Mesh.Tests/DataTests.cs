@@ -253,8 +253,12 @@ public class DataMessagesTests
             Assert.That(DataMessages.TryParseResult(DataMessages.SerializeResult(result), out var parsed) ? parsed : null, Is.EqualTo(result));
             Assert.That(DataMessages.TryParseResult(DataMessages.SerializeResult(result with { Master = null }), out var noMaster) ? noMaster : null,
                 Is.EqualTo(result with { Master = null }));
-            Assert.That(DataMessages.TryParseAckBody(ack.AsSpan(sizeof(uint)), out var status, out var version), Is.True);
-            Assert.That((status, version), Is.EqualTo((DataChangeStatus.Done, 7L)));
+            Assert.That(DataMessages.TryParseAckBody(ack.AsSpan(sizeof(uint)), out var status, out var version, out var message), Is.True);
+            Assert.That((status, version, message), Is.EqualTo((DataChangeStatus.Done, 7L, (string?)null)));
+            var rejected = new DataChangeResult(DataChangeStatus.Rejected, 3, result.Master, "not JSON");
+            Assert.That(DataMessages.TryParseResult(DataMessages.SerializeResult(rejected), out var parsedRejected) ? parsedRejected : null, Is.EqualTo(rejected));
+            var rejectedAck = DataMessages.SerializeAck(1, DataChangeStatus.Rejected, 3, "not JSON");
+            Assert.That(DataMessages.TryParseAckBody(rejectedAck.AsSpan(sizeof(uint)), out _, out _, out var reason) ? reason : null, Is.EqualTo("not JSON"));
         }
     }
 

@@ -12,10 +12,13 @@ internal sealed class TestMesh : IAsyncDisposable
     private readonly StaticNodeInventory inventory;
     private readonly MeshNode[] nodes;
 
-    private TestMesh(IReadOnlyList<NodeAddress> addresses, string? storageRoot)
+    private readonly MeshProduct? product;
+
+    private TestMesh(IReadOnlyList<NodeAddress> addresses, string? storageRoot, MeshProduct? product)
     {
         inventory = new StaticNodeInventory(addresses);
         StorageRoot = storageRoot;
+        this.product = product;
         nodes = [.. inventory.Nodes.Select(CreateNode)];
     }
 
@@ -25,7 +28,7 @@ internal sealed class TestMesh : IAsyncDisposable
     private MeshNode CreateNode(NodeAddress address)
     {
         var storage = StorageRoot is null ? null : new JsonFileMeshStorage(Path.Combine(StorageRoot, address.Port.ToString(System.Globalization.CultureInfo.InvariantCulture)));
-        var node = new MeshNode(address, inventory, Options, storage: storage);
+        var node = new MeshNode(address, inventory, Options, storage: storage, product: product);
         var inbox = Channel.CreateUnbounded<MessageReceivedEventArgs>();
         node.MessageReceived += (_, e) => inbox.Writer.TryWrite(e);
         inboxes[node] = inbox;
@@ -69,8 +72,9 @@ internal sealed class TestMesh : IAsyncDisposable
     public MeshNode this[int rank] => Nodes[rank];
 
     /// <param name="storageRoot">If given, every node saves its state under it (see <see cref="StorageRoot"/>).</param>
-    public static TestMesh Create(int count, string? storageRoot = null) =>
-        new([.. FreeLoopbackPorts(count).Select(port => new NodeAddress(IPAddress.Loopback, port))], storageRoot);
+    /// <param name="product">If given, plugged into every node.</param>
+    public static TestMesh Create(int count, string? storageRoot = null, MeshProduct? product = null) =>
+        new([.. FreeLoopbackPorts(count).Select(port => new NodeAddress(IPAddress.Loopback, port))], storageRoot, product);
 
     public void StartAll()
     {

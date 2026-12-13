@@ -3,6 +3,7 @@
     <Project Path="src/Mycelis.Mesh/Mycelis.Mesh.csproj" />
     <Project Path="src/Mycelis/Mycelis.csproj" />
     <Project Path="src/Mycelis.Cli/Mycelis.Cli.csproj" />
+    <Project Path="src/Mycelis.Shell/Mycelis.Shell.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Mycelis.Cli.Tests/Mycelis.Cli.Tests.csproj" />

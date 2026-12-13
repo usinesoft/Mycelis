@@ -26,6 +26,7 @@ public sealed partial class MeshNode
 {
     private readonly Func<string, CollectionStore> storeFactory;
     private readonly MeshStorage? storage;
+    private readonly MeshProduct? product;
     private readonly ConcurrentDictionary<string, CollectionState> stores = new(StringComparer.Ordinal);
     private readonly Lock storesSync = new();
 
@@ -74,6 +75,13 @@ public sealed partial class MeshNode
     /// <summary>This node's copy of the item stored under <paramref name="key"/>, with its version, or null.</summary>
     public DataEntry? GetEntry(string collection, string key) =>
         stores.TryGetValue(collection, out var state) ? Read(state, s => s.Get(key)) : null;
+
+    /// <summary>
+    /// This node's copy of every item of <paramref name="collection"/>, with their versions, or null if it has no such
+    /// collection. Up to date on the collection's master; a replica's copy may be behind.
+    /// </summary>
+    public IReadOnlyList<DataEntry>? GetItems(string collection) =>
+        stores.TryGetValue(collection, out var state) ? Read(state, s => s.Items) : null;
 
     /// <summary>Version and item count of every collection on this node, in metadata order.</summary>
     public IReadOnlyList<CollectionDataStatus> DataStatus =>
@@ -181,8 +189,8 @@ public sealed partial class MeshNode
                 .ConfigureAwait(false)
             : null;
 
-        return ack is not null && DataMessages.TryParseAckBody(ack, out var status, out var version)
-            ? new DataChangeResult(status, version, master)
+        return ack is not null && DataMessages.TryParseAckBody(ack, out var status, out var version, out var message)
+            ? new DataChangeResult(status, version, master, message)
             : new DataChangeResult(DataChangeStatus.Unreachable, GetDataVersion(collection) ?? 0, master);
     }
 
@@ -205,6 +213,7 @@ public sealed partial class MeshNode
 
             long current;
             LineageSegment[] lineage;
+            bool unchanged;
             lock (state.Sync)
             {
                 current = state.Store.Version;
@@ -217,10 +226,19 @@ public sealed partial class MeshNode
                     return new DataChangeResult(DataChangeStatus.InvalidItem, current, Self);
                 }
 
-                if (change.Kind == DataChangeKind.Feed && state.Store.HasSameContent(change.Items))
-                {
-                    return new DataChangeResult(DataChangeStatus.Unchanged, current, Self);
-                }
+                unchanged = change.Kind == DataChangeKind.Feed && state.Store.HasSameContent(change.Items);
+            }
+
+            // The product's rules, outside the store's lock (it may read other collections). Writes keeps the
+            // collection's changes one at a time.
+            if (Validate(collection, change) is { } reason)
+            {
+                return new DataChangeResult(DataChangeStatus.Rejected, current, Self, reason);
+            }
+
+            if (unchanged)
+            {
+                return new DataChangeResult(DataChangeStatus.Unchanged, current, Self);
             }
 
             // Check the frame before changing anything: a peer drops a connection that sends a frame over its limit.
@@ -503,7 +521,7 @@ public sealed partial class MeshNode
         try
         {
             var result = await ApplyAsMasterAsync(collection, change, lifetime.Token).ConfigureAwait(false);
-            await SendQuietlyAsync(connection, MessageKind.DataPutAck, DataMessages.SerializeAck(id, result.Status, result.Version)).ConfigureAwait(false);
+            await SendQuietlyAsync(connection, MessageKind.DataPutAck, DataMessages.SerializeAck(id, result.Status, result.Version, result.Message)).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -572,6 +590,118 @@ public sealed partial class MeshNode
         }
 
         _ = SendQuietlyAsync(connection, MessageKind.DataReplicateAck, DataMessages.SerializeReplicateAck(id, applied));
+    }
+
+    private string? Validate(string collection, DataChange change)
+    {
+        if (product is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return product.ValidateChange(this, collection, change);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            logger.LogError(e, "{Collection}: the product's validation failed", collection);
+            return $"Validation failed: {e.Message}";
+        }
+    }
+
+    // ---- Product requests ----
+
+    /// <summary>
+    /// Runs a product request (<see cref="MeshProduct.HandleRequestAsync"/>) on the master of its collection: here if
+    /// this node is the master, otherwise by routing it there and waiting up to <see cref="MeshOptions.ForwardTimeout"/>.
+    /// </summary>
+    public async Task<ProductResult> RequestAsync(ProductRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var master = Metadata.MasterOf(request.Collection);
+        if (master is null)
+        {
+            return new ProductResult(ProductStatus.UnknownCollection, 0, null, []);
+        }
+
+        if (master == Self)
+        {
+            var (status, version, body) = await HandleAsMasterAsync(request, cancellationToken).ConfigureAwait(false);
+            return new ProductResult(status, version, Self, body);
+        }
+
+        var ack = ConnectionTo(master) is { } connection
+            ? await RequestFromPeerAsync(
+                connection, MessageKind.ProductForward, id => DataMessages.SerializeProductForward(id, request), cancellationToken)
+                .ConfigureAwait(false)
+            : null;
+
+        return ack is not null && DataMessages.TryParseProductAckBody(ack, out var ackStatus, out var ackVersion, out var ackBody)
+            ? new ProductResult(ackStatus, ackVersion, master, ackBody)
+            : new ProductResult(ProductStatus.Unreachable, GetDataVersion(request.Collection) ?? 0, master, []);
+    }
+
+    /// <summary>
+    /// The master's side of a product request: needs <c>Ready</c> (taking over first if needed), like a read. The
+    /// handler runs without the collection's locks; its answer must fit one frame.
+    /// </summary>
+    private async Task<(ProductStatus Status, long Version, byte[] Body)> HandleAsMasterAsync(ProductRequest request, CancellationToken cancellationToken)
+    {
+        if (!stores.TryGetValue(request.Collection, out var state))
+        {
+            return (ProductStatus.UnknownCollection, 0, []);
+        }
+
+        await EnsureReadyAsync(state, request.Collection, cancellationToken).ConfigureAwait(false);
+        var version = Read(state, s => s.Version);
+        if (!IsActive || Metadata.MasterOf(request.Collection) != Self || !state.Ready)
+        {
+            return (ProductStatus.NotMaster, version, []);
+        }
+
+        if (product is null)
+        {
+            return (ProductStatus.UnknownOperation, version, []);
+        }
+
+        ProductReply reply;
+        try
+        {
+            reply = await product.HandleRequestAsync(this, request, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            logger.LogError(e, "{Collection}: product operation {Operation} failed", request.Collection, request.Operation);
+            reply = ProductReply.Failed(e.Message);
+        }
+
+        // The forwarded answer is the biggest frame: kind + id + status + version + body, plus the master's address for a client.
+        var size = 1L + sizeof(uint) + 1 + sizeof(long) + WireFormat.MaxAddressSize + reply.Body.Length;
+        return size > options.MaxMessageSize ? (ProductStatus.TooLarge, version, []) : (reply.Status, version, reply.Body);
+    }
+
+    private void OnForwardedProductRequest(PeerConnection connection, ReadOnlySpan<byte> body)
+    {
+        if (!DataMessages.TryParseProductForward(body, out var id, out var request))
+        {
+            logger.LogWarning("Ignored invalid product request from {Remote}", connection.Remote);
+            return;
+        }
+
+        _ = HandleForwardedProductRequestAsync(connection, id, request);
+    }
+
+    private async Task HandleForwardedProductRequestAsync(PeerConnection connection, uint id, ProductRequest request)
+    {
+        try
+        {
+            var (status, version, body) = await HandleAsMasterAsync(request, lifetime.Token).ConfigureAwait(false);
+            await SendQuietlyAsync(connection, MessageKind.ProductAck, DataMessages.SerializeProductAck(id, status, version, body)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
     }
 
     // ---- Reads ----

@@ -11,11 +11,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\Mycelis.Mesh\Mycelis.Mesh.csproj" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <InternalsVisibleTo Include="Mycelis.Cli.Tests" />
+    <ProjectReference Include="..\Mycelis.Shell\Mycelis.Shell.csproj" />
   </ItemGroup>
 
 </Project>

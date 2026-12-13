@@ -79,7 +79,8 @@ public sealed partial class MeshNode : IAsyncDisposable
         ILogger<MeshNode>? logger = null,
         TimeProvider? timeProvider = null,
         Func<string, CollectionStore>? storeFactory = null,
-        MeshStorage? storage = null)
+        MeshStorage? storage = null,
+        MeshProduct? product = null)
     {
         ArgumentNullException.ThrowIfNull(self);
         ArgumentNullException.ThrowIfNull(inventory);
@@ -94,6 +95,7 @@ public sealed partial class MeshNode : IAsyncDisposable
         this.timeProvider = timeProvider ?? TimeProvider.System;
         this.storeFactory = storeFactory ?? (_ => new MemoryCollectionStore());
         this.storage = storage;
+        this.product = product;
         health = new HeartbeatMonitor(this.timeProvider, options.HeartbeatInterval * options.MissedHeartbeatsBeforeDisabled);
         topology = new MeshTopology(self, inventory.Nodes);
     }
@@ -892,6 +894,14 @@ public sealed partial class MeshNode : IAsyncDisposable
                             .ConfigureAwait(false);
                         break;
 
+                    case MessageKind.ProductRequest:
+                        var answer = DataMessages.TryParseProductRequest(frame.AsSpan(1), out var productRequest)
+                            ? await RequestAsync(productRequest, lifetime.Token).ConfigureAwait(false)
+                            : new ProductResult(ProductStatus.UnknownOperation, 0, null, []);
+                        await MessageFraming.WriteAsync(stream, MessageKind.ProductResponse, DataMessages.SerializeProductResult(answer), lifetime.Token)
+                            .ConfigureAwait(false);
+                        break;
+
                     case MessageKind.DataQueryRequest:
                         var read = DataMessages.TryParseQuery(frame.AsSpan(1), out var query, out var queried, out var key)
                             ? await QueryAsync(query, queried, key, lifetime.Token).ConfigureAwait(false)
@@ -1067,7 +1077,8 @@ public sealed partial class MeshNode : IAsyncDisposable
                 break;
 
             case MessageKind.NodeCommandAck or MessageKind.CollectionChangeAck or MessageKind.MetadataProposalAck or MessageKind.PeerContentResponse
-                or MessageKind.DataPutAck or MessageKind.DataSnapshot or MessageKind.DataQueryAck or MessageKind.DataReplicateAck:
+                or MessageKind.DataPutAck or MessageKind.DataSnapshot or MessageKind.DataQueryAck or MessageKind.DataReplicateAck
+                or MessageKind.ProductAck:
                 if (payload.Length >= 1 + sizeof(uint)
                     && pendingRequests.TryGetValue(BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(1)), out var answer))
                 {
@@ -1087,6 +1098,10 @@ public sealed partial class MeshNode : IAsyncDisposable
 
             case MessageKind.DataPutForward:
                 OnForwardedChange(connection, payload.AsSpan(1));
+                break;
+
+            case MessageKind.ProductForward:
+                OnForwardedProductRequest(connection, payload.AsSpan(1));
                 break;
 
             case MessageKind.DataQueryForward:

@@ -73,7 +73,7 @@ const B = [
   {id:'svc', col:0, g:'host', t:'MeshService', s:'BackgroundService · Mycelis', m:['ExecuteAsync() → mesh.RunAsync()']},
   {id:'api', col:0, g:'host', t:'MonitoringApi', s:'static · Mycelis', m:['GET /api/health','GET /api/mesh']},
   {id:'amv', col:0, g:'host', t:'ActiveMeshView', s:'Mycelis', f:['mesh: MeshNode','client: MeshClient (PoolSize 1)'], m:['ReadAsync(): MeshTopologySnapshot?']},
-  {id:'sh', col:0, g:'host', t:'CommandShell', s:'Mycelis.Cli', m:['ExecuteAsync(line)','RunAsync()']},
+  {id:'sh', col:0, g:'host', t:'CommandShell', s:'Mycelis.Shell · run by ShellHost', m:['ExecuteAsync(line)','RunAsync()','Add(command) (product commands)']},
   {id:'imc', col:0, g:'iface', t:'IMeshClient', s:'interface', m:['ConnectAsync()','GetTopologyAsync()','SendCommandAsync(command, rank)','GetMetadataAsync()','ChangeCollectionAsync(change)','ApplyAsync(collection, operations)','PutAsync · PutManyAsync · DeleteAsync','GetOneAsync · GetAllAsync']},
   {id:'cli', col:0, g:'host', t:'MeshClient', s:'Mycelis.Mesh', f:['pools: NodeAddress → NodeConnectionPool','masters: collection → NodeAddress','known: NodeAddress[]','ConnectedNode: NodeAddress?'], m:['SendAsync(order, request) · AcquireAsync','SendDataAsync (master first)','HomeOrder() · Learn(topology)','WatchdogAsync() every HealthCheckInterval']},
   {id:'ncp', col:0, g:'host', t:'NodeConnectionPool', s:'one per node', f:['permits: SemaphoreSlim(PoolSize)','current: Generation (Idle queue, Down token)','IsDown · IsActive · LastError'], m:['GetAsync() · TryGetIdle()','Return() · Discard() · Fail()','TryRecoverAsync(force)']},
@@ -81,8 +81,8 @@ const B = [
 
   // Node
   {id:'node', col:1, g:'core', t:'MeshNode', s:'partial · MeshNode.cs + MeshNode.Data.cs',
-    f:['Self: NodeAddress','topology: MeshTopology','inventory: INodeInventory','health: HeartbeatMonitor','connections: NodeAddress → PeerConnection','counters: NodeAddress → PeerCounters','metadata: MeshMetadata','role: NodeRole · leader: NodeAddress?','changeGate: SemaphoreSlim','pendingRequests: id → TaskCompletionSource','stores: name → CollectionState','storeFactory: name → CollectionStore','storage: MeshStorage?'],
-    m:['Start() · RunAsync() · StopAsync()','Activate() · Deactivate()','SendAsync() · BroadcastAsync()','GetTopology() · GetStatus()','ExecuteCommandAsync(target, command)','ExecuteCollectionChangeAsync(change)','ApplyAsync(collection, operations)','FeedAsync(collection, items)','PutAsync · PutManyAsync · DeleteAsync','GetOneAsync · GetAllAsync','ReadAllContentAsync(timeout)'],
+    f:['Self: NodeAddress','topology: MeshTopology','inventory: INodeInventory','health: HeartbeatMonitor','connections: NodeAddress → PeerConnection','counters: NodeAddress → PeerCounters','metadata: MeshMetadata','role: NodeRole · leader: NodeAddress?','changeGate: SemaphoreSlim','pendingRequests: id → TaskCompletionSource','stores: name → CollectionState','storeFactory: name → CollectionStore','storage: MeshStorage?','product: MeshProduct?'],
+    m:['Start() · RunAsync() · StopAsync()','Activate() · Deactivate()','SendAsync() · BroadcastAsync()','GetTopology() · GetStatus()','ExecuteCommandAsync(target, command)','ExecuteCollectionChangeAsync(change)','ApplyAsync(collection, operations)','FeedAsync(collection, items)','PutAsync · PutManyAsync · DeleteAsync','GetOneAsync · GetAllAsync','RequestAsync(product request)','ReadAllContentAsync(timeout)'],
     p:['private: AcceptLoopAsync · ConnectLoopAsync','HeartbeatLoopAsync → UpdateRole','ReceiveLoopAsync → Dispatch(kind)','ClientLoopAsync (MYCL clients)','ProposeAsync → CommitAsync','RebalanceMastersAsync','Restore() · TrySave (before memory)','ReconcileStores → TakeOverAsync','SyncAsync · OnDataReplicate']},
 
   {id:'top', col:2, g:'comp', t:'MeshTopology', s:'immutable', f:['Self · SelfRank','Nodes (sorted by address)'], m:['RankOf(node)','OutgoingPeers · Peers']},
@@ -109,6 +109,7 @@ const B = [
   {id:'dc', col:3, g:'data', row:'data+', t:'DataChange', s:'record · one per change on the wire', f:['Kind: Apply | Feed','Operations (a feed: puts only)']},
   {id:'cf', col:3, g:'data', row:'data2', t:'CollectionFeed', s:'abstract · new content built aside', f:['Version: long · Count'], m:['Add(item)','Commit() → store switches at once','Dispose() drops it if not committed']},
   {id:'sto', col:1, g:'data', row:'data2', t:'MeshStorage', s:'abstract · optional (none = memory only)', f:['StoredCollection: name, version, base,','  lineage, entries'], m:['LoadMetadata() · SaveMetadata(m)','LoadCollections() · SaveCollection(c)','DeleteCollection(name)']},
+  {id:'prod', col:1, g:'data', row:'data2', t:'MeshProduct', s:'abstract · optional · runs on the master', m:['ValidateChange(node, collection, change)','HandleRequestAsync(node, request)']},
   {id:'jfs', col:2, g:'data', row:'data2', t:'JsonFileMeshStorage', s:'Mesh:DataDirectory', f:['metadata.json','collections/<name>.<hash>.json']},
   {id:'tf', col:3, g:'data', row:'data2', t:'TransactionalFile', s:'static', m:['Write: .tmp, flush → old to .bak','  → .tmp to name → delete .bak','Read() repairs first · Delete()']},
 ];
@@ -189,7 +190,7 @@ const H = Math.max(...B.map(b => b.y + b.h)) + 120;
 const Wd = cx[3] + cols[3] + X0;
 
 // Wire helpers band
-const wire = ['MessageFraming · MessageKind 0–30','Handshake · MYC0 / MYCL','WireFormat · addresses','HeartbeatMessage','CollectionChangeMessages','NodeCommandMessages','DataMessages','MeshTopologySnapshot'];
+const wire = ['MessageFraming · MessageKind 0–34','Handshake · MYC0 / MYCL','WireFormat · addresses','HeartbeatMessage','CollectionChangeMessages','NodeCommandMessages','DataMessages','MeshTopologySnapshot'];
 const wireY = H - 70;
 
 let out = `<defs>

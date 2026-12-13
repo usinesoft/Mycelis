@@ -1,4 +1,6 @@
+using System.Text;
 using Mycelis.Mesh;
+using Mycelis.Shell;
 
 namespace Mycelis.Cli.Tests;
 
@@ -435,6 +437,44 @@ public class CommandShellTests
         Assert.That(output.ToString(), Is.EqualTo("mycelis [127.0.0.1:6101]> "));
     }
 
+    [Test]
+    public async Task A_product_adds_commands_listed_before_exit()
+    {
+        var client = new FakeClient();
+        var (shell, output) = CreateShell(client);
+        shell.Add(new Command("resolve", "Resolve a collection's references.", async (arguments, ct) =>
+        {
+            var result = await shell.Client.RequestAsync(arguments[0], "resolve", Encoding.UTF8.GetBytes(arguments[1]), ct);
+            await shell.Output.WriteLineAsync($"{result.Status}: {Encoding.UTF8.GetString(result.Body)}");
+            return true;
+        })
+        {
+            Arguments = "<collection> <text>",
+        });
+
+        await shell.ExecuteAsync("resolve orders \"a b\"", CancellationToken.None);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(shell.Commands.Select(c => c.Name).TakeLast(2), Is.EqualTo(new[] { "resolve", "exit" }));
+            Assert.That(client.Requests.Select(r => (r.Collection, r.Operation)), Is.EqualTo(new[] { ("orders", "resolve") }));
+            Assert.That(output.ToString(), Is.EqualTo("Done: orders:a b" + Environment.NewLine));
+            Assert.That(() => shell.Add(new Command("get", "again", (_, _) => Task.FromResult(true))), Throws.ArgumentException);
+            Assert.That(() => shell.Add(new Command("other", "alias taken", (_, _) => Task.FromResult(true), "quit")), Throws.ArgumentException);
+        }
+    }
+
+    [Test]
+    public async Task A_rejected_change_shows_the_reason()
+    {
+        var client = new FakeClient { PutResult = new DataChangeResult(DataChangeStatus.Rejected, 2, Node0, "'k' is not valid JSON") };
+        var (shell, output) = CreateShell(client);
+
+        await shell.ExecuteAsync("change orders k {oops", CancellationToken.None);
+
+        Assert.That(output.ToString(), Is.EqualTo("Rejected: 'k' is not valid JSON" + Environment.NewLine));
+    }
+
     private static (CommandShell Shell, StringWriter Output) CreateShell(IMeshClient client)
     {
         var output = new StringWriter();
@@ -504,6 +544,14 @@ public class CommandShellTests
 
         public Task<DataChangeResult> ApplyAsync(string collection, IReadOnlyList<DataOperation> operations, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
+
+        public List<(string Collection, string Operation, byte[] Body)> Requests { get; } = [];
+
+        public Task<ProductResult> RequestAsync(string collection, string operation, byte[] body, CancellationToken cancellationToken = default)
+        {
+            Requests.Add((collection, operation, body));
+            return Task.FromResult(new ProductResult(ProductStatus.Done, 4, Node0, Encoding.UTF8.GetBytes(collection + ":" + Encoding.UTF8.GetString(body))));
+        }
 
         public DataQueryResult? QueryResult { get; init; }
 

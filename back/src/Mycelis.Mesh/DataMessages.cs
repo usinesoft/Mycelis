@@ -36,6 +36,9 @@ public enum DataChangeStatus : byte
 
     /// <summary>The master could not save the change to its storage: nothing changed.</summary>
     StorageFailed = 8,
+
+    /// <summary>The product refused the change (<see cref="MeshProduct.ValidateChange"/>); <see cref="DataChangeResult.Message"/> says why. Nothing changed.</summary>
+    Rejected = 9,
 }
 
 /// <summary>What a data change does to a collection's content.</summary>
@@ -49,7 +52,7 @@ public enum DataChangeKind : byte
 }
 
 /// <summary>A data change as sent to a master and replicated: its kind and its operations.</summary>
-internal sealed record DataChange(DataChangeKind Kind, IReadOnlyList<DataOperation> Operations)
+public sealed record DataChange(DataChangeKind Kind, IReadOnlyList<DataOperation> Operations)
 {
     public static DataChange Apply(IReadOnlyList<DataOperation> operations) => new(DataChangeKind.Apply, operations);
 
@@ -71,7 +74,8 @@ public enum DataQuery : byte
 
 /// <param name="Version">The collection's data version after the change, or the master's current one if not applied.</param>
 /// <param name="Master">The collection's master as seen by the node that received the change, when known.</param>
-public sealed record DataChangeResult(DataChangeStatus Status, long Version, NodeAddress? Master);
+/// <param name="Message">Why the product rejected the change (<see cref="DataChangeStatus.Rejected"/> only).</param>
+public sealed record DataChangeResult(DataChangeStatus Status, long Version, NodeAddress? Master, string? Message = null);
 
 /// <param name="Version">The master's data version the items were read at.</param>
 /// <param name="Master">The collection's master as seen by the node that received the request, when known.</param>
@@ -244,6 +248,11 @@ internal static class DataMessages
             return this;
         }
 
+        public Writer Message(DataChangeStatus status, string? message) =>
+            status == DataChangeStatus.Rejected
+                ? Key(message is { Length: > MaxMessageChars } ? message[..MaxMessageChars] : message ?? string.Empty)
+                : this;
+
         public Writer Change(DataChange change) => Byte((byte)change.Kind).Operations(change.Operations);
 
         public Writer Entries(IReadOnlyList<DataEntry> entries)
@@ -293,11 +302,30 @@ internal static class DataMessages
     public static byte[] SerializeForward(uint id, string collection, DataChange change) =>
         Build(w => w.Id(id).Name(collection).Change(change));
 
-    public static byte[] SerializeResult(DataChangeResult result) =>
-        Build(w => w.Byte((byte)result.Status).Int64(result.Version).Address(result.Master));
+    // A rejection carries its reason, cut to MaxMessageChars characters.
+    private const int MaxMessageChars = 4096;
 
-    public static byte[] SerializeAck(uint id, DataChangeStatus status, long version) =>
-        Build(w => w.Id(id).Byte((byte)status).Int64(version));
+    public static byte[] SerializeResult(DataChangeResult result) =>
+        Build(w => w.Byte((byte)result.Status).Int64(result.Version).Address(result.Master).Message(result.Status, result.Message));
+
+    public static byte[] SerializeAck(uint id, DataChangeStatus status, long version, string? message = null) =>
+        Build(w => w.Id(id).Byte((byte)status).Int64(version).Message(status, message));
+
+    public static byte[] SerializeProductRequest(ProductRequest request) =>
+        Build(w => w.Name(request.Collection).Key(request.Operation).Bytes(request.Body));
+
+    public static byte[] SerializeProductForward(uint id, ProductRequest request) =>
+        Build(w => w.Id(id).Bytes(SerializeProductRequest(request)));
+
+    public static byte[] SerializeProductResult(ProductResult result) =>
+        Build(w => w.Byte((byte)result.Status).Int64(result.Version).Address(result.Master).Bytes(result.Body));
+
+    public static byte[] SerializeProductAck(uint id, ProductStatus status, long version, ReadOnlySpan<byte> body)
+    {
+        using var writer = new Writer();
+        writer.Id(id).Byte((byte)status).Int64(version).Bytes(body);
+        return writer.ToArray();
+    }
 
     public static byte[] SerializeReplicate(uint id, string collection, long version, IReadOnlyList<LineageSegment> lineage, DataChange change) =>
         Build(w => w.Id(id).Name(collection).Int64(version).Lineage(lineage).Change(change));
@@ -422,6 +450,32 @@ internal static class DataMessages
 
         public bool Name([NotNullWhen(true)] out string? name) =>
             MeshMetadata.TryReadName(ref rest, out name) && MeshMetadata.NormalizeName(name) == name;
+
+        /// <summary>Everything left, as the body of a product request or answer.</summary>
+        public byte[] Rest()
+        {
+            var bytes = rest.ToArray();
+            rest = default;
+            return bytes;
+        }
+
+        public bool Message(DataChangeStatus status, out string? message)
+        {
+            message = null;
+            return status != DataChangeStatus.Rejected || Key(out message);
+        }
+
+        public bool ProductStatus(out ProductStatus status)
+        {
+            status = default;
+            if (!Byte(out var value) || value > (byte)Mesh.ProductStatus.Failed)
+            {
+                return false;
+            }
+
+            status = (ProductStatus)value;
+            return true;
+        }
 
         public bool Key([NotNullWhen(true)] out string? key)
         {
@@ -588,7 +642,7 @@ internal static class DataMessages
         public bool Status(out DataChangeStatus status)
         {
             status = default;
-            if (!Byte(out var value) || value > (byte)DataChangeStatus.StorageFailed)
+            if (!Byte(out var value) || value > (byte)DataChangeStatus.Rejected)
             {
                 return false;
             }
@@ -618,21 +672,71 @@ internal static class DataMessages
     {
         var reader = new Reader(body);
         result = null;
-        if (!reader.Status(out var status) || !reader.Int64(out var version) || !reader.Address(out var master) || !reader.End)
+        if (!reader.Status(out var status) || !reader.Int64(out var version) || !reader.Address(out var master)
+            || !reader.Message(status, out var message) || !reader.End)
         {
             return false;
         }
 
-        result = new DataChangeResult(status, version, master);
+        result = new DataChangeResult(status, version, master, message);
         return true;
     }
 
     /// <summary>Parses a change ack body without its request id.</summary>
-    public static bool TryParseAckBody(ReadOnlySpan<byte> body, out DataChangeStatus status, out long version)
+    public static bool TryParseAckBody(ReadOnlySpan<byte> body, out DataChangeStatus status, out long version, out string? message)
     {
         var reader = new Reader(body);
         version = 0;
-        return reader.Status(out status) && reader.Int64(out version) && reader.End;
+        message = null;
+        return reader.Status(out status) && reader.Int64(out version) && reader.Message(status, out message) && reader.End;
+    }
+
+    public static bool TryParseProductRequest(ReadOnlySpan<byte> body, [NotNullWhen(true)] out ProductRequest? request)
+    {
+        var reader = new Reader(body);
+        request = null;
+        if (!reader.Name(out var collection) || !reader.Key(out var operation) || operation.Length == 0)
+        {
+            return false;
+        }
+
+        request = new ProductRequest(collection, operation, reader.Rest());
+        return true;
+    }
+
+    public static bool TryParseProductForward(ReadOnlySpan<byte> body, out uint id, [NotNullWhen(true)] out ProductRequest? request)
+    {
+        request = null;
+        var reader = new Reader(body);
+        return reader.Id(out id) && TryParseProductRequest(body[sizeof(uint)..], out request);
+    }
+
+    public static bool TryParseProductResult(ReadOnlySpan<byte> body, [NotNullWhen(true)] out ProductResult? result)
+    {
+        var reader = new Reader(body);
+        result = null;
+        if (!reader.ProductStatus(out var status) || !reader.Int64(out var version) || !reader.Address(out var master))
+        {
+            return false;
+        }
+
+        result = new ProductResult(status, version, master, reader.Rest());
+        return true;
+    }
+
+    /// <summary>Parses a product ack body without its request id.</summary>
+    public static bool TryParseProductAckBody(ReadOnlySpan<byte> body, out ProductStatus status, out long version, [NotNullWhen(true)] out byte[]? result)
+    {
+        var reader = new Reader(body);
+        version = 0;
+        result = null;
+        if (!reader.ProductStatus(out status) || !reader.Int64(out version))
+        {
+            return false;
+        }
+
+        result = reader.Rest();
+        return true;
     }
 
     public static bool TryParseReplicate(

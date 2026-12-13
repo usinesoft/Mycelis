@@ -1,10 +1,11 @@
 using System.Text;
 using Mycelis.Mesh;
 
-namespace Mycelis.Cli;
+namespace Mycelis.Shell;
 
+/// <summary>A shell command.</summary>
 /// <param name="Execute">Runs the command with its arguments; returns <c>false</c> to leave the shell.</param>
-internal sealed record Command(
+public sealed record Command(
     string Name,
     string Description,
     Func<string[], CancellationToken, Task<bool>> Execute,
@@ -14,8 +15,12 @@ internal sealed record Command(
     public string Arguments { get; init; } = "";
 }
 
-/// <summary>Reads commands line by line and runs them against a mesh client.</summary>
-internal sealed class CommandShell
+/// <summary>
+/// Reads commands line by line and runs them against a mesh client. A product adds its own commands with
+/// <see cref="Add"/>; they write to <see cref="Output"/> and use <see cref="Client"/> (for instance
+/// <see cref="IMeshClient.RequestAsync"/>).
+/// </summary>
+public sealed class CommandShell
 {
     private readonly IMeshClient client;
     private readonly TextReader input;
@@ -31,57 +36,71 @@ internal sealed class CommandShell
         this.output = output;
         this.interactive = interactive;
 
-        Add(new Command("help", "List the available commands.", HelpAsync));
-        Add(new Command("mesh", "Show the mesh topology as seen by the connected node (switching away from an inactive one).", MeshAsync));
-        Add(new Command("start", "Make the node of that rank active again.", (a, ct) => NodeCommandAsync("start", NodeCommand.Start, a, ct))
+        Register(new Command("help", "List the available commands.", HelpAsync));
+        Register(new Command("mesh", "Show the mesh topology as seen by the connected node (switching away from an inactive one).", MeshAsync));
+        Register(new Command("start", "Make the node of that rank active again.", (a, ct) => NodeCommandAsync("start", NodeCommand.Start, a, ct))
         {
             Arguments = "<rank>",
         });
-        Add(new Command("stop", "Make the node of that rank inactive (no heartbeats, seen disabled).", (a, ct) => NodeCommandAsync("stop", NodeCommand.Stop, a, ct))
+        Register(new Command("stop", "Make the node of that rank inactive (no heartbeats, seen disabled).", (a, ct) => NodeCommandAsync("stop", NodeCommand.Stop, a, ct))
         {
             Arguments = "<rank>",
         });
-        Add(new Command("collections", "List the collections (metadata held by the connected node).", CollectionsAsync));
-        Add(new Command("add", "Add a collection. Quote names with spaces: add \"my orders\".", (a, ct) => ChangeAsync(CollectionOperation.Add, a, ct))
+        Register(new Command("collections", "List the collections (metadata held by the connected node).", CollectionsAsync));
+        Register(new Command("add", "Add a collection. Quote names with spaces: add \"my orders\".", (a, ct) => ChangeAsync(CollectionOperation.Add, a, ct))
         {
             Arguments = "<name>",
         });
-        Add(new Command("remove", "Remove a collection.", (a, ct) => ChangeAsync(CollectionOperation.Remove, a, ct))
+        Register(new Command("remove", "Remove a collection.", (a, ct) => ChangeAsync(CollectionOperation.Remove, a, ct))
         {
             Arguments = "<name>",
         });
-        Add(new Command("rename", "Rename a collection.", (a, ct) => ChangeAsync(CollectionOperation.Rename, a, ct))
+        Register(new Command("rename", "Rename a collection.", (a, ct) => ChangeAsync(CollectionOperation.Rename, a, ct))
         {
             Arguments = "<name> <new-name>",
         });
-        Add(new Command("change", "Set a key of a collection to a value (UTF-8 bytes), on the collection's master.", ChangeDataAsync)
+        Register(new Command("change", "Set a key of a collection to a value (UTF-8 bytes), on the collection's master.", ChangeDataAsync)
         {
             Arguments = "<collection> <key> <value>",
         });
-        Add(new Command("changemany", "Set many keys at once, as one change (one version) on the collection's master.", ChangeManyAsync)
+        Register(new Command("changemany", "Set many keys at once, as one change (one version) on the collection's master.", ChangeManyAsync)
         {
             Arguments = "<collection> <key>=<value>...",
         });
-        Add(new Command("feed", "Replace the whole content of a collection with these keys, as one new version (no pairs: empty it).", FeedAsync)
+        Register(new Command("feed", "Replace the whole content of a collection with these keys, as one new version (no pairs: empty it).", FeedAsync)
         {
             Arguments = "<collection> [<key>=<value>...]",
         });
-        Add(new Command("delete", "Delete a key of a collection, on the collection's master.", DeleteAsync)
+        Register(new Command("delete", "Delete a key of a collection, on the collection's master.", DeleteAsync)
         {
             Arguments = "<collection> <key>",
         });
-        Add(new Command("get", "Show the value of a key, read on the collection's master.", GetAsync)
+        Register(new Command("get", "Show the value of a key, read on the collection's master.", GetAsync)
         {
             Arguments = "<collection> <key>",
         });
-        Add(new Command("getall", "List every key and value of a collection, read on its master.", GetAllAsync)
+        Register(new Command("getall", "List every key and value of a collection, read on its master.", GetAllAsync)
         {
             Arguments = "<collection>",
         });
-        Add(new Command("exit", "Leave the client.", (_, _) => Task.FromResult(false), "quit"));
+        Register(new Command("exit", "Leave the client.", (_, _) => Task.FromResult(false), "quit"));
     }
 
     public IReadOnlyList<Command> Commands => commands;
+
+    /// <summary>The client the commands run against.</summary>
+    public IMeshClient Client => client;
+
+    /// <summary>Where commands write their results.</summary>
+    public TextWriter Output => output;
+
+    /// <summary>Adds a command, listed by <c>help</c> before <c>exit</c>.</summary>
+    /// <exception cref="ArgumentException">A command already has that name or alias.</exception>
+    public void Add(Command command)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        Register(command, commands.FindIndex(c => c.Name == "exit"));
+    }
 
     /// <summary>Runs commands until end of input or an exit command.</summary>
     public async Task RunAsync(CancellationToken cancellationToken)
@@ -127,17 +146,23 @@ internal sealed class CommandShell
         {
             return await command.Execute(words[1..], cancellationToken);
         }
-        catch (MeshClientException ex)
+        catch (Exception ex) when (ex is MeshClientException or ArgumentException)
         {
             await output.WriteLineAsync($"error: {ex.Message}");
             return true;
         }
     }
 
-    private void Add(Command command)
+    private void Register(Command command, int position = -1)
     {
-        commands.Add(command);
-        foreach (var name in command.Aliases.Prepend(command.Name))
+        var names = command.Aliases.Prepend(command.Name).ToList();
+        if (names.FirstOrDefault(byName.ContainsKey) is { } taken)
+        {
+            throw new ArgumentException($"A command is already named '{taken}'.", nameof(command));
+        }
+
+        commands.Insert(position < 0 ? commands.Count : position, command);
+        foreach (var name in names)
         {
             byName.Add(name, command);
         }
@@ -299,7 +324,7 @@ internal sealed class CommandShell
         var result = await client.PutAsync(collection, new DataItem(key, [], Encoding.UTF8.GetBytes(arguments[2])), cancellationToken);
         await output.WriteLineAsync(result.Status == DataChangeStatus.Done
             ? $"'{collection}': '{key}' set (version {result.Version}, master {result.Master})."
-            : Refused(result.Status, collection, result.Master));
+            : Refused(result.Status, collection, result.Master, result.Message));
         return true;
     }
 
@@ -322,7 +347,7 @@ internal sealed class CommandShell
         var result = await client.PutManyAsync(collection, items, cancellationToken);
         await output.WriteLineAsync(result.Status == DataChangeStatus.Done
             ? $"'{collection}': {items.Length} key{(items.Length == 1 ? "" : "s")} set in one change (version {result.Version}, master {result.Master})."
-            : Refused(result.Status, collection, result.Master));
+            : Refused(result.Status, collection, result.Master, result.Message));
         return true;
     }
 
@@ -348,7 +373,7 @@ internal sealed class CommandShell
             DataChangeStatus.Done => $"'{collection}' replaced by {items.Length} key{(items.Length == 1 ? "" : "s")} (version {result.Version}, master {result.Master}).",
             DataChangeStatus.Unchanged => $"'{collection}' already holds exactly these keys: no new version (version {result.Version}).",
             DataChangeStatus.InvalidItem => $"The store of '{collection}' refused the content (a key given twice?).",
-            _ => Refused(result.Status, collection, result.Master),
+            _ => Refused(result.Status, collection, result.Master, result.Message),
         });
         return true;
     }
@@ -371,7 +396,7 @@ internal sealed class CommandShell
         var result = await client.DeleteAsync(collection, key, cancellationToken);
         await output.WriteLineAsync(result.Status == DataChangeStatus.Done
             ? $"'{collection}': '{key}' deleted (version {result.Version}, master {result.Master})."
-            : Refused(result.Status, collection, result.Master));
+            : Refused(result.Status, collection, result.Master, result.Message));
         return true;
     }
 
@@ -431,15 +456,16 @@ internal sealed class CommandShell
     }
 
     /// <summary>The message for a data operation the mesh did not carry out.</summary>
-    private static string Refused(DataChangeStatus status, string collection, NodeAddress? master) => status switch
+    private static string Refused(DataChangeStatus status, string collection, NodeAddress? master, string? message = null) => status switch
     {
+        DataChangeStatus.Rejected => $"Rejected: {message}",
+        DataChangeStatus.StorageFailed => $"The master {master} could not save the change to '{collection}' to disk; nothing was changed.",
         DataChangeStatus.UnknownCollection => $"No collection named '{collection}'.",
         DataChangeStatus.InvalidItem => $"The store of '{collection}' refused the item.",
         DataChangeStatus.NotMaster => $"{master?.ToString() ?? "That node"} is not the master of '{collection}' (any more); try again.",
         DataChangeStatus.Unreachable => $"The master {master} of '{collection}' did not answer.",
         DataChangeStatus.TooLarge => $"Too large for one message (MaxMessageSize).",
         DataChangeStatus.NotReplicated => $"The master {master} applied the change to '{collection}', but no other node confirmed it: it is lost if the master fails now.",
-        DataChangeStatus.StorageFailed => $"The master {master} could not save the change to '{collection}' to disk; nothing was changed.",
         _ => $"Unexpected status {status}.",
     };
 
