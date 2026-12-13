@@ -136,10 +136,27 @@ public sealed partial class MeshNode
     /// and waiting up to <see cref="MeshOptions.ForwardTimeout"/> for the answer. Done means the master applied it and at
     /// least one replica confirmed it.
     /// </summary>
-    public async Task<DataChangeResult> ApplyAsync(string collection, IReadOnlyList<DataOperation> operations, CancellationToken cancellationToken = default)
+    public Task<DataChangeResult> ApplyAsync(string collection, IReadOnlyList<DataOperation> operations, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(operations);
+        return ChangeAsync(collection, DataChange.Apply(operations), cancellationToken);
+    }
+
+    /// <summary>
+    /// Replaces the whole content of <paramref name="collection"/> with <paramref name="items"/>, as a new version in
+    /// which every item has that version: built aside on each node and switched in one step, without touching the
+    /// current content until then. No key may appear twice; an empty list empties the collection. A feed with exactly
+    /// the current content makes no version and answers Unchanged. Routed and confirmed like <see cref="ApplyAsync"/>.
+    /// </summary>
+    public Task<DataChangeResult> FeedAsync(string collection, IReadOnlyList<DataItem> items, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        return ChangeAsync(collection, DataChange.Feed(items), cancellationToken);
+    }
+
+    private async Task<DataChangeResult> ChangeAsync(string collection, DataChange change, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(collection);
-        ArgumentNullException.ThrowIfNull(operations);
         var master = Metadata.MasterOf(collection);
         if (master is null)
         {
@@ -148,12 +165,12 @@ public sealed partial class MeshNode
 
         if (master == Self)
         {
-            return await ApplyAsMasterAsync(collection, operations, cancellationToken).ConfigureAwait(false);
+            return await ApplyAsMasterAsync(collection, change, cancellationToken).ConfigureAwait(false);
         }
 
         var ack = ConnectionTo(master) is { } connection
             ? await RequestFromPeerAsync(
-                connection, MessageKind.DataPutForward, id => DataMessages.SerializeForward(id, collection, operations), cancellationToken)
+                connection, MessageKind.DataPutForward, id => DataMessages.SerializeForward(id, collection, change), cancellationToken)
                 .ConfigureAwait(false)
             : null;
 
@@ -162,8 +179,8 @@ public sealed partial class MeshNode
             : new DataChangeResult(DataChangeStatus.Unreachable, GetDataVersion(collection) ?? 0, master);
     }
 
-    /// <summary>The master's side of a change: apply at the next version, replicate, wait for one confirmation.</summary>
-    private async Task<DataChangeResult> ApplyAsMasterAsync(string collection, IReadOnlyList<DataOperation> operations, CancellationToken cancellationToken)
+    /// <summary>The master's side of a change: apply or feed at the next version, replicate, wait for one confirmation.</summary>
+    private async Task<DataChangeResult> ApplyAsMasterAsync(string collection, DataChange change, CancellationToken cancellationToken)
     {
         if (!stores.TryGetValue(collection, out var state))
         {
@@ -185,26 +202,41 @@ public sealed partial class MeshNode
             {
                 current = state.Store.Version;
                 lineage = state.Lineage;
-                if (operations.Count == 0 || !operations.All(state.Store.CanApply))
+                var valid = change.Kind == DataChangeKind.Feed
+                    ? state.Store.CanFeed(change.Items)
+                    : change.Operations.Count > 0 && change.Operations.All(state.Store.CanApply);
+                if (!valid)
                 {
                     return new DataChangeResult(DataChangeStatus.InvalidItem, current, Self);
+                }
+
+                if (change.Kind == DataChangeKind.Feed && state.Store.HasSameContent(change.Items))
+                {
+                    return new DataChangeResult(DataChangeStatus.Unchanged, current, Self);
                 }
             }
 
             // Check the frame before changing anything: a peer drops a connection that sends a frame over its limit.
             var version = current + 1;
-            if (DataMessages.SerializeReplicate(0, collection, version, lineage, operations).Length + 1L > options.MaxMessageSize)
+            if (DataMessages.SerializeReplicate(0, collection, version, lineage, change).Length + 1L > options.MaxMessageSize)
             {
                 return new DataChangeResult(DataChangeStatus.TooLarge, current, Self);
             }
 
-            lock (state.Sync)
+            if (change.Kind == DataChangeKind.Feed)
             {
-                state.Store.Apply(operations, version);
+                Feed(state, change.Items, version);
+            }
+            else
+            {
+                lock (state.Sync)
+                {
+                    state.Store.Apply(change.Operations, version);
+                }
             }
 
-            logger.LogDebug("{Collection} v{Version}: {Count} operation(s)", collection, version, operations.Count);
-            var confirmed = await ReplicateAsync(collection, version, lineage, operations, cancellationToken).ConfigureAwait(false);
+            logger.LogDebug("{Collection} v{Version}: {Kind} of {Count} operation(s)", collection, version, change.Kind, change.Operations.Count);
+            var confirmed = await ReplicateAsync(collection, version, lineage, change, cancellationToken).ConfigureAwait(false);
             if (!confirmed)
             {
                 logger.LogWarning("{Collection} v{Version}: no replica confirmed the change", collection, version);
@@ -219,11 +251,37 @@ public sealed partial class MeshNode
     }
 
     /// <summary>
+    /// Builds the new content aside, without the store's lock (reads of the current content go on), then switches to it
+    /// under the lock. Nothing changes if building fails.
+    /// </summary>
+    private static void Feed(CollectionState state, IReadOnlyList<DataItem> items, long version)
+    {
+        CollectionFeed feed;
+        lock (state.Sync)
+        {
+            feed = state.Store.BeginFeed(version);
+        }
+
+        using (feed)
+        {
+            foreach (var item in items)
+            {
+                feed.Add(item);
+            }
+
+            lock (state.Sync)
+            {
+                feed.Commit();
+            }
+        }
+    }
+
+    /// <summary>
     /// Sends the change to every active peer (all sends complete before returning, so the next change follows it on
     /// every connection), then waits up to <see cref="MeshOptions.ForwardTimeout"/> for one replica to confirm it.
     /// </summary>
     private async Task<bool> ReplicateAsync(
-        string collection, long version, LineageSegment[] lineage, IReadOnlyList<DataOperation> operations, CancellationToken cancellationToken)
+        string collection, long version, LineageSegment[] lineage, DataChange change, CancellationToken cancellationToken)
     {
         PeerConnection[] targets;
         lock (sync)
@@ -242,7 +300,7 @@ public sealed partial class MeshNode
         try
         {
             await Task.WhenAll(requests.Select(r =>
-                SendQuietlyAsync(r.Connection, MessageKind.DataReplicate, DataMessages.SerializeReplicate(r.Id, collection, version, lineage, operations))))
+                SendQuietlyAsync(r.Connection, MessageKind.DataReplicate, DataMessages.SerializeReplicate(r.Id, collection, version, lineage, change))))
                 .ConfigureAwait(false);
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
@@ -282,20 +340,20 @@ public sealed partial class MeshNode
 
     private void OnForwardedChange(PeerConnection connection, ReadOnlySpan<byte> body)
     {
-        if (!DataMessages.TryParseForward(body, out var id, out var collection, out var operations))
+        if (!DataMessages.TryParseForward(body, out var id, out var collection, out var change))
         {
             logger.LogWarning("Ignored invalid data change from {Remote}", connection.Remote);
             return;
         }
 
-        _ = ApplyForwardedChangeAsync(connection, id, collection, operations);
+        _ = ApplyForwardedChangeAsync(connection, id, collection, change);
     }
 
-    private async Task ApplyForwardedChangeAsync(PeerConnection connection, uint id, string collection, IReadOnlyList<DataOperation> operations)
+    private async Task ApplyForwardedChangeAsync(PeerConnection connection, uint id, string collection, DataChange change)
     {
         try
         {
-            var result = await ApplyAsMasterAsync(collection, operations, lifetime.Token).ConfigureAwait(false);
+            var result = await ApplyAsMasterAsync(collection, change, lifetime.Token).ConfigureAwait(false);
             await SendQuietlyAsync(connection, MessageKind.DataPutAck, DataMessages.SerializeAck(id, result.Status, result.Version)).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -306,11 +364,12 @@ public sealed partial class MeshNode
     /// <summary>
     /// A replica receives a change from the master: applied (and confirmed) if this node's data is a prefix of the
     /// master's and the change makes the next version; confirmed without applying if already held; otherwise refused,
-    /// and the replica catches up.
+    /// and the replica catches up. A feed is applied whenever it is newer than the replica's data: it does not depend on
+    /// the previous content, so it also brings a replica that was behind up to date.
     /// </summary>
     private void OnDataReplicate(PeerConnection connection, ReadOnlySpan<byte> body)
     {
-        if (!DataMessages.TryParseReplicate(body, out var id, out var collection, out var version, out var lineage, out var operations))
+        if (!DataMessages.TryParseReplicate(body, out var id, out var collection, out var version, out var lineage, out var change))
         {
             logger.LogWarning("Ignored invalid data change from {Remote}", connection.Remote);
             return;
@@ -322,9 +381,22 @@ public sealed partial class MeshNode
             lock (state.Sync)
             {
                 var local = state.Store.Version;
-                if (version == local + 1 && IsPrefix(state.Lineage, local, lineage, version) && operations.All(state.Store.CanApply))
+                if (change.Kind == DataChangeKind.Feed && version > local && state.Store.CanFeed(change.Items))
                 {
-                    state.Store.Apply(operations, version);
+                    using var feed = state.Store.BeginFeed(version);
+                    foreach (var item in change.Items)
+                    {
+                        feed.Add(item);
+                    }
+
+                    feed.Commit();
+                    state.Lineage = [.. lineage];
+                    applied = true;
+                }
+                else if (change.Kind == DataChangeKind.Apply && version == local + 1 && IsPrefix(state.Lineage, local, lineage, version)
+                    && change.Operations.All(state.Store.CanApply))
+                {
+                    state.Store.Apply(change.Operations, version);
                     state.Lineage = [.. lineage];
                     applied = true;
                 }
@@ -493,7 +565,7 @@ public sealed partial class MeshNode
             return false;
         }
 
-        if (!DataMessages.TryParseSnapshotBody(answer, out var name, out var kind, out var version, out var theirs, out var entries) || name != collection)
+        if (!DataMessages.TryParseSnapshotBody(answer, out var name, out var kind, out var version, out var baseVersion, out var theirs, out var entries) || name != collection)
         {
             logger.LogWarning("Ignored invalid copy of {Collection} from {Remote}", collection, connection.Remote);
             return false;
@@ -521,7 +593,7 @@ public sealed partial class MeshNode
             }
             else if (kind == SnapshotKind.Full && (version > state.Store.Version || !state.Lineage.SequenceEqual(theirs)))
             {
-                state.Store.Load(entries, version);
+                state.Store.Load(entries, version, baseVersion);
                 state.Lineage = [.. theirs];
                 logger.LogInformation("{Collection}: loaded v{Version} ({Count} entries) from {Remote}", collection, version, entries.Count, connection.Remote);
             }
@@ -551,13 +623,14 @@ public sealed partial class MeshNode
         lock (state.Sync)
         {
             var current = state.Store.Version;
-            var changes = IsPrefix(lineage, version, state.Lineage, current);
+            // Only the changes when the requester's data is a prefix of ours and not older than our last feed.
+            var changes = IsPrefix(lineage, version, state.Lineage, current) && state.Store.HasChangesSince(version);
             snapshot = DataMessages.SerializeSnapshot(
-                id, collection, changes ? SnapshotKind.Changes : SnapshotKind.Full, current, state.Lineage,
+                id, collection, changes ? SnapshotKind.Changes : SnapshotKind.Full, current, state.Store.BaseVersion, state.Lineage,
                 changes ? state.Store.ChangesSince(version) : state.Store.Entries);
             if (snapshot.Length + 1L > options.MaxMessageSize)
             {
-                snapshot = DataMessages.SerializeSnapshot(id, collection, SnapshotKind.TooLarge, current, state.Lineage, []);
+                snapshot = DataMessages.SerializeSnapshot(id, collection, SnapshotKind.TooLarge, current, state.Store.BaseVersion, state.Lineage, []);
             }
         }
 

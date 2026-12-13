@@ -62,6 +62,10 @@ internal sealed class CommandShell
         {
             Arguments = "<collection> <key>=<value>...",
         });
+        Add(new Command("feed", "Replace the whole content of a collection with these keys, as one new version (no pairs: empty it).", FeedAsync)
+        {
+            Arguments = "<collection> [<key>=<value>...]",
+        });
         Add(new Command("delete", "Delete a key of a collection, on the collection's master.", DeleteAsync)
         {
             Arguments = "<collection> <key>",
@@ -318,6 +322,33 @@ internal sealed class CommandShell
         await output.WriteLineAsync(result.Status == DataChangeStatus.Done
             ? $"'{collection}': {items.Length} key{(items.Length == 1 ? "" : "s")} set in one change (version {result.Version}, master {result.Master})."
             : Refused(result.Status, collection, result.Master));
+        return true;
+    }
+
+    private async Task<bool> FeedAsync(string[] arguments, CancellationToken cancellationToken)
+    {
+        var pairs = arguments.Skip(1).Select(a => a.Split('=', 2)).ToList();
+        if (arguments.Length < 1 || pairs.Any(p => p.Length != 2))
+        {
+            await output.WriteLineAsync("Usage: feed <collection> [<key>=<value>...]");
+            return true;
+        }
+
+        if (MeshMetadata.NormalizeName(arguments[0]) is not { } collection)
+        {
+            await output.WriteLineAsync($"'{arguments[0]}' is not a valid collection name.");
+            return true;
+        }
+
+        DataItem[] items = [.. pairs.Select(p => new DataItem(p[0], [], Encoding.UTF8.GetBytes(p[1])))];
+        var result = await client.FeedAsync(collection, items, cancellationToken);
+        await output.WriteLineAsync(result.Status switch
+        {
+            DataChangeStatus.Done => $"'{collection}' replaced by {items.Length} key{(items.Length == 1 ? "" : "s")} (version {result.Version}, master {result.Master}).",
+            DataChangeStatus.Unchanged => $"'{collection}' already holds exactly these keys: no new version (version {result.Version}).",
+            DataChangeStatus.InvalidItem => $"The store of '{collection}' refused the content (a key given twice?).",
+            _ => Refused(result.Status, collection, result.Master),
+        });
         return true;
     }
 

@@ -877,8 +877,8 @@ public sealed partial class MeshNode : IAsyncDisposable
                         break;
 
                     case MessageKind.DataPutRequest:
-                        var put = DataMessages.TryParseChange(frame.AsSpan(1), out var collection, out var operations)
-                            ? await ApplyAsync(collection, operations, lifetime.Token).ConfigureAwait(false)
+                        var put = DataMessages.TryParseChange(frame.AsSpan(1), out var collection, out var dataChange)
+                            ? await ChangeAsync(collection, dataChange, lifetime.Token).ConfigureAwait(false)
                             : new DataChangeResult(DataChangeStatus.InvalidItem, 0, null);
                         await MessageFraming.WriteAsync(stream, MessageKind.DataPutResponse, DataMessages.SerializeResult(put), lifetime.Token)
                             .ConfigureAwait(false);

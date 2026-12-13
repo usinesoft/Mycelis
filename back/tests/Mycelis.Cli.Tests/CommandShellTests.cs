@@ -28,7 +28,7 @@ public class CommandShellTests
         {
             Assert.That(output.ToString(), Does.Contain("help").And.Contain("mesh").And.Contain("exit, quit"));
             Assert.That(output.ToString(), Does.Contain("start <rank>").And.Contain("stop <rank>"));
-            Assert.That(shell.Commands.Select(c => c.Name), Is.EqualTo(new[] { "help", "mesh", "start", "stop", "collections", "add", "remove", "rename", "change", "changemany", "delete", "get", "getall", "exit" }));
+            Assert.That(shell.Commands.Select(c => c.Name), Is.EqualTo(new[] { "help", "mesh", "start", "stop", "collections", "add", "remove", "rename", "change", "changemany", "feed", "delete", "get", "getall", "exit" }));
         }
     }
 
@@ -132,6 +132,24 @@ public class CommandShellTests
         {
             Assert.That(client.Queries.Single(), Is.EqualTo(("orders", (string?)null)));
             Assert.That(output.ToString().ReplaceLineEndings("\n"), Is.EqualTo("'orders' version 4 on master 127.0.0.1:6100: 2 items\n  aa = 1  (v2)\n  b  = 2  (v1)\n"));
+        }
+    }
+
+    [Test]
+    public async Task Feed_sends_the_whole_content_and_reports_an_unchanged_one()
+    {
+        var client = new FakeClient { PutResult = new DataChangeResult(DataChangeStatus.Done, 9, Node0) };
+        var (shell, output) = CreateShell(client);
+        var (sameShell, sameOutput) = CreateShell(new FakeClient { PutResult = new DataChangeResult(DataChangeStatus.Unchanged, 9, Node0) });
+
+        await shell.ExecuteAsync("feed orders a=1 b=2", CancellationToken.None);
+        await sameShell.ExecuteAsync("feed orders a=1 b=2", CancellationToken.None);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(client.Feeds.Single().Items.Select(i => i.Key), Is.EqualTo(new[] { "a", "b" }));
+            Assert.That(output.ToString(), Is.EqualTo("'orders' replaced by 2 keys (version 9, master 127.0.0.1:6100)." + Environment.NewLine));
+            Assert.That(sameOutput.ToString(), Does.StartWith("'orders' already holds exactly these keys"));
         }
     }
 
@@ -473,6 +491,14 @@ public class CommandShellTests
         public Task<DataChangeResult> DeleteAsync(string collection, string key, CancellationToken cancellationToken = default)
         {
             Deletes.Add((collection, key));
+            return Task.FromResult(PutResult!);
+        }
+
+        public List<(string Collection, IReadOnlyList<DataItem> Items)> Feeds { get; } = [];
+
+        public Task<DataChangeResult> FeedAsync(string collection, IReadOnlyList<DataItem> items, CancellationToken cancellationToken = default)
+        {
+            Feeds.Add((collection, items));
             return Task.FromResult(PutResult!);
         }
 

@@ -55,22 +55,40 @@ public sealed record DataEntry(string Key, long Version, DataItem? Item)
 /// change raises it by exactly one, and every entry it puts or deletes records that version. A node that is behind
 /// can then catch up with only the entries newer than its version (<see cref="ChangesSince"/>).
 /// <para>
-/// Only the collection's master decides changes (<see cref="MeshNode.ApplyAsync"/>); the other nodes apply the
-/// master's changes in order, or catch up from it. Implementations do not need to be thread-safe:
-/// <see cref="MeshNode"/> serializes every call on a store.
+/// Two kinds of change: <see cref="Apply"/> amends the content (puts and deletes, deletes leave markers), and a
+/// <b>feed</b> (<see cref="BeginFeed"/>) replaces it whole: the new content is built aside while the current one stays
+/// readable, then switched in one step, and every entry has the feed's version. A feed drops every delete marker, so
+/// the changes since a version older than the last feed (<see cref="BaseVersion"/>) are no longer known: a node that far
+/// behind needs a full copy.
+/// </para>
+/// <para>
+/// Only the collection's master decides changes (<see cref="MeshNode.ApplyAsync"/>, <see cref="MeshNode.FeedAsync"/>);
+/// the other nodes apply the master's changes in order, or catch up from it. Implementations do not need to be
+/// thread-safe: <see cref="MeshNode"/> serializes every call on a store, except the building of a feed, which touches
+/// only the feed until its switch.
 /// </para>
 /// </summary>
 public abstract class CollectionStore
 {
     /// <param name="version">The version of the data the store starts with (a persisted store reloads it).</param>
-    protected CollectionStore(long version = 0)
+    /// <param name="baseVersion">The version made by the last feed the data had, 0 if none.</param>
+    protected CollectionStore(long version = 0, long baseVersion = 0)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(version);
+        ArgumentOutOfRangeException.ThrowIfNegative(baseVersion);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(baseVersion, version);
         Version = version;
+        BaseVersion = baseVersion;
     }
 
     /// <summary>Version of the data: 0 for a new collection, then + 1 for every change.</summary>
     public long Version { get; private set; }
+
+    /// <summary>
+    /// The version made by the last feed, 0 if none: <see cref="ChangesSince"/> is complete only for a version at or
+    /// after it.
+    /// </summary>
+    public long BaseVersion { get; private set; }
 
     /// <summary>Number of items (delete markers not included).</summary>
     public abstract int Count { get; }
@@ -81,8 +99,14 @@ public abstract class CollectionStore
     /// <summary>Every entry, delete markers included: a full copy.</summary>
     public abstract IReadOnlyList<DataEntry> Entries { get; }
 
-    /// <summary>The entries, delete markers included, changed by a version after <paramref name="version"/>.</summary>
+    /// <summary>
+    /// The entries, delete markers included, changed by a version after <paramref name="version"/>. Complete only if
+    /// <paramref name="version"/> is at least <see cref="BaseVersion"/>.
+    /// </summary>
     public abstract IReadOnlyList<DataEntry> ChangesSince(long version);
+
+    /// <summary>Whether the changes after <paramref name="version"/> are known: it is not older than the last feed.</summary>
+    public bool HasChangesSince(long version) => version >= BaseVersion && version <= Version;
 
     /// <summary>The item stored under <paramref name="key"/>, with its version; null if absent or deleted.</summary>
     public DataEntry? Get(string key) => GetEntry(key) is { IsDeleted: false } entry ? entry : null;
@@ -96,6 +120,24 @@ public abstract class CollectionStore
     /// <summary>Whether <paramref name="operation"/> can be applied: a put this store can hold, or a delete by key.</summary>
     public bool CanApply(DataOperation operation) =>
         operation is not null && (operation.IsDelete ? operation.DeletedKey is not null : CanPut(operation.Item!));
+
+    /// <summary>
+    /// Whether <paramref name="items"/> can be fed: every item can be stored, and no key appears twice (the content of
+    /// a feed is a set of items, not a sequence of changes).
+    /// </summary>
+    public bool CanFeed(IReadOnlyList<DataItem> items)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        HashSet<string> keys = new(StringComparer.Ordinal);
+        return items.All(item => item is not null && CanPut(item) && keys.Add(item.Key!));
+    }
+
+    /// <summary>Whether the live content is exactly <paramref name="items"/> (same keys, equal items): feeding them would change nothing.</summary>
+    public bool HasSameContent(IReadOnlyList<DataItem> items)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        return items.Count == Count && items.All(item => item.Key is not null && Get(item.Key)?.Item == item);
+    }
 
     /// <summary>
     /// Applies <paramref name="operations"/>, in order, as one change: the one that makes version
@@ -129,6 +171,37 @@ public abstract class CollectionStore
         }
 
         Version = version;
+        OnChanged();
+    }
+
+    /// <summary>
+    /// Starts a feed: a new content, built aside by <see cref="CollectionFeed.Add"/> while the current one stays as it
+    /// is, which becomes version <paramref name="version"/> at <see cref="CollectionFeed.Commit"/>. A master feeds
+    /// version + 1; a replica may jump to the master's version, since a feed does not depend on the previous content.
+    /// </summary>
+    /// <exception cref="ArgumentException"><paramref name="version"/> is not newer than <see cref="Version"/>.</exception>
+    public CollectionFeed BeginFeed(long version)
+    {
+        if (version <= Version)
+        {
+            throw new ArgumentException($"A feed must make a version after {Version}, not {version}.", nameof(version));
+        }
+
+        return CreateFeed(version);
+    }
+
+    /// <summary>Called by <see cref="CollectionFeed.Commit"/>: switches to the feed's content.</summary>
+    internal void Switch(CollectionFeed feed)
+    {
+        if (feed.Version <= Version)
+        {
+            throw new InvalidOperationException($"The store moved to version {Version} while version {feed.Version} was fed.");
+        }
+
+        SwitchCore(feed);
+        Version = feed.Version;
+        BaseVersion = feed.Version;
+        OnChanged();
     }
 
     /// <summary>
@@ -148,13 +221,19 @@ public abstract class CollectionStore
         }
 
         Version = version;
+        OnChanged();
     }
 
-    /// <summary>Replaces the whole content with a full copy taken from another node at <paramref name="version"/>.</summary>
-    public void Load(IReadOnlyList<DataEntry> entries, long version)
+    /// <summary>
+    /// Replaces the whole content with a full copy taken from another node at <paramref name="version"/>, whose last
+    /// feed made <paramref name="baseVersion"/>.
+    /// </summary>
+    public void Load(IReadOnlyList<DataEntry> entries, long version, long baseVersion)
     {
         ArgumentNullException.ThrowIfNull(entries);
         ArgumentOutOfRangeException.ThrowIfNegative(version);
+        ArgumentOutOfRangeException.ThrowIfNegative(baseVersion);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(baseVersion, version);
         ClearCore();
         foreach (var entry in entries)
         {
@@ -162,6 +241,8 @@ public abstract class CollectionStore
         }
 
         Version = version;
+        BaseVersion = baseVersion;
+        OnChanged();
     }
 
     /// <summary>Stores <paramref name="entry"/> under its key, replacing what was there (item or delete marker).</summary>
@@ -169,15 +250,88 @@ public abstract class CollectionStore
 
     /// <summary>Removes every entry.</summary>
     protected abstract void ClearCore();
+
+    /// <summary>A builder for a new content at <paramref name="version"/>, apart from the current one.</summary>
+    protected abstract CollectionFeed CreateFeed(long version);
+
+    /// <summary>Makes the content built by <paramref name="feed"/> the store's content, in one step.</summary>
+    protected abstract void SwitchCore(CollectionFeed feed);
+
+    /// <summary>Called after every change of content or version (a persistent store saves here).</summary>
+    protected virtual void OnChanged()
+    {
+    }
+}
+
+/// <summary>
+/// A new content for a <see cref="CollectionStore"/>, built apart from the current one (<see cref="Add"/>), then
+/// switched in by <see cref="Commit"/>. Disposing a feed that was not committed drops it: the store is unchanged.
+/// </summary>
+public abstract class CollectionFeed : IDisposable
+{
+    private readonly CollectionStore store;
+    private bool done;
+
+    protected CollectionFeed(CollectionStore store, long version)
+    {
+        this.store = store;
+        Version = version;
+    }
+
+    /// <summary>The version the content becomes: every item gets it.</summary>
+    public long Version { get; }
+
+    /// <summary>Items added so far.</summary>
+    public abstract int Count { get; }
+
+    /// <summary>Adds an item to the new content (a key added again replaces the item).</summary>
+    /// <exception cref="ArgumentException">The store can not hold the item.</exception>
+    public void Add(DataItem item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        ObjectDisposedException.ThrowIf(done, this);
+        if (!store.CanPut(item))
+        {
+            throw new ArgumentException("The store can not hold this item.", nameof(item));
+        }
+
+        AddCore(new DataEntry(item.Key!, Version, item));
+    }
+
+    /// <summary>Makes the new content the store's content, at <see cref="Version"/>.</summary>
+    public void Commit()
+    {
+        ObjectDisposedException.ThrowIf(done, this);
+        store.Switch(this);
+        done = true;
+    }
+
+    protected abstract void AddCore(DataEntry entry);
+
+    /// <summary>Releases what the feed built, if it was not committed.</summary>
+    protected virtual void Abort()
+    {
+    }
+
+    public void Dispose()
+    {
+        if (!done)
+        {
+            done = true;
+            Abort();
+        }
+
+        GC.SuppressFinalize(this);
+    }
 }
 
 /// <summary>
 /// Test store: the entries in memory, in a dictionary indexed by key. Items without a key are refused.
-/// <see cref="ChangesSince"/> scans every entry. Delete markers are kept forever.
+/// <see cref="ChangesSince"/> scans every entry. Delete markers are kept until the next feed.
 /// </summary>
 public sealed class MemoryCollectionStore : CollectionStore
 {
-    private readonly Dictionary<string, DataEntry> entries = new(StringComparer.Ordinal);
+    private Dictionary<string, DataEntry> entries = new(StringComparer.Ordinal);
     private int count;
 
     public override int Count => count;
@@ -203,5 +357,22 @@ public sealed class MemoryCollectionStore : CollectionStore
     {
         entries.Clear();
         count = 0;
+    }
+
+    protected override CollectionFeed CreateFeed(long version) => new Feed(this, version);
+
+    protected override void SwitchCore(CollectionFeed feed)
+    {
+        entries = ((Feed)feed).Built;
+        count = entries.Count;
+    }
+
+    private sealed class Feed(MemoryCollectionStore store, long version) : CollectionFeed(store, version)
+    {
+        public Dictionary<string, DataEntry> Built { get; } = new(StringComparer.Ordinal);
+
+        public override int Count => Built.Count;
+
+        protected override void AddCore(DataEntry entry) => Built[entry.Key] = entry;
     }
 }

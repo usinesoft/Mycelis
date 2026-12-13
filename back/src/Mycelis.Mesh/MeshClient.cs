@@ -108,6 +108,15 @@ public interface IMeshClient
     /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
     Task<DataChangeResult> ApplyAsync(string collection, IReadOnlyList<DataOperation> operations, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Replaces the whole content of the collection with <paramref name="items"/>: a new version in which every item has
+    /// that version, built aside and switched in one step on each node. No key may appear twice (InvalidItem); an empty
+    /// list empties the collection; a feed with exactly the current content makes no version (Unchanged).
+    /// </summary>
+    /// <exception cref="ArgumentException">The collection name is not valid, or the request is over <see cref="MeshClientOptions.MaxMessageSize"/>.</exception>
+    /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
+    Task<DataChangeResult> FeedAsync(string collection, IReadOnlyList<DataItem> items, CancellationToken cancellationToken = default);
+
     /// <summary>The item stored under <paramref name="key"/>, read on the collection's master (the request is routed there).</summary>
     /// <exception cref="ArgumentException">The collection name is not valid.</exception>
     /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
@@ -324,19 +333,27 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
         return ApplyAsync(collection, [DataOperation.Delete(key)], cancellationToken);
     }
 
-    public async Task<DataChangeResult> ApplyAsync(string collection, IReadOnlyList<DataOperation> operations, CancellationToken cancellationToken = default)
+    public Task<DataChangeResult> ApplyAsync(string collection, IReadOnlyList<DataOperation> operations, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(operations);
-        var name = ValidCollection(collection);
-        if (operations.Count == 0)
-        {
-            throw new ArgumentException("A change needs at least one operation.", nameof(operations));
-        }
+        return operations.Count == 0
+            ? throw new ArgumentException("A change needs at least one operation.", nameof(operations))
+            : SendChangeAsync(collection, DataChange.Apply(operations), cancellationToken);
+    }
 
-        var request = DataMessages.SerializeChange(name, operations);
+    public Task<DataChangeResult> FeedAsync(string collection, IReadOnlyList<DataItem> items, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        return SendChangeAsync(collection, DataChange.Feed(items), cancellationToken);
+    }
+
+    private async Task<DataChangeResult> SendChangeAsync(string collection, DataChange change, CancellationToken cancellationToken)
+    {
+        var name = ValidCollection(collection);
+        var request = DataMessages.SerializeChange(name, change);
         if (request.Length + 1L > options.MaxMessageSize)
         {
-            throw new ArgumentException($"The request ({request.Length} bytes) exceeds the {options.MaxMessageSize}-byte message limit.", nameof(operations));
+            throw new ArgumentException($"The request ({request.Length} bytes) exceeds the {options.MaxMessageSize}-byte message limit.", nameof(change));
         }
 
         return await SendDataAsync(name, MessageKind.DataPutRequest, request, MessageKind.DataPutResponse, ParseChange, r => (r.Status, r.Master), cancellationToken)
@@ -402,7 +419,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
 
     private void LearnMaster(string collection, (DataChangeStatus Status, NodeAddress? Master) outcome)
     {
-        if (outcome.Status is DataChangeStatus.Done or DataChangeStatus.NotReplicated or DataChangeStatus.InvalidItem or DataChangeStatus.TooLarge
+        if (outcome.Status is DataChangeStatus.Done or DataChangeStatus.NotReplicated or DataChangeStatus.Unchanged or DataChangeStatus.InvalidItem or DataChangeStatus.TooLarge
             && outcome.Master is { } master)
         {
             masters[collection] = master;

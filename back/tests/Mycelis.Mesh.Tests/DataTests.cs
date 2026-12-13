@@ -104,13 +104,74 @@ public class MemoryCollectionStoreTests
         var store = new MemoryCollectionStore();
         store.Apply([Put("old", "1")], 1);
 
-        store.Load([new DataEntry("a", 3, Item("a", "1")), new DataEntry("b", 9, null)], 9);
+        store.Load([new DataEntry("a", 3, Item("a", "1")), new DataEntry("b", 9, null)], 9, 3);
 
         using (Assert.EnterMultipleScope())
         {
-            Assert.That((store.Version, store.Count), Is.EqualTo((9L, 1)));
+            Assert.That((store.Version, store.BaseVersion, store.Count), Is.EqualTo((9L, 3L, 1)));
             Assert.That(store.Entries.Select(e => e.Key), Is.EquivalentTo(new[] { "a", "b" }));
             Assert.That(store.GetEntry("old"), Is.Null);
+        }
+    }
+
+    [Test]
+    public void A_feed_replaces_everything_with_one_version_and_drops_the_markers()
+    {
+        var store = new MemoryCollectionStore();
+        store.Apply([Put("a", "1"), Put("b", "1")], 1);
+        store.Apply([DataOperation.Delete("b")], 2);
+
+        using (var feed = store.BeginFeed(3))
+        {
+            feed.Add(Item("a", "2"));
+            feed.Add(Item("c", "3"));
+            Assert.That((store.Version, store.Get("a")!.Item), Is.EqualTo((2L, Item("a", "1"))), "the current content stays until the switch");
+            feed.Commit();
+        }
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((store.Version, store.BaseVersion, store.Count), Is.EqualTo((3L, 3L, 2)));
+            Assert.That(store.Entries, Is.EquivalentTo(new[] { new DataEntry("a", 3, Item("a", "2")), new DataEntry("c", 3, Item("c", "3")) }));
+            Assert.That(store.GetEntry("b"), Is.Null, "no marker survives a feed");
+            Assert.That((store.HasChangesSince(2), store.HasChangesSince(3)), Is.EqualTo((false, true)), "only from the feed on");
+        }
+    }
+
+    [Test]
+    public void A_feed_that_is_not_committed_changes_nothing()
+    {
+        var store = new MemoryCollectionStore();
+        store.Apply([Put("a", "1")], 1);
+
+        using (var feed = store.BeginFeed(2))
+        {
+            feed.Add(Item("z", "9"));
+        }
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((store.Version, store.BaseVersion), Is.EqualTo((1L, 0L)));
+            Assert.That(store.Items.Select(e => e.Key), Is.EqualTo(new[] { "a" }));
+            Assert.That(() => store.BeginFeed(1), Throws.ArgumentException, "a feed makes a newer version");
+            Assert.That(store.BeginFeed(5).Version, Is.EqualTo(5), "a replica may jump to the master's version");
+        }
+    }
+
+    [Test]
+    public void Feed_content_checks()
+    {
+        var store = new MemoryCollectionStore();
+        store.Apply([Put("a", "1", 0), Put("b", "2", 1)], 1);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(store.CanFeed([Item("a", "1"), Item("a", "2")]), Is.False, "a key twice");
+            Assert.That(store.CanFeed([Item(null, "1")]), Is.False);
+            Assert.That(store.CanFeed([]), Is.True, "an empty feed empties the collection");
+            Assert.That(store.HasSameContent([Item("b", "2", 1), Item("a", "1", 0)]), Is.True, "order of the list does not matter");
+            Assert.That(store.HasSameContent([Item("a", "1", 1), Item("b", "2", 0)]), Is.False, "indexes do");
+            Assert.That(store.HasSameContent([Item("a", "1", 0)]), Is.False);
         }
     }
 }
@@ -169,11 +230,15 @@ public class DataMessagesTests
 
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(DataMessages.TryParseChange(DataMessages.SerializeChange("orders", operations), out var collection, out var parsed), Is.True);
+            Assert.That(DataMessages.TryParseChange(DataMessages.SerializeChange("orders", DataChange.Apply(operations)), out var collection, out var parsed), Is.True);
             Assert.That(collection, Is.EqualTo("orders"));
-            Assert.That(parsed, Is.EqualTo(operations));
-            Assert.That(DataMessages.TryParseForward(DataMessages.SerializeForward(5, "orders", [DataOperation.Put(Item with { Key = null })]), out var id, out _, out var keyless), Is.True);
-            Assert.That((id, keyless!.Single().Key), Is.EqualTo((5u, (string?)null)));
+            Assert.That((parsed!.Kind, parsed.Operations), Is.EqualTo((DataChangeKind.Apply, operations)));
+            Assert.That(DataMessages.TryParseForward(DataMessages.SerializeForward(5, "orders", DataChange.Apply([DataOperation.Put(Item with { Key = null })])), out var id, out _, out var keyless), Is.True);
+            Assert.That((id, keyless!.Operations.Single().Key), Is.EqualTo((5u, (string?)null)));
+            Assert.That(DataMessages.TryParseChange(DataMessages.SerializeChange("orders", DataChange.Feed([Item, Item with { Key = "b" }])), out _, out var feed), Is.True);
+            Assert.That((feed!.Kind, feed.Items), Is.EqualTo((DataChangeKind.Feed, new[] { Item, Item with { Key = "b" } })));
+            Assert.That(DataMessages.TryParseChange(DataMessages.SerializeChange("orders", DataChange.Feed([])), out _, out var empty), Is.True);
+            Assert.That(empty!.Operations, Is.Empty);
         }
     }
 
@@ -201,20 +266,20 @@ public class DataMessagesTests
         using (Assert.EnterMultipleScope())
         {
             Assert.That(DataMessages.TryParseReplicate(
-                DataMessages.SerializeReplicate(8, "c", 4, Lineage, [DataOperation.Put(Item), DataOperation.Delete("x")]),
-                out var rid, out var c, out var v, out var rl, out var operations), Is.True);
+                DataMessages.SerializeReplicate(8, "c", 4, Lineage, DataChange.Apply([DataOperation.Put(Item), DataOperation.Delete("x")])),
+                out var rid, out var c, out var v, out var rl, out var change), Is.True);
             Assert.That((rid, c, v), Is.EqualTo((8u, "c", 4L)));
             Assert.That(rl, Is.EqualTo(Lineage));
-            Assert.That(operations, Is.EqualTo(new[] { DataOperation.Put(Item), DataOperation.Delete("x") }));
+            Assert.That(change!.Operations, Is.EqualTo(new[] { DataOperation.Put(Item), DataOperation.Delete("x") }));
             Assert.That(DataMessages.SerializeReplicateAck(8, true), Is.EqualTo(new byte[] { 8, 0, 0, 0, 1 }));
 
             Assert.That(DataMessages.TryParseSyncRequest(DataMessages.SerializeSyncRequest(9, "c", 3, Lineage), out var id, out var sc, out var sv, out var sl), Is.True);
             Assert.That((id, sc, sv), Is.EqualTo((9u, "c", 3L)));
             Assert.That(sl, Is.EqualTo(Lineage));
 
-            var snapshot = DataMessages.SerializeSnapshot(9, "c", SnapshotKind.Changes, 12, Lineage, entries);
-            Assert.That(DataMessages.TryParseSnapshotBody(snapshot.AsSpan(sizeof(uint)), out var name, out var kind, out var version, out var lineage, out var all), Is.True);
-            Assert.That((name, kind, version), Is.EqualTo(("c", SnapshotKind.Changes, 12L)));
+            var snapshot = DataMessages.SerializeSnapshot(9, "c", SnapshotKind.Changes, 12, 3, Lineage, entries);
+            Assert.That(DataMessages.TryParseSnapshotBody(snapshot.AsSpan(sizeof(uint)), out var name, out var kind, out var version, out var baseVersion, out var lineage, out var all), Is.True);
+            Assert.That((name, kind, version, baseVersion), Is.EqualTo(("c", SnapshotKind.Changes, 12L, 3L)));
             Assert.That(lineage, Is.EqualTo(Lineage));
             Assert.That(all, Is.EqualTo(entries));
         }
@@ -245,14 +310,19 @@ public class DataMessagesTests
     [Test]
     public void Malformed_frames_are_rejected()
     {
-        var change = DataMessages.SerializeChange("orders", [DataOperation.Put(Item)]);
+        var change = DataMessages.SerializeChange("orders", DataChange.Apply([DataOperation.Put(Item)]));
+        byte[] feedWithDelete = [.. DataMessages.SerializeChange("orders", DataChange.Apply([DataOperation.Delete("x")]))];
+        feedWithDelete[sizeof(ushort) + "orders".Length] = (byte)DataChangeKind.Feed;
 
         using (Assert.EnterMultipleScope())
         {
             Assert.That(DataMessages.TryParseChange(change.AsSpan(..^1), out _, out _), Is.False, "truncated");
             Assert.That(DataMessages.TryParseChange([.. change, 0], out _, out _), Is.False, "trailing byte");
-            Assert.That(DataMessages.TryParseReplicate(DataMessages.SerializeReplicate(1, "c", 0, Lineage, [DataOperation.Put(Item)]), out _, out _, out _, out _, out _),
+            Assert.That(DataMessages.TryParseReplicate(DataMessages.SerializeReplicate(1, "c", 0, Lineage, DataChange.Apply([DataOperation.Put(Item)])), out _, out _, out _, out _, out _),
                 Is.False, "version 0 is not a change");
+            Assert.That(DataMessages.TryParseChange(feedWithDelete, out _, out _), Is.False, "a feed holds puts only");
+            Assert.That(DataMessages.TryParseSnapshotBody(DataMessages.SerializeSnapshot(1, "c", SnapshotKind.Full, 2, 5, [], []).AsSpan(sizeof(uint)), out _, out _, out _, out _, out _, out _),
+                Is.False, "a base after the version");
             Assert.That(DataMessages.TryParseQuery([1, 1, 0, (byte)'c', 0], out _, out _, out _), Is.False, "trailing byte after an 'all' query");
             Assert.That(DataMessages.TryParseQuery([0, 1, 0, (byte)'c'], out _, out _, out _), Is.False, "'one' query without a key");
             Assert.That(DataMessages.TryParseResult([9, 0, 0, 0, 0, 0, 0, 0, 0, 0], out _), Is.False, "unknown status");
@@ -566,6 +636,92 @@ public class MeshDataReplicationTests
             Assert.That((next.Status, next.Version, next.Master), Is.EqualTo((DataChangeStatus.Done, 3L, behind.Self)), "version 3, not 1");
             Assert.That(behind.GetItem("orders", "a"), Is.EqualTo(Item("a", "1")));
             Assert.That(controller.GetItem("orders", "c"), Is.EqualTo(Item("c", "3")));
+        }
+    }
+
+    [Test]
+    public async Task A_feed_replaces_the_content_everywhere_as_one_version(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartWithCollectionAsync(3, "orders", cancellationToken);
+        var router = mesh.Nodes.First(n => n.Self != mesh[0].Metadata.MasterOf("orders"));
+        await router.PutManyAsync("orders", [Item("a", "1"), Item("b", "1")], cancellationToken);
+        await router.DeleteAsync("orders", "b", cancellationToken);
+
+        var fed = await router.FeedAsync("orders", [Item("c", "3"), Item("a", "2")], cancellationToken);
+        await WaitForDataAsync(mesh, "orders", 3, cancellationToken);
+        var again = await router.FeedAsync("orders", [Item("a", "2"), Item("c", "3")], cancellationToken);
+        var twice = await router.FeedAsync("orders", [Item("a", "1"), Item("a", "2")], cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((fed.Status, fed.Version), Is.EqualTo((DataChangeStatus.Done, 3L)));
+            Assert.That(mesh.Nodes.Select(n => (n.GetEntry("orders", "a"), n.GetEntry("orders", "c"))),
+                Is.All.EqualTo((new DataEntry("a", 3, Item("a", "2")), new DataEntry("c", 3, Item("c", "3")))), "every item has the feed's version");
+            Assert.That(mesh.Nodes.Select(n => n.GetEntry("orders", "b")), Is.All.Null, "the delete marker is gone");
+            Assert.That((again.Status, again.Version), Is.EqualTo((DataChangeStatus.Unchanged, 3L)), "same content, no version");
+            Assert.That((twice.Status, twice.Version), Is.EqualTo((DataChangeStatus.InvalidItem, 3L)));
+        }
+
+        var emptied = await router.FeedAsync("orders", [], cancellationToken);
+        await WaitForDataAsync(mesh, "orders", 4, cancellationToken);
+        Assert.That((emptied.Status, mesh.Nodes.Select(n => n.DataStatus.Single().Count)), Is.EqualTo((DataChangeStatus.Done, new[] { 0, 0, 0 })));
+    }
+
+    [Test]
+    public async Task A_replica_behind_a_feed_gets_a_full_copy_then_only_changes(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartWithCollectionAsync(3, "orders", cancellationToken);
+        var master = mesh.Nodes.Single(n => n.Self == mesh[0].Metadata.MasterOf("orders"));
+        var replica = mesh.Nodes.Last(n => n != master);
+        await master.PutManyAsync("orders", [.. Enumerable.Range(0, 50).Select(i => Item($"old{i}", "v"))], cancellationToken);
+        await WaitForDataAsync(mesh, "orders", 1, cancellationToken);
+
+        // Missed: a feed, then a put. The changes since version 1 are not known past the feed: a full copy.
+        replica.Deactivate();
+        await TestMesh.WaitForStateAsync(master, replica.Self, NodeState.Disabled, cancellationToken);
+        await master.FeedAsync("orders", [Item("x", "1"), Item("y", "1")], cancellationToken);
+        await master.PutAsync("orders", Item("z", "1"), cancellationToken);
+        var before = replica.EntriesSynced;
+        replica.Activate();
+        await WaitForDataAsync(mesh, "orders", 3, cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(replica.EntriesSynced - before, Is.EqualTo(3), "the full copy: x, y and z, nothing of the old content");
+            Assert.That(replica.DataStatus.Single().Count, Is.EqualTo(3));
+            Assert.That(replica.GetItem("orders", "old0"), Is.Null);
+        }
+
+        // Missed after the feed: only the changes.
+        replica.Deactivate();
+        await TestMesh.WaitForStateAsync(master, replica.Self, NodeState.Disabled, cancellationToken);
+        await master.DeleteAsync("orders", "x", cancellationToken);
+        before = replica.EntriesSynced;
+        replica.Activate();
+        await WaitForDataAsync(mesh, "orders", 4, cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(replica.EntriesSynced - before, Is.EqualTo(1), "only x's delete marker");
+            Assert.That(replica.GetEntry("orders", "x"), Is.Null);
+            Assert.That(replica.GetItem("orders", "y"), Is.EqualTo(Item("y", "1")));
+        }
+    }
+
+    [Test]
+    public async Task Client_feeds_a_collection(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartWithCollectionAsync(3, "orders", cancellationToken);
+        await using var client = new MeshClient([mesh[2].Self], new MeshClientOptions { ConnectTimeout = TimeSpan.FromSeconds(2), RequestTimeout = TimeSpan.FromSeconds(3) });
+        await client.PutAsync("orders", Item("gone", "1"), cancellationToken);
+
+        var fed = await client.FeedAsync("orders", [Item("k", "v")], cancellationToken);
+        var all = await client.GetAllAsync("orders", cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((fed.Status, fed.Version), Is.EqualTo((DataChangeStatus.Done, 2L)));
+            Assert.That(all.Entries, Is.EqualTo(new[] { new DataEntry("k", 2, Item("k", "v")) }));
         }
     }
 }

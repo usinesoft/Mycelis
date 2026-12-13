@@ -30,6 +30,30 @@ public enum DataChangeStatus : byte
     /// goes down first.
     /// </summary>
     NotReplicated = 6,
+
+    /// <summary>A feed with exactly the current content: nothing changed and no version was made.</summary>
+    Unchanged = 7,
+}
+
+/// <summary>What a data change does to a collection's content.</summary>
+public enum DataChangeKind : byte
+{
+    /// <summary>Puts and deletes, applied to the current content.</summary>
+    Apply = 0,
+
+    /// <summary>A whole new content (puts only), replacing the current one.</summary>
+    Feed = 1,
+}
+
+/// <summary>A data change as sent to a master and replicated: its kind and its operations.</summary>
+internal sealed record DataChange(DataChangeKind Kind, IReadOnlyList<DataOperation> Operations)
+{
+    public static DataChange Apply(IReadOnlyList<DataOperation> operations) => new(DataChangeKind.Apply, operations);
+
+    public static DataChange Feed(IReadOnlyList<DataItem> items) => new(DataChangeKind.Feed, [.. items.Select(DataOperation.Put)]);
+
+    /// <summary>The items of a feed.</summary>
+    public IReadOnlyList<DataItem> Items => [.. Operations.Select(o => o.Item!)];
 }
 
 /// <summary>A read of a collection's data, answered by the collection's master.</summary>
@@ -217,6 +241,8 @@ internal static class DataMessages
             return this;
         }
 
+        public Writer Change(DataChange change) => Byte((byte)change.Kind).Operations(change.Operations);
+
         public Writer Entries(IReadOnlyList<DataEntry> entries)
         {
             Int32(entries.Count);
@@ -258,11 +284,11 @@ internal static class DataMessages
         return writer.ToArray();
     }
 
-    public static byte[] SerializeChange(string collection, IReadOnlyList<DataOperation> operations) =>
-        Build(w => w.Name(collection).Operations(operations));
+    public static byte[] SerializeChange(string collection, DataChange change) =>
+        Build(w => w.Name(collection).Change(change));
 
-    public static byte[] SerializeForward(uint id, string collection, IReadOnlyList<DataOperation> operations) =>
-        Build(w => w.Id(id).Name(collection).Operations(operations));
+    public static byte[] SerializeForward(uint id, string collection, DataChange change) =>
+        Build(w => w.Id(id).Name(collection).Change(change));
 
     public static byte[] SerializeResult(DataChangeResult result) =>
         Build(w => w.Byte((byte)result.Status).Int64(result.Version).Address(result.Master));
@@ -270,9 +296,8 @@ internal static class DataMessages
     public static byte[] SerializeAck(uint id, DataChangeStatus status, long version) =>
         Build(w => w.Id(id).Byte((byte)status).Int64(version));
 
-    public static byte[] SerializeReplicate(
-        uint id, string collection, long version, IReadOnlyList<LineageSegment> lineage, IReadOnlyList<DataOperation> operations) =>
-        Build(w => w.Id(id).Name(collection).Int64(version).Lineage(lineage).Operations(operations));
+    public static byte[] SerializeReplicate(uint id, string collection, long version, IReadOnlyList<LineageSegment> lineage, DataChange change) =>
+        Build(w => w.Id(id).Name(collection).Int64(version).Lineage(lineage).Change(change));
 
     public static byte[] SerializeReplicateAck(uint id, bool applied) =>
         Build(w => w.Id(id).Byte(applied ? (byte)1 : (byte)0));
@@ -303,8 +328,8 @@ internal static class DataMessages
         Build(w => w.Id(id).Name(collection).Int64(version).Lineage(lineage));
 
     public static byte[] SerializeSnapshot(
-        uint id, string collection, SnapshotKind kind, long version, IReadOnlyList<LineageSegment> lineage, IReadOnlyList<DataEntry> entries) =>
-        Build(w => w.Id(id).Name(collection).Byte((byte)kind).Int64(version).Lineage(lineage).Entries(entries));
+        uint id, string collection, SnapshotKind kind, long version, long baseVersion, IReadOnlyList<LineageSegment> lineage, IReadOnlyList<DataEntry> entries) =>
+        Build(w => w.Id(id).Name(collection).Byte((byte)kind).Int64(version).Int64(baseVersion).Lineage(lineage).Entries(entries));
 
     public static byte[] SerializeContent(uint id, MeshMetadata metadata, IReadOnlyList<CollectionDataStatus> data) =>
         Build(w =>
@@ -487,6 +512,19 @@ internal static class DataMessages
             return true;
         }
 
+        public bool Change([NotNullWhen(true)] out DataChange? change)
+        {
+            change = null;
+            if (!Byte(out var kind) || kind > (byte)DataChangeKind.Feed || !Operations(out var operations)
+                || (kind == (byte)DataChangeKind.Feed && operations.Any(o => o.IsDelete)))
+            {
+                return false;
+            }
+
+            change = new DataChange((DataChangeKind)kind, operations);
+            return true;
+        }
+
         public bool Entries([NotNullWhen(true)] out IReadOnlyList<DataEntry>? entries)
         {
             entries = null;
@@ -547,7 +585,7 @@ internal static class DataMessages
         public bool Status(out DataChangeStatus status)
         {
             status = default;
-            if (!Byte(out var value) || value > (byte)DataChangeStatus.NotReplicated)
+            if (!Byte(out var value) || value > (byte)DataChangeStatus.Unchanged)
             {
                 return false;
             }
@@ -557,20 +595,20 @@ internal static class DataMessages
         }
     }
 
-    public static bool TryParseChange(ReadOnlySpan<byte> body, [NotNullWhen(true)] out string? collection, [NotNullWhen(true)] out IReadOnlyList<DataOperation>? operations)
+    public static bool TryParseChange(ReadOnlySpan<byte> body, [NotNullWhen(true)] out string? collection, [NotNullWhen(true)] out DataChange? change)
     {
         var reader = new Reader(body);
-        operations = null;
-        return reader.Name(out collection) && reader.Operations(out operations) && reader.End;
+        change = null;
+        return reader.Name(out collection) && reader.Change(out change) && reader.End;
     }
 
     public static bool TryParseForward(
-        ReadOnlySpan<byte> body, out uint id, [NotNullWhen(true)] out string? collection, [NotNullWhen(true)] out IReadOnlyList<DataOperation>? operations)
+        ReadOnlySpan<byte> body, out uint id, [NotNullWhen(true)] out string? collection, [NotNullWhen(true)] out DataChange? change)
     {
         var reader = new Reader(body);
         collection = null;
-        operations = null;
-        return reader.Id(out id) && reader.Name(out collection) && reader.Operations(out operations) && reader.End;
+        change = null;
+        return reader.Id(out id) && reader.Name(out collection) && reader.Change(out change) && reader.End;
     }
 
     public static bool TryParseResult(ReadOnlySpan<byte> body, [NotNullWhen(true)] out DataChangeResult? result)
@@ -596,15 +634,15 @@ internal static class DataMessages
 
     public static bool TryParseReplicate(
         ReadOnlySpan<byte> body, out uint id, [NotNullWhen(true)] out string? collection, out long version,
-        [NotNullWhen(true)] out IReadOnlyList<LineageSegment>? lineage, [NotNullWhen(true)] out IReadOnlyList<DataOperation>? operations)
+        [NotNullWhen(true)] out IReadOnlyList<LineageSegment>? lineage, [NotNullWhen(true)] out DataChange? change)
     {
         var reader = new Reader(body);
         collection = null;
         version = 0;
         lineage = null;
-        operations = null;
+        change = null;
         return reader.Id(out id) && reader.Name(out collection) && reader.Int64(out version) && version > 0
-            && reader.Lineage(out lineage) && reader.Operations(out operations) && reader.End;
+            && reader.Lineage(out lineage) && reader.Change(out change) && reader.End;
     }
 
     public static bool TryParseQuery(ReadOnlySpan<byte> body, out DataQuery query, [NotNullWhen(true)] out string? collection, out string? key)
@@ -685,12 +723,14 @@ internal static class DataMessages
         [NotNullWhen(true)] out string? collection,
         out SnapshotKind kind,
         out long version,
+        out long baseVersion,
         [NotNullWhen(true)] out IReadOnlyList<LineageSegment>? lineage,
         [NotNullWhen(true)] out IReadOnlyList<DataEntry>? entries)
     {
         var reader = new Reader(body);
         kind = default;
         version = 0;
+        baseVersion = 0;
         lineage = null;
         entries = null;
         if (!reader.Name(out collection) || !reader.Byte(out var value) || value > (byte)SnapshotKind.TooLarge)
@@ -699,7 +739,8 @@ internal static class DataMessages
         }
 
         kind = (SnapshotKind)value;
-        return reader.Int64(out version) && version >= 0 && reader.Lineage(out lineage) && reader.Entries(out entries) && reader.End;
+        return reader.Int64(out version) && version >= 0 && reader.Int64(out baseVersion) && baseVersion >= 0 && baseVersion <= version
+            && reader.Lineage(out lineage) && reader.Entries(out entries) && reader.End;
     }
 
     /// <summary>Parses a content body without its request id.</summary>
