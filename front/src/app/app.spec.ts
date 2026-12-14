@@ -20,9 +20,9 @@ const sample: MeshStatus = {
   messagesSent: 5,
   messagesReceived: 7,
   nodes: [
-    { address: '127.0.0.1:6100', rank: 0, isSelf: false, isConnected: true, direction: 'incoming', state: 'active', metadataVersion: 0, collections: [], role: 'controller', datacenter: 'dc1', rack: 'r1', millisecondsSinceLastHeartbeat: 400, messagesSent: 5, messagesReceived: 7, bytesSent: 50, bytesReceived: 70, heartbeatsSent: 12, heartbeatsReceived: 12 },
-    { address: '127.0.0.1:6101', rank: 1, isSelf: true, isConnected: false, direction: 'none', state: 'active', metadataVersion: 0, collections: [], role: 'slave', datacenter: null, rack: null, millisecondsSinceLastHeartbeat: null, messagesSent: 0, messagesReceived: 0, bytesSent: 0, bytesReceived: 0, heartbeatsSent: 0, heartbeatsReceived: 0 },
-    { address: '127.0.0.1:6102', rank: 2, isSelf: false, isConnected: true, direction: 'outgoing', state: 'disabled', metadataVersion: 0, collections: null, role: 'candidate', datacenter: null, rack: null, millisecondsSinceLastHeartbeat: 3500, messagesSent: 0, messagesReceived: 0, bytesSent: 0, bytesReceived: 0, heartbeatsSent: 9, heartbeatsReceived: 9 },
+    { address: '127.0.0.1:6100', rank: 0, isSelf: false, isConnected: true, direction: 'incoming', state: 'active', metadataVersion: 0, collections: [], role: 'controller', datacenter: 'dc1', rack: 'r1', outboundOnly: false, millisecondsSinceLastHeartbeat: 400, messagesSent: 5, messagesReceived: 7, bytesSent: 50, bytesReceived: 70, heartbeatsSent: 12, heartbeatsReceived: 12 },
+    { address: '127.0.0.1:6101', rank: 1, isSelf: true, isConnected: false, direction: 'none', state: 'active', metadataVersion: 0, collections: [], role: 'slave', datacenter: null, rack: null, outboundOnly: false, millisecondsSinceLastHeartbeat: null, messagesSent: 0, messagesReceived: 0, bytesSent: 0, bytesReceived: 0, heartbeatsSent: 0, heartbeatsReceived: 0 },
+    { address: '127.0.0.1:6102', rank: 2, isSelf: false, isConnected: true, direction: 'outgoing', state: 'disabled', metadataVersion: 0, collections: null, role: 'candidate', datacenter: null, rack: null, outboundOnly: false, millisecondsSinceLastHeartbeat: 3500, messagesSent: 0, messagesReceived: 0, bytesSent: 0, bytesReceived: 0, heartbeatsSent: 9, heartbeatsReceived: 9 },
   ],
 };
 
@@ -50,6 +50,24 @@ describe('App', () => {
     expect(cards[1].textContent).toContain('this node');
     expect(cards[2].classList).toContain('down');
     expect(cards[2].textContent).toContain('disabled');
+    fixture.destroy();
+  });
+
+  it('marks outbound-only nodes, and a pair of them as having no link', async () => {
+    const fixture = TestBed.createComponent(App);
+    const http = TestBed.inject(HttpTestingController);
+    fixture.detectChanges();
+
+    await new Promise((resolve) => setTimeout(resolve));
+    const nodes = sample.nodes.map((n, i) => ({ ...n, outboundOnly: i > 0, isConnected: i === 0 }));
+    http.expectOne('/api/mesh').flush({ ...sample, nodes });
+    await fixture.whenStable();
+
+    const cards = (fixture.nativeElement as HTMLElement).querySelectorAll('.node-card');
+    expect(cards[0].querySelector('.outbound')).toBeNull();
+    expect(cards[1].querySelector('.outbound')?.textContent).toContain('outbound-only'); // this node
+    expect(cards[2].textContent).toContain('no link (both outbound-only)');
+    expect(cards[0].textContent).not.toContain('no link');
     fixture.destroy();
   });
 

@@ -41,7 +41,7 @@ public class AffinityTests
         var snapshot = new MeshTopologySnapshot(NodeAddress.Parse("10.0.0.1:6100"), 4,
         [
             new TopologyNode(NodeAddress.Parse("10.0.0.1:6100"), 0, NodeState.Active, NodeRole.Controller, new NodeLocation("dc1", "r1")),
-            new TopologyNode(NodeAddress.Parse("10.0.0.2:6100"), 1, NodeState.Disabled, null, new NodeLocation(null, "r2")),
+            new TopologyNode(NodeAddress.Parse("10.0.0.2:6100"), 1, NodeState.Disabled, null, new NodeLocation(null, "r2"), OutboundOnly: true),
             new TopologyNode(NodeAddress.Parse("10.0.0.3:6100"), 2, NodeState.Active, NodeRole.Slave),
         ]);
 

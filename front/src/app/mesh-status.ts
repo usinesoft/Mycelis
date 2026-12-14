@@ -51,6 +51,8 @@ export interface NodeStatus {
   /** Where the node runs (its Mesh:Datacenter / Mesh:Rack); null when not set or not heard from. */
   datacenter: string | null;
   rack: string | null;
+  /** The node can only open connections: nobody connects to it, and two such nodes are never connected. */
+  outboundOnly: boolean;
   millisecondsSinceLastHeartbeat: number | null;
   messagesSent: number;
   messagesReceived: number;

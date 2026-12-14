@@ -7,20 +7,22 @@ namespace Mycelis.Mesh;
 /// <summary>One node of a <see cref="MeshTopologySnapshot"/>.</summary>
 /// <param name="Role">Last role reported by the node; null when unknown (never heard from, or disabled).</param>
 /// <param name="Location">Where the node runs, as it last reported; null when not heard from yet (or not given).</param>
-public sealed record TopologyNode(NodeAddress Address, int Rank, NodeState State, NodeRole? Role, NodeLocation? Location = null);
+/// <param name="OutboundOnly">The node can only open connections: a client can reach it only from where it runs.</param>
+public sealed record TopologyNode(NodeAddress Address, int Rank, NodeState State, NodeRole? Role, NodeLocation? Location = null, bool OutboundOnly = false);
 
 /// <summary>
 /// The mesh topology as seen by one node (<paramref name="Source"/>): every known node in rank order, with its
 /// state and role. This is what a <see cref="MeshClient"/> reads.
 /// <para>
 /// Binary layout (little-endian): source address, metadata version (int64), node count (uint16), then per node in
-/// rank order: address, state (1 byte), role (1 byte, 0xFF when unknown), location (as in the heartbeat). Addresses
-/// use the heartbeat encoding.
+/// rank order: address, state (1 byte), role (1 byte, 0xFF when unknown), flags (1 byte: 1 = outbound-only), location
+/// (as in the heartbeat). Addresses use the heartbeat encoding.
 /// </para>
 /// </summary>
 public sealed record MeshTopologySnapshot(NodeAddress Source, long MetadataVersion, IReadOnlyList<TopologyNode> Nodes)
 {
     private const byte UnknownRole = 0xFF;
+    private const byte OutboundOnlyFlag = 1;
 
     /// <summary>The controller as seen by <see cref="Source"/>, or null if there is none.</summary>
     public NodeAddress? Controller =>
@@ -44,10 +46,11 @@ public sealed record MeshTopologySnapshot(NodeAddress Source, long MetadataVersi
         foreach (var node in Nodes)
         {
             WriteAddress(writer, node.Address);
-            var span = writer.GetSpan(2);
+            var span = writer.GetSpan(3);
             span[0] = (byte)node.State;
             span[1] = node.Role is { } role ? (byte)role : UnknownRole;
-            writer.Advance(2);
+            span[2] = node.OutboundOnly ? OutboundOnlyFlag : (byte)0;
+            writer.Advance(3);
             var location = node.Location ?? NodeLocation.None;
             writer.Advance(location.Write(writer.GetSpan(location.Size)));
         }
@@ -70,7 +73,7 @@ public sealed record MeshTopologySnapshot(NodeAddress Source, long MetadataVersi
         var nodes = new List<TopologyNode>(count);
         for (var rank = 0; rank < count; rank++)
         {
-            if (!WireFormat.TryReadAddress(ref data, out var address) || data.Length < 2)
+            if (!WireFormat.TryReadAddress(ref data, out var address) || data.Length < 3)
             {
                 return false;
             }
@@ -82,13 +85,19 @@ public sealed record MeshTopologySnapshot(NodeAddress Source, long MetadataVersi
                 return false;
             }
 
-            data = data[2..];
+            if (data[2] > OutboundOnlyFlag)
+            {
+                return false;
+            }
+
+            var outboundOnly = data[2] == OutboundOnlyFlag;
+            data = data[3..];
             if (!NodeLocation.TryRead(ref data, out var location))
             {
                 return false;
             }
 
-            nodes.Add(new TopologyNode(address, rank, state, role, location.IsNone ? null : location));
+            nodes.Add(new TopologyNode(address, rank, state, role, location.IsNone ? null : location, outboundOnly));
         }
 
         if (!data.IsEmpty)

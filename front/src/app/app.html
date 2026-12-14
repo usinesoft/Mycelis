@@ -143,10 +143,15 @@
                   <span class="muted">·
                     @if (node.isSelf) {
                       this node
+                    } @else if (noLink(node, s)) {
+                      no link (both outbound-only)
                     } @else {
                       {{ node.isConnected ? node.direction : 'not connected' }}
                     }
                   </span>
+                  @if (node.outboundOnly) {
+                    <span class="muted outbound">· outbound-only</span>
+                  }
                   @if (node.datacenter || node.rack) {
                     <span class="muted location">· {{ node.datacenter ?? '-' }}/{{ node.rack ?? '-' }}</span>
                   }

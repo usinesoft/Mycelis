@@ -7,8 +7,10 @@ namespace Mycelis.Mesh;
 public sealed class MeshTopology
 {
     private readonly NodeAddress[] nodes;
+    private readonly HashSet<NodeAddress> outboundOnly;
 
-    public MeshTopology(NodeAddress self, IEnumerable<NodeAddress> nodes)
+    /// <param name="outboundOnly">Nodes that can only open connections (see <see cref="INodeInventory.OutboundOnly"/>).</param>
+    public MeshTopology(NodeAddress self, IEnumerable<NodeAddress> nodes, IEnumerable<NodeAddress>? outboundOnly = null)
     {
         ArgumentNullException.ThrowIfNull(self);
         ArgumentNullException.ThrowIfNull(nodes);
@@ -16,6 +18,7 @@ public sealed class MeshTopology
         Self = self;
         this.nodes = [.. nodes.Append(self).Distinct().Order()];
         SelfRank = Array.BinarySearch(this.nodes, self);
+        this.outboundOnly = [.. (outboundOnly ?? []).Where(n => RankOf(n) >= 0)];
     }
 
     public NodeAddress Self { get; }
@@ -31,8 +34,21 @@ public sealed class MeshTopology
         return index >= 0 ? index : -1;
     }
 
-    /// <summary>Nodes this node initiates connections to: every node with a higher rank.</summary>
-    public IEnumerable<NodeAddress> OutgoingPeers => nodes.Skip(SelfRank + 1);
+    /// <summary>
+    /// Nodes this node opens connections to: every node with a higher rank, except outbound-only nodes (nobody connects
+    /// to them); an outbound-only node connects to every node that is not outbound-only, whatever its rank.
+    /// </summary>
+    public IEnumerable<NodeAddress> OutgoingPeers => SelfIsOutboundOnly
+        ? Peers.Where(n => !IsOutboundOnly(n))
+        : nodes.Skip(SelfRank + 1).Where(n => !IsOutboundOnly(n));
+
+    public bool SelfIsOutboundOnly => IsOutboundOnly(Self);
+
+    /// <summary>Whether <paramref name="node"/> can only open connections.</summary>
+    public bool IsOutboundOnly(NodeAddress node) => outboundOnly.Contains(node);
+
+    /// <summary>False for a pair of outbound-only nodes: neither can reach the other, so they are never connected.</summary>
+    public bool CanConnect(NodeAddress peer) => !(SelfIsOutboundOnly && IsOutboundOnly(peer));
 
     /// <summary>All known nodes except this one.</summary>
     public IEnumerable<NodeAddress> Peers => nodes.Where(n => n != Self);

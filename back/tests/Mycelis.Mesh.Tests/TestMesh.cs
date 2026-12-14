@@ -17,9 +17,11 @@ internal sealed class TestMesh : IAsyncDisposable
     // Datacenter/rack per node address, when given.
     private readonly Dictionary<NodeAddress, NodeLocation> locations = [];
 
-    private TestMesh(IReadOnlyList<NodeAddress> addresses, string? storageRoot, MeshProduct? product, IReadOnlyList<NodeLocation>? locations = null)
+    private TestMesh(
+        IReadOnlyList<NodeAddress> addresses, string? storageRoot, MeshProduct? product, IReadOnlyList<NodeLocation>? locations = null, IReadOnlyList<int>? outboundOnly = null)
     {
-        inventory = new StaticNodeInventory(addresses);
+        var sorted = addresses.Order().ToList();
+        inventory = new StaticNodeInventory(addresses, (outboundOnly ?? []).Select(rank => sorted[rank]));
         StorageRoot = storageRoot;
         this.product = product;
         for (var i = 0; i < (locations?.Count ?? 0); i++)
@@ -99,8 +101,13 @@ internal sealed class TestMesh : IAsyncDisposable
     /// <param name="storageRoot">If given, every node saves its state under it (see <see cref="StorageRoot"/>).</param>
     /// <param name="product">If given, plugged into every node.</param>
     /// <param name="locations">If given, the datacenter and rack of the node of each rank.</param>
-    public static TestMesh Create(int count, string? storageRoot = null, MeshProduct? product = null, IReadOnlyList<NodeLocation>? locations = null) =>
-        new([.. FreeLoopbackPorts(count).Select(port => new NodeAddress(IPAddress.Loopback, port))], storageRoot, product, locations);
+    /// <param name="outboundOnly">Ranks of the nodes that only open connections.</param>
+    public static TestMesh Create(
+        int count, string? storageRoot = null, MeshProduct? product = null, IReadOnlyList<NodeLocation>? locations = null, IReadOnlyList<int>? outboundOnly = null) =>
+        new([.. FreeLoopbackPorts(count).Select(port => new NodeAddress(IPAddress.Loopback, port))], storageRoot, product, locations, outboundOnly);
+
+    /// <summary>Whether two nodes can be connected (not both outbound-only).</summary>
+    public bool CanConnect(MeshNode a, MeshNode b) => !(inventory.OutboundOnly.Contains(a.Self) && inventory.OutboundOnly.Contains(b.Self));
 
     public void StartAll()
     {
@@ -152,7 +159,7 @@ internal sealed class TestMesh : IAsyncDisposable
     {
         foreach (var observer in Nodes)
         {
-            foreach (var node in Nodes)
+            foreach (var node in Nodes.Where(n => CanConnect(observer, n)))
             {
                 await WaitForStateAsync(observer, node.Self, NodeState.Active, cancellationToken);
             }

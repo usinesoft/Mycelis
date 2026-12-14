@@ -46,6 +46,7 @@ public enum ConnectionDirection
 /// <param name="Role">Role from the node's last heartbeat (own role for self); null if none yet.</param>
 /// <param name="SinceLastHeartbeat">Time since the node's last heartbeat; null for self or if none yet.</param>
 /// <param name="Location">Where the node runs (own options for self, else from its heartbeats); null if not heard from yet.</param>
+/// <param name="IsOutboundOnly">The node can only open connections (node list); with an outbound-only self, such a node is never connected.</param>
 public sealed record NodeStatus(
     NodeAddress Address,
     int Rank,
@@ -62,4 +63,5 @@ public sealed record NodeStatus(
     long BytesReceived,
     long HeartbeatsSent,
     long HeartbeatsReceived,
-    NodeLocation? Location = null);
+    NodeLocation? Location = null,
+    bool IsOutboundOnly = false);

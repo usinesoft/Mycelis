@@ -98,7 +98,7 @@ public sealed partial class MeshNode : IAsyncDisposable
         this.product = product;
         Location = new NodeLocation(options.Datacenter, options.Rack);
         health = new HeartbeatMonitor(this.timeProvider, options.HeartbeatInterval * options.MissedHeartbeatsBeforeDisabled);
-        topology = new MeshTopology(self, inventory.Nodes);
+        topology = new MeshTopology(self, inventory.Nodes, inventory.OutboundOnly);
     }
 
     /// <summary>A connection with a node was established.</summary>
@@ -699,7 +699,8 @@ public sealed partial class MeshNode : IAsyncDisposable
             n.Rank,
             n.State,
             n.Role,
-            n.Location));
+            n.Location,
+            n.IsOutboundOnly));
         return new MeshTopologySnapshot(Self, Metadata.Version, [.. nodes]);
     }
 
@@ -741,13 +742,14 @@ public sealed partial class MeshNode : IAsyncDisposable
                 c?.BytesReceived ?? 0,
                 c?.HeartbeatsSent ?? 0,
                 c?.HeartbeatsReceived ?? 0,
-                peerHealth.Location);
+                peerHealth.Location,
+                current.IsOutboundOnly(node));
         })];
     }
 
     private void OnInventoryChanged(object? sender, EventArgs e)
     {
-        var updated = new MeshTopology(Self, inventory.Nodes);
+        var updated = new MeshTopology(Self, inventory.Nodes, inventory.OutboundOnly);
         Volatile.Write(ref topology, updated);
         logger.LogInformation("Inventory changed: {Self} is now rank {Rank} of {Count}", Self, updated.SelfRank, updated.Nodes.Count);
 
@@ -1308,7 +1310,7 @@ public sealed partial class MeshNode : IAsyncDisposable
     /// </summary>
     private bool StartingUp =>
         timeProvider.GetElapsedTime(startTimestamp) <= health.Timeout
-        && Topology.Peers.Any(p => health.Get(p).SinceLastHeartbeat is null);
+        && Topology.Peers.Any(p => Topology.CanConnect(p) && health.Get(p).SinceLastHeartbeat is null);
 
     /// <summary>
     /// Applies one step of the controller election. Returns <c>true</c> if this node's role or the node it follows changed.

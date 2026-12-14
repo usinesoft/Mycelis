@@ -188,7 +188,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
     private int disposed;
 
     // What the topologies told of each node: where it runs, and its state in the view of an active node.
-    private readonly ConcurrentDictionary<NodeAddress, (NodeLocation? Location, NodeState? State)> seen = new();
+    private readonly ConcurrentDictionary<NodeAddress, (NodeLocation? Location, NodeState? State, bool OutboundOnly)> seen = new();
 
     // 0: no topology read yet (with a location the client reads one before its first request), 1: read or reading.
     private int located;
@@ -598,8 +598,13 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
         return [.. order.Distinct().OrderBy(n => IsUnusable(n) ? 1 : 0).ThenByDescending(Closeness)];
     }
 
+    /// <summary>
+    /// Known inactive, disabled in the last active view, or an outbound-only node the client was not given (it can be
+    /// reached only from where it runs).
+    /// </summary>
     private bool IsUnusable(NodeAddress node) =>
-        pools.GetValueOrDefault(node)?.IsActive == false || (seen.TryGetValue(node, out var view) && view.State == NodeState.Disabled);
+        pools.GetValueOrDefault(node)?.IsActive == false
+        || (seen.TryGetValue(node, out var view) && (view.State == NodeState.Disabled || (view.OutboundOnly && !nodes.Contains(node))));
 
     /// <summary>How close <paramref name="node"/> is to the client's <see cref="Location"/> (0 when unknown).</summary>
     private int Closeness(NodeAddress node) =>
@@ -681,8 +686,8 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
             // Only an active node's view of the states is current; locations do not change.
             seen.AddOrUpdate(
                 node.Address,
-                (node.Location, topology.SourceIsActive ? node.State : null),
-                (_, old) => (node.Location ?? old.Location, topology.SourceIsActive ? node.State : old.State));
+                (node.Location, topology.SourceIsActive ? node.State : null, node.OutboundOnly),
+                (_, old) => (node.Location ?? old.Location, topology.SourceIsActive ? node.State : old.State, node.OutboundOnly));
         }
 
         Volatile.Write(ref located, 1);

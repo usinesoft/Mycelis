@@ -14,6 +14,9 @@
     A controller needs a majority (N/2 + 1): a single node stays HomeAlone, 2 nodes need both, 3 tolerate 1 down,
     5 tolerate 2. Restarting with another count is fine: collections whose master is not started move to others.
 
+    -OutboundOnly lists node numbers that only open connections (as a PC behind NAT would): the others never connect
+    to them, and two of them are never connected.
+
     -Locations gives the nodes a datacenter and rack, as "datacenter/rack" (either part may be empty), node i taking
     entry i modulo their count. A client started with --datacenter=<name> [--rack=<name>] moves to the closest node.
 
@@ -37,6 +40,8 @@ param(
     # Number of nodes, 1 to 100 (mesh ports 6100.., HTTP ports 5100..).
     [ValidateRange(1, 100)]
     [int]$Nodes = 3,
+    # Numbers of the nodes that only open connections (Mesh:Nodes:i:OutboundOnly), e.g. 2, 3.
+    [int[]]$OutboundOnly = @(),
     # Datacenter/rack of the nodes, e.g. dc1/r1, dc2/r1; node i takes entry i modulo the count.
     [string[]]$Locations = @(),
     # Use the existing Debug build instead of building first.
@@ -79,6 +84,7 @@ $meshNodes = @(0..($Nodes - 1) | ForEach-Object {
 $inventoryArgs = foreach ($n in $meshNodes) {
     "--Mesh:Nodes:$($n.Index):Host=localhost"
     "--Mesh:Nodes:$($n.Index):Port=$($n.MeshPort)"
+    if ($OutboundOnly -contains $n.Index) { "--Mesh:Nodes:$($n.Index):OutboundOnly=true" }
 }
 
 if (-not $NoBuild) {
@@ -127,6 +133,7 @@ function Show-Status {
         $line = "node {0}  {1}  {2}  rank {3}  {4,-10}  controller {5}  metadata v{6}  active {7}/{8}  connected {9}/{8}" -f `
             $n.Index, $n.Url, $s.self, $s.rank, $s.role, $controller, $s.metadataVersion, $s.activePeers, ($s.nodeCount - 1), $s.connectedPeers
         if ($n.Location) { $line += "  at $($n.Location)" }
+        if ($OutboundOnly -contains $n.Index) { $line += "  outbound-only" }
         if ($disabled.Count -gt 0) { $line += "  disabled: $($disabled -join ', ')" }
         Write-Host $line -ForegroundColor $color
     }

@@ -17,7 +17,7 @@ internal static class TopologyFormatter
             [
                 (n.Address == topology.Source ? "* " : "  ") + n.Rank,
                 n.Address.ToString(),
-                n.State.ToString().ToLowerInvariant(),
+                n.State.ToString().ToLowerInvariant() + (n.OutboundOnly ? " (outbound-only)" : ""),
                 n.Role?.ToDisplayName() ?? "-",
             ];
             return located ? [.. cells, n.Location?.ToString() ?? "?"] : cells;

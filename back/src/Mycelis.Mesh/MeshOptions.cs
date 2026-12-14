@@ -67,4 +67,11 @@ public sealed class NodeEndpointOptions
     public string Host { get; set; } = string.Empty;
 
     public int Port { get; set; }
+
+    /// <summary>
+    /// The node can only open connections (e.g. a PC behind NAT or a firewall): it connects to every other node and
+    /// nobody connects to it; two such nodes are not connected at all. Set it in the node list of every node, the
+    /// node's own entry included: that is where every node, the node itself too, reads it.
+    /// </summary>
+    public bool OutboundOnly { get; set; }
 }

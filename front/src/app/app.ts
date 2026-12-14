@@ -140,6 +140,11 @@ export class App {
     return node.isSelf ? s.active : node.state === 'active';
   }
 
+  /** Two outbound-only nodes (this one and the peer) can not reach each other: no link, by design. */
+  protected noLink(node: NodeStatus, s: MeshStatus): boolean {
+    return !node.isSelf && node.outboundOnly && s.nodes.some((n) => n.isSelf && n.outboundOnly);
+  }
+
   /** How many collections the node is master of, according to its own metadata. */
   protected masterCount(node: NodeStatus): number {
     return node.collections?.filter((c) => c.master === node.address).length ?? 0;
