@@ -14,11 +14,20 @@ internal sealed class TestMesh : IAsyncDisposable
 
     private readonly MeshProduct? product;
 
-    private TestMesh(IReadOnlyList<NodeAddress> addresses, string? storageRoot, MeshProduct? product)
+    // Datacenter/rack per node address, when given.
+    private readonly Dictionary<NodeAddress, NodeLocation> locations = [];
+
+    private TestMesh(IReadOnlyList<NodeAddress> addresses, string? storageRoot, MeshProduct? product, IReadOnlyList<NodeLocation>? locations = null)
     {
         inventory = new StaticNodeInventory(addresses);
         StorageRoot = storageRoot;
         this.product = product;
+        for (var i = 0; i < (locations?.Count ?? 0); i++)
+        {
+            // Ranks follow the address order, so location i goes to the node of rank i.
+            this.locations[inventory.Nodes.Order().ElementAt(i)] = locations![i];
+        }
+
         nodes = [.. inventory.Nodes.Select(CreateNode)];
     }
 
@@ -28,7 +37,23 @@ internal sealed class TestMesh : IAsyncDisposable
     private MeshNode CreateNode(NodeAddress address)
     {
         var storage = StorageRoot is null ? null : new JsonFileMeshStorage(Path.Combine(StorageRoot, address.Port.ToString(System.Globalization.CultureInfo.InvariantCulture)));
-        var node = new MeshNode(address, inventory, Options, storage: storage, product: product);
+        var options = Options;
+        if (locations.TryGetValue(address, out var location))
+        {
+            options = new MeshOptions
+            {
+                ConnectRetryInterval = Options.ConnectRetryInterval,
+                ConnectTimeout = Options.ConnectTimeout,
+                MaxMessageSize = Options.MaxMessageSize,
+                HeartbeatInterval = Options.HeartbeatInterval,
+                MissedHeartbeatsBeforeDisabled = Options.MissedHeartbeatsBeforeDisabled,
+                ForwardTimeout = Options.ForwardTimeout,
+                Datacenter = location.Datacenter,
+                Rack = location.Rack,
+            };
+        }
+
+        var node = new MeshNode(address, inventory, options, storage: storage, product: product);
         var inbox = Channel.CreateUnbounded<MessageReceivedEventArgs>();
         node.MessageReceived += (_, e) => inbox.Writer.TryWrite(e);
         inboxes[node] = inbox;
@@ -73,8 +98,9 @@ internal sealed class TestMesh : IAsyncDisposable
 
     /// <param name="storageRoot">If given, every node saves its state under it (see <see cref="StorageRoot"/>).</param>
     /// <param name="product">If given, plugged into every node.</param>
-    public static TestMesh Create(int count, string? storageRoot = null, MeshProduct? product = null) =>
-        new([.. FreeLoopbackPorts(count).Select(port => new NodeAddress(IPAddress.Loopback, port))], storageRoot, product);
+    /// <param name="locations">If given, the datacenter and rack of the node of each rank.</param>
+    public static TestMesh Create(int count, string? storageRoot = null, MeshProduct? product = null, IReadOnlyList<NodeLocation>? locations = null) =>
+        new([.. FreeLoopbackPorts(count).Select(port => new NodeAddress(IPAddress.Loopback, port))], storageRoot, product, locations);
 
     public void StartAll()
     {

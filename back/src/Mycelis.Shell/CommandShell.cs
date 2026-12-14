@@ -200,11 +200,26 @@ public sealed class CommandShell
         }
         else if (before is not null && topology.Source != before)
         {
-            await output.WriteLineAsync($"note: {before} is inactive or unreachable; now connected to {topology.Source}.");
+            await output.WriteLineAsync(SwitchNote(before, topology.Source, topology));
         }
 
         await output.WriteAsync(TopologyFormatter.Format(topology));
         return true;
+    }
+
+    /// <summary>Why the client now talks to <paramref name="now"/>: <paramref name="before"/> failed, or (with a location) a closer node.</summary>
+    private string SwitchNote(NodeAddress before, NodeAddress now, MeshTopologySnapshot? topology = null)
+    {
+        var wanted = client.Location;
+        if (wanted.IsNone)
+        {
+            return $"note: {before} is inactive or unreachable; now connected to {now}.";
+        }
+
+        NodeLocation? LocationOf(NodeAddress node) => topology?.Nodes.FirstOrDefault(n => n.Address == node)?.Location;
+        return topology is not null && NodeLocation.Closeness(wanted, LocationOf(now)) > NodeLocation.Closeness(wanted, LocationOf(before))
+            ? $"note: now connected to {now}, closer to {wanted} than {before}."
+            : $"note: now connected to {now} (was {before}: inactive, unreachable, or farther from {wanted}).";
     }
 
     private async Task<bool> NodeCommandAsync(string name, NodeCommand command, string[] arguments, CancellationToken cancellationToken)
@@ -272,7 +287,7 @@ public sealed class CommandShell
         var result = await client.ChangeCollectionAsync(new CollectionChange(operation, name, newName), cancellationToken);
         if (before is not null && client.ConnectedNode is { } now && now != before)
         {
-            await output.WriteLineAsync($"note: {before} is inactive or unreachable; now connected to {now}.");
+            await output.WriteLineAsync(SwitchNote(before, now));
         }
 
         var where = $"metadata v{result.MetadataVersion}, controller {result.Controller}";

@@ -19,7 +19,29 @@ public class HeartbeatMessageTests
     {
         var bytes = new HeartbeatMessage(NodeAddress.Parse("10.0.0.1:258"), 1, NodeRole.Controller).Serialize();
 
-        Assert.That(bytes, Is.EqualTo(new byte[] { 4, 10, 0, 0, 1, 0x02, 0x01, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0 }));
+        Assert.That(bytes, Is.EqualTo(new byte[] { 4, 10, 0, 0, 1, 0x02, 0x01, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0 }));
+    }
+
+    [Test]
+    public void Heartbeat_carries_the_location()
+    {
+        var heartbeat = new HeartbeatMessage(NodeAddress.Parse("10.0.0.2:6100"), 3, NodeRole.Slave, null, new NodeLocation("dc", "r1"));
+        var bytes = heartbeat.Serialize();
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(bytes[^7..], Is.EqualTo(new byte[] { 0, 2, (byte)'d', (byte)'c', 2, (byte)'r', (byte)'1' }), "no leader, then datacenter and rack");
+            Assert.That(HeartbeatMessage.TryParse(bytes, out var parsed) ? parsed : null, Is.EqualTo(heartbeat));
+        }
+    }
+
+    [Test]
+    public void A_heartbeat_without_location_is_read_as_none()
+    {
+        byte[] withoutLocation = [4, 10, 0, 0, 1, 0x02, 0x01, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0];
+
+        Assert.That(HeartbeatMessage.TryParse(withoutLocation, out var parsed) ? parsed : null,
+            Is.EqualTo(new HeartbeatMessage(NodeAddress.Parse("10.0.0.1:258"), 1, NodeRole.Controller)));
     }
 
     [Test]
@@ -30,7 +52,7 @@ public class HeartbeatMessageTests
 
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(bytes[^8..], Is.EqualTo(new byte[] { 0, 4, 10, 0, 0, 1, 0x02, 0x01 }), "role, then the leader address");
+            Assert.That(bytes[^10..], Is.EqualTo(new byte[] { 0, 4, 10, 0, 0, 1, 0x02, 0x01, 0, 0 }), "role, the leader address, no location");
             Assert.That(HeartbeatMessage.TryParse(bytes, out var parsed) ? parsed : null, Is.EqualTo(heartbeat));
         }
     }
@@ -61,7 +83,7 @@ public class HeartbeatMessageTests
     public void Heartbeat_with_unknown_role_is_rejected()
     {
         var bytes = new HeartbeatMessage(NodeAddress.Parse("10.0.0.1:6100"), 1, NodeRole.Slave).Serialize();
-        bytes[^2] = 9;
+        bytes[^4] = 9;
 
         Assert.That(HeartbeatMessage.TryParse(bytes, out _), Is.False);
     }

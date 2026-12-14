@@ -11,7 +11,8 @@ public enum NodeState
 }
 
 /// <summary>What a node knows about a peer from its heartbeats; version, role and leader come from the last one.</summary>
-internal readonly record struct PeerHealth(NodeState State, long? MetadataVersion, NodeRole? Role, TimeSpan? SinceLastHeartbeat, NodeAddress? Leader = null);
+/// <param name="Location">From the last heartbeat; kept while disabled (a node does not move).</param>
+internal readonly record struct PeerHealth(NodeState State, long? MetadataVersion, NodeRole? Role, TimeSpan? SinceLastHeartbeat, NodeAddress? Leader = null, NodeLocation? Location = null);
 
 /// <summary>
 /// Tracks the last heartbeat of every peer, with the metadata version and role it reported. A peer becomes <see cref="NodeState.Active"/> when a heartbeat arrives
@@ -32,7 +33,7 @@ internal sealed class HeartbeatMonitor(TimeProvider time, TimeSpan timeout)
     public TimeSpan Timeout => timeout;
 
     /// <summary>Records a heartbeat. Returns <c>true</c> if the peer was disabled and is now active.</summary>
-    public bool OnHeartbeat(NodeAddress peer, long metadataVersion, NodeRole role, NodeAddress? leader = null)
+    public bool OnHeartbeat(NodeAddress peer, long metadataVersion, NodeRole role, NodeAddress? leader = null, NodeLocation? location = null)
     {
         lock (sync)
         {
@@ -45,6 +46,7 @@ internal sealed class HeartbeatMonitor(TimeProvider time, TimeSpan timeout)
             entry.MetadataVersion = entry.ExactNext ? metadataVersion : Math.Max(entry.MetadataVersion, metadataVersion);
             entry.ExactNext = false;
             entry.Role = role;
+            entry.Location = location;
             entry.Leader = leader;
             var activated = entry.State == NodeState.Disabled;
             entry.State = NodeState.Active;
@@ -121,7 +123,7 @@ internal sealed class HeartbeatMonitor(TimeProvider time, TimeSpan timeout)
         lock (sync)
         {
             return peers.TryGetValue(peer, out var entry)
-                ? new PeerHealth(entry.State, entry.MetadataVersion, entry.Role, time.GetElapsedTime(entry.LastHeartbeat), entry.Leader)
+                ? new PeerHealth(entry.State, entry.MetadataVersion, entry.Role, time.GetElapsedTime(entry.LastHeartbeat), entry.Leader, entry.Location)
                 : new PeerHealth(NodeState.Disabled, null, null, null);
         }
     }
@@ -139,6 +141,8 @@ internal sealed class HeartbeatMonitor(TimeProvider time, TimeSpan timeout)
         public bool ExactNext { get; set; } = true;
 
         public NodeRole Role { get; set; }
+
+        public NodeLocation? Location { get; set; }
 
         public NodeAddress? Leader { get; set; }
 

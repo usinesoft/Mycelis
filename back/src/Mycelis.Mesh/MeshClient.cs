@@ -27,6 +27,15 @@ public sealed class MeshClientOptions
     /// <see cref="TimeSpan.Zero"/> turns the watchdog off (down nodes are then retried only by requests).
     /// </summary>
     public TimeSpan HealthCheckInterval { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// The client's datacenter (optional). The client prefers a node in the same datacenter, then (see <see cref="Rack"/>)
+    /// in the same rack, and moves to such a node as soon as it learns of one that is active.
+    /// </summary>
+    public string? Datacenter { get; set; }
+
+    /// <summary>The client's rack (optional): after the datacenter, the client prefers a node in this rack.</summary>
+    public string? Rack { get; set; }
 }
 
 /// <summary>Raised when no node can be reached, or a request fails on every attempt.</summary>
@@ -37,6 +46,9 @@ public interface IMeshClient
 {
     /// <summary>Nodes the client may connect to, in order of preference.</summary>
     IReadOnlyList<NodeAddress> Nodes { get; }
+
+    /// <summary>Where the client would like its node to run (<see cref="MeshClientOptions.Datacenter"/>, <see cref="MeshClientOptions.Rack"/>).</summary>
+    NodeLocation Location => NodeLocation.None;
 
     /// <summary>
     /// The node that answers the client's mesh requests (topology, metadata, collection changes, node commands) and
@@ -153,6 +165,11 @@ public interface IMeshClient
 /// put or delete makes one more version; an add or remove reports AlreadyExists or NotFound).</item>
 /// <item><b>Watchdog.</b> Every <see cref="MeshClientOptions.HealthCheckInterval"/> it reconnects down nodes and
 /// refreshes what the client knows of the others.</item>
+/// <item><b>Affinity.</b> With a <see cref="Location"/> (datacenter, rack), the closest active node comes first
+/// (<see cref="NodeLocation.Closeness"/>; the locations come from topologies): the client reads a topology when it
+/// connects (or before its first request) and moves its <see cref="ConnectedNode"/> to a closer node then, and at every
+/// watchdog round, so it also comes back to a closer node that returns. Requests to a collection's master still go
+/// to that master, wherever it is.</item>
 /// </list>
 /// </summary>
 public sealed class MeshClient : IMeshClient, IAsyncDisposable
@@ -170,6 +187,12 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
     private int watchdogStarted;
     private int disposed;
 
+    // What the topologies told of each node: where it runs, and its state in the view of an active node.
+    private readonly ConcurrentDictionary<NodeAddress, (NodeLocation? Location, NodeState? State)> seen = new();
+
+    // 0: no topology read yet (with a location the client reads one before its first request), 1: read or reading.
+    private int located;
+
     public MeshClient(IEnumerable<NodeAddress> nodes, MeshClientOptions? options = null, ILogger<MeshClient>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(nodes);
@@ -182,10 +205,13 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
         this.options = options ?? new MeshClientOptions();
         ArgumentOutOfRangeException.ThrowIfLessThan(this.options.PoolSize, 1, nameof(options));
         this.logger = logger ?? NullLogger<MeshClient>.Instance;
+        Location = new NodeLocation(this.options.Datacenter, this.options.Rack);
         known = this.nodes;
     }
 
     public IReadOnlyList<NodeAddress> Nodes => nodes;
+
+    public NodeLocation Location { get; }
 
     public NodeAddress? ConnectedNode => home;
 
@@ -213,7 +239,9 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
                 pool.Return(await pool.GetAsync(cancellationToken).ConfigureAwait(false));
                 home = node;
                 logger.LogInformation("Connected to {Node}", node);
-                return node;
+                await LocateAsync(cancellationToken).ConfigureAwait(false);
+                await MoveCloserAsync(cancellationToken).ConfigureAwait(false);
+                return home ?? node;
             }
             catch (NodeUnavailableException ex)
             {
@@ -230,11 +258,13 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
         if (topology.SourceIsActive)
         {
             home = node;
+            await MoveCloserAsync(cancellationToken).ConfigureAwait(false);
             return topology;
         }
 
-        // The node is inactive: its view is stale and it sees no controller. Move to the first active node.
-        foreach (var candidate in KnownNodes.Where(n => n != node && PoolFor(n).IsActive != false))
+        // The node is inactive: its view is stale and it sees no controller. Move to the first active node (the
+        // closest first, with a location).
+        foreach (var candidate in HomeOrder().Where(n => n != node && PoolFor(n).IsActive != false))
         {
             try
             {
@@ -474,6 +504,8 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
     private async Task<(NodeAddress Node, byte[] Response)> SendHomeAsync(
         MessageKind request, ReadOnlyMemory<byte> body, MessageKind expected, CancellationToken cancellationToken)
     {
+        // With a location, learn where the nodes are before the first request, so it goes to the closest one.
+        await LocateAsync(cancellationToken).ConfigureAwait(false);
         var (node, response) = await SendAsync(HomeOrder(), request, body, expected, cancellationToken).ConfigureAwait(false);
         home = node;
         return (node, response);
@@ -556,11 +588,85 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
         return null;
     }
 
-    /// <summary>The home node first, then every known node; nodes known to be inactive last.</summary>
+    /// <summary>
+    /// The closest nodes first (when the client has a <see cref="Location"/>), the home node first among equals, then
+    /// every known node; nodes known to be inactive or disabled last.
+    /// </summary>
     private NodeAddress[] HomeOrder()
     {
         IEnumerable<NodeAddress> order = home is { } current ? [current, .. KnownNodes] : KnownNodes;
-        return [.. order.Distinct().OrderBy(n => pools.GetValueOrDefault(n)?.IsActive == false ? 1 : 0)];
+        return [.. order.Distinct().OrderBy(n => IsUnusable(n) ? 1 : 0).ThenByDescending(Closeness)];
+    }
+
+    private bool IsUnusable(NodeAddress node) =>
+        pools.GetValueOrDefault(node)?.IsActive == false || (seen.TryGetValue(node, out var view) && view.State == NodeState.Disabled);
+
+    /// <summary>How close <paramref name="node"/> is to the client's <see cref="Location"/> (0 when unknown).</summary>
+    private int Closeness(NodeAddress node) =>
+        NodeLocation.Closeness(Location, seen.TryGetValue(node, out var view) ? view.Location : null);
+
+    /// <summary>
+    /// With a <see cref="Location"/> and no topology read yet: reads one, to learn where the nodes are. A failure is
+    /// ignored (the next request tries again).
+    /// </summary>
+    private async Task LocateAsync(CancellationToken cancellationToken)
+    {
+        if (Location.IsNone || Interlocked.Exchange(ref located, 1) == 1)
+        {
+            return;
+        }
+
+        try
+        {
+            await ReadTopologyAsync(HomeOrder(), cancellationToken).ConfigureAwait(false);
+        }
+        catch (MeshClientException ex)
+        {
+            Volatile.Write(ref located, 0);
+            logger.LogDebug("Could not read the topology to locate the nodes: {Reason}", ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// With a <see cref="Location"/>: makes the closest usable node the home node when it is closer than the current
+    /// one (or the current one is unusable), if it can be reached.
+    /// </summary>
+    private async Task MoveCloserAsync(CancellationToken cancellationToken)
+    {
+        if (Location.IsNone || home is not { } current)
+        {
+            return;
+        }
+
+        foreach (var candidate in HomeOrder().TakeWhile(n => n != current))
+        {
+            if (IsUnusable(candidate) || (!IsUnusable(current) && Closeness(candidate) <= Closeness(current)))
+            {
+                continue;
+            }
+
+            var pool = PoolFor(candidate);
+            if (pool.IsDown && !await pool.TryRecoverAsync(force: false, cancellationToken).ConfigureAwait(false))
+            {
+                continue;
+            }
+
+            try
+            {
+                pool.Return(await pool.GetAsync(cancellationToken).ConfigureAwait(false));
+            }
+            catch (NodeUnavailableException)
+            {
+                continue;
+            }
+
+            if (Interlocked.CompareExchange(ref home, candidate, current) == current)
+            {
+                logger.LogInformation("Moved from {Previous} to {Node}, closer to {Location}", current, candidate, Location);
+            }
+
+            return;
+        }
     }
 
     private NodeConnectionPool PoolFor(NodeAddress node) => pools.GetOrAdd(node, n => new NodeConnectionPool(n, options));
@@ -570,6 +676,16 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
     {
         PoolFor(topology.Source).IsActive = topology.SourceIsActive;
         AddKnown(topology.Nodes.Select(n => n.Address));
+        foreach (var node in topology.Nodes)
+        {
+            // Only an active node's view of the states is current; locations do not change.
+            seen.AddOrUpdate(
+                node.Address,
+                (node.Location, topology.SourceIsActive ? node.State : null),
+                (_, old) => (node.Location ?? old.Location, topology.SourceIsActive ? node.State : old.State));
+        }
+
+        Volatile.Write(ref located, 1);
     }
 
     private void AddKnown(IEnumerable<NodeAddress> learned)
@@ -601,6 +717,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
                 await Task.WhenAll(pools.Values.Select(pool => CheckAsync(pool, cancellationToken))).ConfigureAwait(false);
+                await MoveCloserAsync(cancellationToken).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)

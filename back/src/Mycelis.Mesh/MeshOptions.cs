@@ -11,6 +11,15 @@ public sealed class MeshOptions
     /// <summary>TCP port this node listens on.</summary>
     public int Port { get; set; } = 6100;
 
+    /// <summary>
+    /// The datacenter this node runs in (optional). Sent to the peers in heartbeats and to clients in the topology:
+    /// a client that gives its own (<see cref="MeshClientOptions.Datacenter"/>) moves to a node in the same one.
+    /// </summary>
+    public string? Datacenter { get; set; }
+
+    /// <summary>The rack this node runs in (optional): after the datacenter, a client prefers a node in its own rack.</summary>
+    public string? Rack { get; set; }
+
     /// <summary>All nodes of the mesh (this node may be included or not).</summary>
     public List<NodeEndpointOptions> Nodes { get; set; } = [];
 

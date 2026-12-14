@@ -40,10 +40,23 @@ public sealed class MycelisConfigurationOptions
     /// <summary>Called with the reason every time a load or reload fails (also when the cache is used instead). Runs on the loading thread.</summary>
     public Action<Exception>? OnLoadError { get; set; }
 
+    /// <summary>
+    /// Where the application runs (optional): the provider's client moves to an active node of the same datacenter,
+    /// then rack (<see cref="MeshClientOptions.Datacenter"/>). Ignored when <see cref="Client"/> or <see cref="ClientOptions"/> is given.
+    /// </summary>
+    public string? Datacenter { get; set; }
+
+    /// <summary>The application's rack (optional); see <see cref="Datacenter"/>.</summary>
+    public string? Rack { get; set; }
+
     /// <summary>A client to use instead of one created from <see cref="Endpoints"/>; not disposed by the provider.</summary>
     public IMeshClient? Client { get; set; }
 
-    /// <summary>Options of the client created from <see cref="Endpoints"/>. Default: one connection per node, no watchdog.</summary>
+    /// <summary>
+    /// Options of the client created from <see cref="Endpoints"/>. Default: one connection per node, no watchdog, or
+    /// with a <see cref="Datacenter"/> or <see cref="Rack"/> a check every 10 s, so the client comes back to a closer
+    /// node that returns.
+    /// </summary>
     public MeshClientOptions? ClientOptions { get; set; }
 
     /// <summary>Clock of the reload timer.</summary>
@@ -52,7 +65,8 @@ public sealed class MycelisConfigurationOptions
     /// <summary>
     /// Reads the options from a configuration section (e.g. <c>Mycelis</c> in appsettings.json): <c>Endpoints</c> and
     /// <c>Collections</c> as arrays or comma-separated strings, <c>Optional</c>, <c>LoadTimeout</c>,
-    /// <c>ReloadInterval</c> (TimeSpan text such as <c>00:00:30</c>) and <c>CacheFile</c>. Missing values keep their defaults.
+    /// <c>ReloadInterval</c> (TimeSpan text such as <c>00:00:30</c>), <c>CacheFile</c>, <c>Datacenter</c> and <c>Rack</c>.
+    /// Missing values keep their defaults.
     /// </summary>
     /// <exception cref="FormatException">A value can not be parsed.</exception>
     public MycelisConfigurationOptions Bind(IConfiguration section)
@@ -68,6 +82,8 @@ public sealed class MycelisConfigurationOptions
         LoadTimeout = ReadTimeSpan(section, "LoadTimeout") ?? LoadTimeout;
         ReloadInterval = ReadTimeSpan(section, "ReloadInterval") ?? ReloadInterval;
         CacheFile = section["CacheFile"] ?? CacheFile;
+        Datacenter = section["Datacenter"] ?? Datacenter;
+        Rack = section["Rack"] ?? Rack;
         return this;
     }
 

@@ -6,14 +6,16 @@ namespace Mycelis.Mesh;
 
 /// <summary>One node of a <see cref="MeshTopologySnapshot"/>.</summary>
 /// <param name="Role">Last role reported by the node; null when unknown (never heard from, or disabled).</param>
-public sealed record TopologyNode(NodeAddress Address, int Rank, NodeState State, NodeRole? Role);
+/// <param name="Location">Where the node runs, as it last reported; null when not heard from yet (or not given).</param>
+public sealed record TopologyNode(NodeAddress Address, int Rank, NodeState State, NodeRole? Role, NodeLocation? Location = null);
 
 /// <summary>
 /// The mesh topology as seen by one node (<paramref name="Source"/>): every known node in rank order, with its
 /// state and role. This is what a <see cref="MeshClient"/> reads.
 /// <para>
 /// Binary layout (little-endian): source address, metadata version (int64), node count (uint16), then per node in
-/// rank order: address, state (1 byte), role (1 byte, 0xFF when unknown). Addresses use the heartbeat encoding.
+/// rank order: address, state (1 byte), role (1 byte, 0xFF when unknown), location (as in the heartbeat). Addresses
+/// use the heartbeat encoding.
 /// </para>
 /// </summary>
 public sealed record MeshTopologySnapshot(NodeAddress Source, long MetadataVersion, IReadOnlyList<TopologyNode> Nodes)
@@ -46,6 +48,8 @@ public sealed record MeshTopologySnapshot(NodeAddress Source, long MetadataVersi
             span[0] = (byte)node.State;
             span[1] = node.Role is { } role ? (byte)role : UnknownRole;
             writer.Advance(2);
+            var location = node.Location ?? NodeLocation.None;
+            writer.Advance(location.Write(writer.GetSpan(location.Size)));
         }
 
         return writer.WrittenSpan.ToArray();
@@ -78,8 +82,13 @@ public sealed record MeshTopologySnapshot(NodeAddress Source, long MetadataVersi
                 return false;
             }
 
-            nodes.Add(new TopologyNode(address, rank, state, role));
             data = data[2..];
+            if (!NodeLocation.TryRead(ref data, out var location))
+            {
+                return false;
+            }
+
+            nodes.Add(new TopologyNode(address, rank, state, role, location.IsNone ? null : location));
         }
 
         if (!data.IsEmpty)

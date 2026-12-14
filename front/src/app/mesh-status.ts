@@ -48,6 +48,9 @@ export interface NodeStatus {
   /** The collections of the node's own metadata, read from it; null if it did not answer. */
   collections: Collection[] | null;
   role: NodeRole | null;
+  /** Where the node runs (its Mesh:Datacenter / Mesh:Rack); null when not set or not heard from. */
+  datacenter: string | null;
+  rack: string | null;
   millisecondsSinceLastHeartbeat: number | null;
   messagesSent: number;
   messagesReceived: number;

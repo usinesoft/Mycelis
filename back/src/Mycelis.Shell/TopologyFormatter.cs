@@ -8,13 +8,19 @@ internal static class TopologyFormatter
 {
     public static string Format(MeshTopologySnapshot topology)
     {
-        string[] header = ["Rank", "Address", "State", "Role"];
-        var rows = topology.Nodes.Select(n => new[]
+        // The location column only when some node has one (datacenter/rack).
+        var located = topology.Nodes.Any(n => n.Location is { IsNone: false });
+        string[] header = located ? ["Rank", "Address", "State", "Role", "Location"] : ["Rank", "Address", "State", "Role"];
+        var rows = topology.Nodes.Select(n =>
         {
-            (n.Address == topology.Source ? "* " : "  ") + n.Rank,
-            n.Address.ToString(),
-            n.State.ToString().ToLowerInvariant(),
-            n.Role?.ToDisplayName() ?? "-",
+            string[] cells =
+            [
+                (n.Address == topology.Source ? "* " : "  ") + n.Rank,
+                n.Address.ToString(),
+                n.State.ToString().ToLowerInvariant(),
+                n.Role?.ToDisplayName() ?? "-",
+            ];
+            return located ? [.. cells, n.Location?.ToString() ?? "?"] : cells;
         }).ToList();
 
         var widths = Enumerable.Range(0, header.Length)

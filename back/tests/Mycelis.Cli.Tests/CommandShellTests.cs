@@ -235,6 +235,29 @@ public class CommandShellTests
     }
 
     [Test]
+    public async Task Mesh_shows_locations_and_notes_a_move_to_a_closer_node()
+    {
+        var located = new MeshTopologySnapshot(Node1, 0,
+        [
+            new TopologyNode(Node0, 0, NodeState.Active, NodeRole.Controller, new NodeLocation("dc1", "r1")),
+            new TopologyNode(Node1, 1, NodeState.Active, NodeRole.Slave, new NodeLocation("dc2", null)),
+            new TopologyNode(Node2, 2, NodeState.Disabled, null),
+        ]);
+        var (shell, output) = CreateShell(new FakeClient { ConnectedNode = Node0, Topology = located, Location = new NodeLocation("dc2", "r1") });
+
+        await shell.ExecuteAsync("mesh", CancellationToken.None);
+        var lines = output.ToString().Split(Environment.NewLine);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(lines[0], Is.EqualTo("note: now connected to 127.0.0.1:6101, closer to dc2/r1 than 127.0.0.1:6100."));
+            Assert.That(lines, Has.Some.EqualTo("Rank  Address         State     Role        Location"));
+            Assert.That(lines, Has.Some.EqualTo("   0  127.0.0.1:6100  active    controller  dc1/r1"));
+            Assert.That(lines, Has.Some.EqualTo("   2  127.0.0.1:6102  disabled  -           ?"));
+        }
+    }
+
+    [Test]
     public async Task Mesh_warns_when_only_an_inactive_node_answers()
     {
         var inactive = new MeshTopologySnapshot(Node0, 0, [new TopologyNode(Node0, 0, NodeState.Disabled, NodeRole.HomeAlone)]);
@@ -578,6 +601,8 @@ public class CommandShellTests
         public IReadOnlyList<NodeAddress> Nodes => [Node0];
 
         public NodeAddress? ConnectedNode { get; set; }
+
+        public NodeLocation Location { get; init; } = NodeLocation.None;
 
         public Task<NodeAddress> ConnectAsync(CancellationToken cancellationToken = default) => Task.FromResult(Node0);
 

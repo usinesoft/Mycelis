@@ -147,6 +147,9 @@
                       {{ node.isConnected ? node.direction : 'not connected' }}
                     }
                   </span>
+                  @if (node.datacenter || node.rack) {
+                    <span class="muted location">· {{ node.datacenter ?? '-' }}/{{ node.rack ?? '-' }}</span>
+                  }
                 </span>
               </div>
               @if (node.role && isUp(node, s)) {

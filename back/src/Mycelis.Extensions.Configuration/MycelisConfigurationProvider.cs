@@ -243,7 +243,14 @@ public sealed class MycelisConfigurationProvider : ConfigurationProvider, IDispo
                 nodes.Add(await NodeAddressResolver.ResolveAsync(endpoint, cancellationToken).ConfigureAwait(false));
             }
 
-            ownedClient = new MeshClient(nodes, options.ClientOptions ?? new MeshClientOptions { PoolSize = 1, HealthCheckInterval = TimeSpan.Zero });
+            var located = !string.IsNullOrWhiteSpace(options.Datacenter) || !string.IsNullOrWhiteSpace(options.Rack);
+            ownedClient = new MeshClient(nodes, options.ClientOptions ?? new MeshClientOptions
+            {
+                PoolSize = 1,
+                HealthCheckInterval = located ? TimeSpan.FromSeconds(10) : TimeSpan.Zero,
+                Datacenter = options.Datacenter,
+                Rack = options.Rack,
+            });
         }
 
         return ownedClient;

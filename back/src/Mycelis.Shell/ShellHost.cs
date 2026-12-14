@@ -18,17 +18,31 @@ public static class ShellHost
             Console.WriteLine($"""
                 Interactive client for a Mycelis mesh.
 
-                Usage: {programName} <host:port> [<host:port>...]
+                Usage: {programName} [--datacenter=<name>] [--rack=<name>] <host:port> [<host:port>...]
 
                 Connects to the first available node (mesh TCP port, e.g. localhost:6100) and reads commands
                 from the console, or from standard input when it is redirected. Type 'help' for the commands.
+                With --datacenter (and --rack) it moves to an active node in the same datacenter (and rack).
                 """);
             return args.Length == 0 ? 1 : 0;
         }
 
+        var clientOptions = new MeshClientOptions();
         List<NodeAddress> nodes = [];
         foreach (var endpoint in args)
         {
+            if (endpoint.StartsWith("--datacenter=", StringComparison.OrdinalIgnoreCase))
+            {
+                clientOptions.Datacenter = endpoint["--datacenter=".Length..];
+                continue;
+            }
+
+            if (endpoint.StartsWith("--rack=", StringComparison.OrdinalIgnoreCase))
+            {
+                clientOptions.Rack = endpoint["--rack=".Length..];
+                continue;
+            }
+
             try
             {
                 nodes.Add(await NodeAddressResolver.ResolveAsync(endpoint).ConfigureAwait(false));
@@ -40,13 +54,30 @@ public static class ShellHost
             }
         }
 
-        await using var client = new MeshClient(nodes);
+        if (nodes.Count == 0)
+        {
+            await Console.Error.WriteLineAsync("At least one node (host:port) is required.").ConfigureAwait(false);
+            return 1;
+        }
+
+        MeshClient client;
+        try
+        {
+            client = new MeshClient(nodes, clientOptions);
+        }
+        catch (ArgumentException ex)
+        {
+            await Console.Error.WriteLineAsync(ex.Message).ConfigureAwait(false);
+            return 1;
+        }
+
+        await using var _ = client;
         var interactive = !Console.IsInputRedirected;
 
         try
         {
             var connected = await client.ConnectAsync().ConfigureAwait(false);
-            Console.WriteLine($"Connected to {connected}.");
+            Console.WriteLine(client.Location.IsNone ? $"Connected to {connected}." : $"Connected to {connected} (client location {client.Location}).");
         }
         catch (MeshClientException ex)
         {

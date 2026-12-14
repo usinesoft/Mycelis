@@ -1,14 +1,21 @@
 <#
 .SYNOPSIS
-    Runs a three-node Mycelis mesh on localhost and shows its live status.
+    Runs a Mycelis mesh of N nodes (default 3) on localhost and shows its live status.
 
 .DESCRIPTION
-    Builds the backend (and the dashboard, unless -SkipFrontend), then starts three nodes:
+    Builds the backend (and the dashboard, unless -SkipFrontend), then starts -Nodes nodes (default 3), node i on
+    mesh port 6100 + i and HTTP port 5100 + i:
 
         node   mesh (TCP)        dashboard / API
         0      127.0.0.1:6100    http://localhost:5100
         1      127.0.0.1:6101    http://localhost:5101
-        2      127.0.0.1:6102    http://localhost:5102
+        ...
+
+    A controller needs a majority (N/2 + 1): a single node stays HomeAlone, 2 nodes need both, 3 tolerate 1 down,
+    5 tolerate 2. Restarting with another count is fine: collections whose master is not started move to others.
+
+    -Locations gives the nodes a datacenter and rack, as "datacenter/rack" (either part may be empty), node i taking
+    entry i modulo their count. A client started with --datacenter=<name> [--rack=<name>] moves to the closest node.
 
     Each node saves its metadata and data under .mesh-data/ (kept between runs; -Fresh deletes it first).
     With -Config the nodes run the configuration store (mycelis-config-server, data in .mesh-data-config/);
@@ -20,9 +27,18 @@
     ./scripts/run-mesh.ps1
 .EXAMPLE
     ./scripts/run-mesh.ps1 -NoBuild -Open
+.EXAMPLE
+    ./scripts/run-mesh.ps1 -Nodes 5 -Config
+.EXAMPLE
+    ./scripts/run-mesh.ps1 -Nodes 4 -Locations dc1/r1, dc1/r2, dc2/r1, dc2/r2
 #>
 [CmdletBinding()]
 param(
+    # Number of nodes, 1 to 100 (mesh ports 6100.., HTTP ports 5100..).
+    [ValidateRange(1, 100)]
+    [int]$Nodes = 3,
+    # Datacenter/rack of the nodes, e.g. dc1/r1, dc2/r1; node i takes entry i modulo the count.
+    [string[]]$Locations = @(),
     # Use the existing Debug build instead of building first.
     [switch]$NoBuild,
     # Build the backend only (no npm). The dashboard is served only if it was built before.
@@ -48,18 +64,19 @@ if ($Config) {
 $logDir   = Join-Path $repoRoot '.mesh-logs'
 $dataDir  = Join-Path $repoRoot $(if ($Config) { '.mesh-data-config' } else { '.mesh-data' })
 
-$nodes = 0..2 | ForEach-Object {
+$meshNodes = @(0..($Nodes - 1) | ForEach-Object {
     [pscustomobject]@{
         Index    = $_
         MeshPort = 6100 + $_
         Url      = "http://localhost:$(5100 + $_)"
         Log      = Join-Path $logDir "node$_.log"
+        Location = if ($Locations.Count -gt 0) { $Locations[$_ % $Locations.Count] } else { $null }
         Process  = $null
     }
-}
+})
 
 # Every node gets the full node list explicitly, so the mesh does not depend on appsettings.json.
-$inventoryArgs = foreach ($n in $nodes) {
+$inventoryArgs = foreach ($n in $meshNodes) {
     "--Mesh:Nodes:$($n.Index):Host=localhost"
     "--Mesh:Nodes:$($n.Index):Port=$($n.MeshPort)"
 }
@@ -74,7 +91,7 @@ if (-not $NoBuild) {
 
 if (-not (Test-Path $exe)) { throw "Executable not found: $exe. Run without -NoBuild." }
 
-$busy = foreach ($n in $nodes) {
+$busy = foreach ($n in $meshNodes) {
     foreach ($port in @($n.MeshPort, (5100 + $n.Index))) {
         if (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) { $port }
     }
@@ -86,10 +103,10 @@ if ($Fresh -and (Test-Path $dataDir)) { Remove-Item -Recurse -Force $dataDir }
 
 function Show-Status {
     Clear-Host
-    Write-Host 'Mycelis local mesh - Ctrl+C to stop' -ForegroundColor Cyan
+    Write-Host "Mycelis local mesh, $($meshNodes.Count) node(s) - Ctrl+C to stop" -ForegroundColor Cyan
     Write-Host "Logs: $logDir`n"
 
-    foreach ($n in $nodes) {
+    foreach ($n in $meshNodes) {
         if ($n.Process.HasExited) {
             Write-Host ("node {0}  {1}  EXITED (code {2})" -f $n.Index, $n.Url, $n.Process.ExitCode) -ForegroundColor Red
             continue
@@ -109,23 +126,29 @@ function Show-Status {
         if (-not $controller) { $controller = 'none' }
         $line = "node {0}  {1}  {2}  rank {3}  {4,-10}  controller {5}  metadata v{6}  active {7}/{8}  connected {9}/{8}" -f `
             $n.Index, $n.Url, $s.self, $s.rank, $s.role, $controller, $s.metadataVersion, $s.activePeers, ($s.nodeCount - 1), $s.connectedPeers
+        if ($n.Location) { $line += "  at $($n.Location)" }
         if ($disabled.Count -gt 0) { $line += "  disabled: $($disabled -join ', ')" }
         Write-Host $line -ForegroundColor $color
     }
 }
 
 try {
-    foreach ($n in $nodes) {
+    foreach ($n in $meshNodes) {
         $nodeArgs = @("--Urls=$($n.Url)", '--Mesh:Host=localhost', "--Mesh:Port=$($n.MeshPort)", "--Mesh:DataDirectory=`"$dataDir`"") + $inventoryArgs
+        if ($n.Location) {
+            $datacenter, $rack = $n.Location -split '/', 2
+            if ($datacenter) { $nodeArgs += "--Mesh:Datacenter=$datacenter" }
+            if ($rack) { $nodeArgs += "--Mesh:Rack=$rack" }
+        }
         $n.Process = Start-Process -FilePath $exe -ArgumentList $nodeArgs -WorkingDirectory (Split-Path $exe) `
             -RedirectStandardOutput $n.Log -RedirectStandardError "$($n.Log).err" -WindowStyle Hidden -PassThru
     }
 
-    if ($Open) { Start-Process $nodes[0].Url }
+    if ($Open) { Start-Process $meshNodes[0].Url }
 
     while ($true) {
         Show-Status
-        if (@($nodes | Where-Object { $_.Process.HasExited }).Count -eq $nodes.Count) {
+        if (@($meshNodes | Where-Object { $_.Process.HasExited }).Count -eq $meshNodes.Count) {
             Write-Host "`nAll nodes exited. See the logs." -ForegroundColor Red
             break
         }
@@ -133,7 +156,7 @@ try {
     }
 }
 finally {
-    foreach ($n in $nodes) {
+    foreach ($n in $meshNodes) {
         if ($n.Process -and -not $n.Process.HasExited) {
             Stop-Process -Id $n.Process.Id -Force -ErrorAction SilentlyContinue
         }

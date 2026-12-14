@@ -96,6 +96,7 @@ public sealed partial class MeshNode : IAsyncDisposable
         this.storeFactory = storeFactory ?? (_ => new MemoryCollectionStore());
         this.storage = storage;
         this.product = product;
+        Location = new NodeLocation(options.Datacenter, options.Rack);
         health = new HeartbeatMonitor(this.timeProvider, options.HeartbeatInterval * options.MissedHeartbeatsBeforeDisabled);
         topology = new MeshTopology(self, inventory.Nodes);
     }
@@ -116,6 +117,9 @@ public sealed partial class MeshNode : IAsyncDisposable
     public event EventHandler<NodeStateChangedEventArgs>? NodeStateChanged;
 
     public NodeAddress Self { get; }
+
+    /// <summary>Where this node runs (<see cref="MeshOptions.Datacenter"/>, <see cref="MeshOptions.Rack"/>), sent in its heartbeats.</summary>
+    public NodeLocation Location { get; }
 
     /// <summary>
     /// Metadata shared by all nodes; its version travels in every heartbeat. Only the controller changes it; the other
@@ -694,7 +698,8 @@ public sealed partial class MeshNode : IAsyncDisposable
             n.Address,
             n.Rank,
             n.State,
-            n.Role));
+            n.Role,
+            n.Location));
         return new MeshTopologySnapshot(Self, Metadata.Version, [.. nodes]);
     }
 
@@ -713,7 +718,7 @@ public sealed partial class MeshNode : IAsyncDisposable
             open.TryGetValue(node, out var connection);
             counters.TryGetValue(node, out var c);
             var isSelf = node == Self;
-            var peerHealth = isSelf ? new PeerHealth(SelfState, Metadata.Version, Role, null) : health.Get(node);
+            var peerHealth = isSelf ? new PeerHealth(SelfState, Metadata.Version, Role, null, Location: Location) : health.Get(node);
             if (!isSelf && peerHealth.State == NodeState.Disabled)
             {
                 // The last role heard from a disabled node is stale: do not report it.
@@ -735,7 +740,8 @@ public sealed partial class MeshNode : IAsyncDisposable
                 c?.BytesSent ?? 0,
                 c?.BytesReceived ?? 0,
                 c?.HeartbeatsSent ?? 0,
-                c?.HeartbeatsReceived ?? 0);
+                c?.HeartbeatsReceived ?? 0,
+                peerHealth.Location);
         })];
     }
 
@@ -1167,7 +1173,7 @@ public sealed partial class MeshNode : IAsyncDisposable
 
         connection.Counters.OnHeartbeatReceived();
         RequestMetadataIfNewer(connection, heartbeat.MetadataVersion);
-        if (health.OnHeartbeat(connection.Remote, heartbeat.MetadataVersion, heartbeat.Role, heartbeat.Leader))
+        if (health.OnHeartbeat(connection.Remote, heartbeat.MetadataVersion, heartbeat.Role, heartbeat.Leader, heartbeat.Location))
         {
             logger.LogInformation("Node {Remote} is active (metadata version {Version})", connection.Remote, heartbeat.MetadataVersion);
             Raise(NodeStateChanged, new NodeStateChangedEventArgs(connection.Remote, NodeState.Active));
@@ -1380,7 +1386,7 @@ public sealed partial class MeshNode : IAsyncDisposable
 
         try
         {
-            var heartbeat = new HeartbeatMessage(Self, Metadata.Version, Role, Volatile.Read(ref leader)).Serialize();
+            var heartbeat = new HeartbeatMessage(Self, Metadata.Version, Role, Volatile.Read(ref leader), Location).Serialize();
             await connection.SendAsync(MessageKind.Heartbeat, heartbeat, lifetime.Token).ConfigureAwait(false);
             connection.Counters.OnHeartbeatSent();
         }

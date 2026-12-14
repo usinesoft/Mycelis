@@ -20,9 +20,9 @@ const sample: MeshStatus = {
   messagesSent: 5,
   messagesReceived: 7,
   nodes: [
-    { address: '127.0.0.1:6100', rank: 0, isSelf: false, isConnected: true, direction: 'incoming', state: 'active', metadataVersion: 0, collections: [], role: 'controller', millisecondsSinceLastHeartbeat: 400, messagesSent: 5, messagesReceived: 7, bytesSent: 50, bytesReceived: 70, heartbeatsSent: 12, heartbeatsReceived: 12 },
-    { address: '127.0.0.1:6101', rank: 1, isSelf: true, isConnected: false, direction: 'none', state: 'active', metadataVersion: 0, collections: [], role: 'slave', millisecondsSinceLastHeartbeat: null, messagesSent: 0, messagesReceived: 0, bytesSent: 0, bytesReceived: 0, heartbeatsSent: 0, heartbeatsReceived: 0 },
-    { address: '127.0.0.1:6102', rank: 2, isSelf: false, isConnected: true, direction: 'outgoing', state: 'disabled', metadataVersion: 0, collections: null, role: 'candidate', millisecondsSinceLastHeartbeat: 3500, messagesSent: 0, messagesReceived: 0, bytesSent: 0, bytesReceived: 0, heartbeatsSent: 9, heartbeatsReceived: 9 },
+    { address: '127.0.0.1:6100', rank: 0, isSelf: false, isConnected: true, direction: 'incoming', state: 'active', metadataVersion: 0, collections: [], role: 'controller', datacenter: 'dc1', rack: 'r1', millisecondsSinceLastHeartbeat: 400, messagesSent: 5, messagesReceived: 7, bytesSent: 50, bytesReceived: 70, heartbeatsSent: 12, heartbeatsReceived: 12 },
+    { address: '127.0.0.1:6101', rank: 1, isSelf: true, isConnected: false, direction: 'none', state: 'active', metadataVersion: 0, collections: [], role: 'slave', datacenter: null, rack: null, millisecondsSinceLastHeartbeat: null, messagesSent: 0, messagesReceived: 0, bytesSent: 0, bytesReceived: 0, heartbeatsSent: 0, heartbeatsReceived: 0 },
+    { address: '127.0.0.1:6102', rank: 2, isSelf: false, isConnected: true, direction: 'outgoing', state: 'disabled', metadataVersion: 0, collections: null, role: 'candidate', datacenter: null, rack: null, millisecondsSinceLastHeartbeat: 3500, messagesSent: 0, messagesReceived: 0, bytesSent: 0, bytesReceived: 0, heartbeatsSent: 9, heartbeatsReceived: 9 },
   ],
 };
 
@@ -68,6 +68,8 @@ describe('App', () => {
     expect(cards[0].querySelector('.role-controller')).toBeTruthy();
     expect(page.textContent).toContain('Clients');
     expect(cards[2].querySelector('.badge.role-candidate')).toBeNull(); // a disabled node's last role is not shown
+    expect(cards[0].querySelector('.location')?.textContent).toContain('dc1/r1');
+    expect(cards[1].querySelector('.location')).toBeNull(); // no location set
     fixture.destroy();
   });
 

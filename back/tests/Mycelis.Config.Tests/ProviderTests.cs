@@ -211,6 +211,8 @@ public class ProviderTests
             ["Mycelis:Optional"] = "true",
             ["Mycelis:ReloadInterval"] = "00:00:30",
             ["Mycelis:CacheFile"] = "cache.json",
+            ["Mycelis:Datacenter"] = "dc2",
+            ["Mycelis:Rack"] = "r1",
         }).Build().GetSection("Mycelis");
 
         var options = new MycelisConfigurationOptions().Bind(section);
@@ -223,6 +225,7 @@ public class ProviderTests
             Assert.That(options.ReloadInterval, Is.EqualTo(TimeSpan.FromSeconds(30)));
             Assert.That(options.LoadTimeout, Is.EqualTo(TimeSpan.FromSeconds(10)), "default kept");
             Assert.That(options.CacheFile, Is.EqualTo("cache.json"));
+            Assert.That((options.Datacenter, options.Rack), Is.EqualTo(("dc2", "r1")));
         }
     }
 

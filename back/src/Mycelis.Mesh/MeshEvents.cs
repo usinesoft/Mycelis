@@ -45,6 +45,7 @@ public enum ConnectionDirection
 /// <param name="MetadataVersion">Version from the node's last heartbeat (own version for self); null if none yet.</param>
 /// <param name="Role">Role from the node's last heartbeat (own role for self); null if none yet.</param>
 /// <param name="SinceLastHeartbeat">Time since the node's last heartbeat; null for self or if none yet.</param>
+/// <param name="Location">Where the node runs (own options for self, else from its heartbeats); null if not heard from yet.</param>
 public sealed record NodeStatus(
     NodeAddress Address,
     int Rank,
@@ -60,4 +61,5 @@ public sealed record NodeStatus(
     long BytesSent,
     long BytesReceived,
     long HeartbeatsSent,
-    long HeartbeatsReceived);
+    long HeartbeatsReceived,
+    NodeLocation? Location = null);
