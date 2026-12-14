@@ -15,7 +15,8 @@ internal readonly record struct PeerHealth(NodeState State, long? MetadataVersio
 
 /// <summary>
 /// Tracks the last heartbeat of every peer, with the metadata version and role it reported. A peer becomes <see cref="NodeState.Active"/> when a heartbeat arrives
-/// and <see cref="NodeState.Disabled"/> when none arrived for longer than <c>timeout</c>.
+/// and <see cref="NodeState.Disabled"/> when neither a heartbeat nor another frame sent while active (<see cref="OnFrame"/>)
+/// arrived for longer than <c>timeout</c>. Only a heartbeat re-activates a disabled peer: it brings its version and role.
 /// <para>
 /// A peer's metadata version never goes down while it stays connected (a node never lowers its own): a heartbeat built
 /// before the peer committed a change may arrive after the metadata it pushed, and must not undo
@@ -52,6 +53,21 @@ internal sealed class HeartbeatMonitor(TimeProvider time, TimeSpan timeout)
     }
 
     /// <summary>
+    /// A frame the peer sent while active: it is alive. Keeps an active peer active; never activates a disabled or unknown
+    /// one, and leaves <see cref="PeerHealth.SinceLastHeartbeat"/> alone.
+    /// </summary>
+    public void OnFrame(NodeAddress peer)
+    {
+        lock (sync)
+        {
+            if (peers.TryGetValue(peer, out var entry) && entry.State == NodeState.Active)
+            {
+                entry.LastFrame = time.GetTimestamp();
+            }
+        }
+    }
+
+    /// <summary>
     /// The peer has at least <paramref name="metadataVersion"/>: it sent us that metadata. Without this a node that
     /// adopted the controller's push would, until the controller's next heartbeat, see itself ahead of the controller,
     /// put itself in position and refuse the controller's next proposal.
@@ -79,7 +95,7 @@ internal sealed class HeartbeatMonitor(TimeProvider time, TimeSpan timeout)
         }
     }
 
-    /// <summary>Disables every active peer whose last heartbeat is older than the timeout; returns them.</summary>
+    /// <summary>Disables every active peer whose last heartbeat and last live frame are older than the timeout; returns them.</summary>
     public IReadOnlyList<NodeAddress> Sweep()
     {
         List<NodeAddress> disabled = [];
@@ -87,7 +103,7 @@ internal sealed class HeartbeatMonitor(TimeProvider time, TimeSpan timeout)
         {
             foreach (var (peer, entry) in peers)
             {
-                if (entry.State == NodeState.Active && time.GetElapsedTime(entry.LastHeartbeat) > timeout)
+                if (entry.State == NodeState.Active && time.GetElapsedTime(Math.Max(entry.LastHeartbeat, entry.LastFrame)) > timeout)
                 {
                     entry.State = NodeState.Disabled;
                     disabled.Add(peer);
@@ -113,6 +129,9 @@ internal sealed class HeartbeatMonitor(TimeProvider time, TimeSpan timeout)
     private sealed class Entry
     {
         public long LastHeartbeat { get; set; }
+
+        /// <summary>Timestamp of the last frame other than a heartbeat that proved the peer alive.</summary>
+        public long LastFrame { get; set; }
 
         public long MetadataVersion { get; set; }
 

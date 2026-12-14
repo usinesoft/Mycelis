@@ -74,6 +74,50 @@ public class MeshHeartbeatTests
         }
     }
 
+    [Test]
+    public async Task Frames_keep_a_node_active_when_its_heartbeats_are_late(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(3);
+        mesh.StartAll();
+        await mesh.WaitUntilAllActiveAsync(cancellationToken);
+
+        // Node 2 stays active but sends no heartbeats; it keeps sending data to node 0 only.
+        mesh[2].HeartbeatsPaused = true;
+        var timeout = TestMesh.Options.HeartbeatInterval * TestMesh.Options.MissedHeartbeatsBeforeDisabled;
+        var until = DateTime.UtcNow + timeout * 4;
+        while (DateTime.UtcNow < until)
+        {
+            Assert.That(await mesh[2].SendAsync(mesh[0].Self, "ping"u8.ToArray(), cancellationToken), Is.True);
+            await Task.Delay(TestMesh.Options.HeartbeatInterval / 2, cancellationToken);
+        }
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(mesh[0].GetState(mesh[2].Self), Is.EqualTo(NodeState.Active), "data frames prove node 2 alive");
+            Assert.That(mesh[1].GetState(mesh[2].Self), Is.EqualTo(NodeState.Disabled), "node 1 heard nothing from node 2");
+        }
+    }
+
+    [Test]
+    public async Task Frames_of_an_inactive_node_do_not_keep_it_active(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(3);
+        mesh.StartAll();
+        await mesh.WaitUntilAllActiveAsync(cancellationToken);
+
+        mesh[2].Deactivate();
+        var disabled = TestMesh.WaitForStateAsync(mesh[0], mesh[2].Self, NodeState.Disabled, cancellationToken);
+        while (!disabled.IsCompleted)
+        {
+            // Node 2 still answers content reads, and sends data, while inactive.
+            await mesh[0].ReadAllContentAsync(TimeSpan.FromSeconds(1), cancellationToken);
+            await mesh[2].SendAsync(mesh[0].Self, "ping"u8.ToArray(), cancellationToken);
+            await Task.Delay(TestMesh.Options.HeartbeatInterval / 2, cancellationToken);
+        }
+
+        await disabled;
+    }
+
     private static long HeartbeatsSentTo(MeshNode from, MeshNode to) =>
         from.GetStatus().Single(s => s.Address == to.Self).HeartbeatsSent;
 

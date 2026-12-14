@@ -10,6 +10,12 @@ public static class MessageFraming
 {
     public const int HeaderSize = sizeof(uint);
 
+    /// <summary>
+    /// High bit of the kind byte on frames between nodes: the sender was active when it sent the frame, so the frame
+    /// proves it alive like a heartbeat (<see cref="HeartbeatMonitor.OnFrame"/>). Never set on client connections.
+    /// </summary>
+    internal const byte LiveFlag = 0x80;
+
     // Below this size header and payload are coalesced into one write (one TCP segment when possible).
     private const int CoalesceThreshold = 64 * 1024;
 
@@ -19,6 +25,10 @@ public static class MessageFraming
     /// <summary>Writes a frame whose payload is <paramref name="kind"/> followed by <paramref name="body"/>.</summary>
     internal static ValueTask WriteAsync(Stream stream, MessageKind kind, ReadOnlyMemory<byte> body, CancellationToken cancellationToken = default) =>
         WriteCoreAsync(stream, (byte)kind, body, cancellationToken);
+
+    /// <summary>As <see cref="WriteAsync(Stream, MessageKind, ReadOnlyMemory{byte}, CancellationToken)"/>, with <see cref="LiveFlag"/> if <paramref name="live"/>.</summary>
+    internal static ValueTask WriteAsync(Stream stream, MessageKind kind, bool live, ReadOnlyMemory<byte> body, CancellationToken cancellationToken = default) =>
+        WriteCoreAsync(stream, (byte)((byte)kind | (live ? LiveFlag : 0)), body, cancellationToken);
 
     /// <summary>
     /// Reads one message. Returns <c>null</c> when the stream ends cleanly on a message boundary.

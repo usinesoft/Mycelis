@@ -170,4 +170,41 @@ public class HeartbeatMonitorTests
             Assert.That(monitor.Get(Peer), Is.EqualTo(new PeerHealth(NodeState.Active, 1, NodeRole.Slave, TimeSpan.Zero)));
         }
     }
+
+    [Test]
+    public void A_live_frame_keeps_an_active_peer_active()
+    {
+        monitor.OnHeartbeat(Peer, 0, NodeRole.Slave);
+        time.Advance(Interval * 3);
+        monitor.OnFrame(Peer);
+        time.Advance(Interval * 3);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(monitor.Sweep(), Is.Empty);
+            Assert.That(monitor.IsActive(Peer), Is.True);
+            Assert.That(monitor.Get(Peer).SinceLastHeartbeat, Is.EqualTo(Interval * 6), "a frame is not a heartbeat");
+        }
+
+        time.Advance(Interval);
+        Assert.That(monitor.Sweep(), Is.EqualTo(new[] { Peer }), "disabled once frames stop too");
+    }
+
+    [Test]
+    public void A_live_frame_never_activates_a_peer()
+    {
+        monitor.OnFrame(Peer);
+        Assert.That(monitor.Get(Peer).State, Is.EqualTo(NodeState.Disabled), "unknown peer");
+
+        monitor.OnHeartbeat(Peer, 0, NodeRole.Slave);
+        time.Advance(Interval * 4);
+        monitor.Sweep();
+        monitor.OnFrame(Peer);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(monitor.IsActive(Peer), Is.False, "only a heartbeat re-activates");
+            Assert.That(monitor.OnHeartbeat(Peer, 0, NodeRole.Slave), Is.True);
+        }
+    }
 }

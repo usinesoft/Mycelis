@@ -48,7 +48,8 @@ internal sealed class PeerCounters
 }
 
 /// <summary>One bidirectional TCP connection to a peer, whichever side opened it.</summary>
-internal sealed class PeerConnection(NodeAddress remote, TcpClient client, ConnectionDirection direction, PeerCounters counters)
+/// <param name="live">Whether this node is active now: its frames then carry <see cref="MessageFraming.LiveFlag"/>.</param>
+internal sealed class PeerConnection(NodeAddress remote, TcpClient client, ConnectionDirection direction, PeerCounters counters, Func<bool> live)
 {
     private readonly NetworkStream stream = client.GetStream();
     private readonly SemaphoreSlim writeLock = new(1, 1);
@@ -74,7 +75,7 @@ internal sealed class PeerConnection(NodeAddress remote, TcpClient client, Conne
         await writeLock.WaitAsync(linked.Token).ConfigureAwait(false);
         try
         {
-            await MessageFraming.WriteAsync(stream, kind, body, linked.Token).ConfigureAwait(false);
+            await MessageFraming.WriteAsync(stream, kind, live(), body, linked.Token).ConfigureAwait(false);
             Counters.OnFrameSent(kind);
         }
         catch

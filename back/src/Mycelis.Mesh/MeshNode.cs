@@ -993,7 +993,7 @@ public sealed partial class MeshNode : IAsyncDisposable
 
     private void Register(NodeAddress remote, TcpClient client, ConnectionDirection direction)
     {
-        var connection = new PeerConnection(remote, client, direction, counters.GetOrAdd(remote, _ => new PeerCounters()));
+        var connection = new PeerConnection(remote, client, direction, counters.GetOrAdd(remote, _ => new PeerCounters()), () => IsActive);
         PeerConnection? previous;
 
         lock (sync)
@@ -1065,7 +1065,14 @@ public sealed partial class MeshNode : IAsyncDisposable
             return;
         }
 
-        switch ((MessageKind)payload[0])
+        // A frame the peer sent while active proves it alive, like a heartbeat: a heartbeat queued behind large
+        // frames on the connection may arrive late, but the frames before it do not.
+        if ((payload[0] & MessageFraming.LiveFlag) != 0)
+        {
+            health.OnFrame(connection.Remote);
+        }
+
+        switch ((MessageKind)(payload[0] & ~MessageFraming.LiveFlag))
         {
             case MessageKind.Data:
                 connection.Counters.OnReceived(payload.Length - 1);
@@ -1145,7 +1152,7 @@ public sealed partial class MeshNode : IAsyncDisposable
                 break;
 
             default:
-                logger.LogWarning("Ignored frame of unknown kind {Kind} from {Remote}", payload[0], connection.Remote);
+                logger.LogWarning("Ignored frame of unknown kind {Kind} from {Remote}", payload[0] & ~MessageFraming.LiveFlag, connection.Remote);
                 break;
         }
     }
@@ -1361,9 +1368,12 @@ public sealed partial class MeshNode : IAsyncDisposable
         return true;
     }
 
+    /// <summary>Tests only: stop sending heartbeats while staying active (other frames still carry the live flag).</summary>
+    internal bool HeartbeatsPaused { get; set; }
+
     private async Task SendHeartbeatAsync(PeerConnection connection)
     {
-        if (!IsActive)
+        if (!IsActive || HeartbeatsPaused)
         {
             return;
         }
