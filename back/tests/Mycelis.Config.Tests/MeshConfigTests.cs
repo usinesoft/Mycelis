@@ -1,6 +1,5 @@
-using System.Net;
-using System.Net.Sockets;
 using System.Text;
+using Mycelis.Config.Cli;
 using Mycelis.Mesh;
 using Mycelis.Shell;
 
@@ -10,36 +9,15 @@ namespace Mycelis.Config.Tests;
 [CancelAfter(30_000)]
 public class MeshConfigTests
 {
-    private MeshNode[] nodes = null!;
+    private ConfigTestMesh cluster = null!;
     private MeshClient mesh = null!;
     private ConfigClient config = null!;
-
-    private static readonly MeshOptions Options = new()
-    {
-        ConnectRetryInterval = TimeSpan.FromMilliseconds(50),
-        ConnectTimeout = TimeSpan.FromSeconds(2),
-        HeartbeatInterval = TimeSpan.FromMilliseconds(100),
-        MissedHeartbeatsBeforeDisabled = 3,
-        ForwardTimeout = TimeSpan.FromSeconds(1),
-    };
 
     [SetUp]
     public async Task StartAsync()
     {
-        var cancellationToken = TestContext.CurrentContext.CancellationToken;
-        var inventory = new StaticNodeInventory(FreePorts(3).Select(p => new NodeAddress(IPAddress.Loopback, p)).ToList());
-        nodes = [.. inventory.Nodes.Select(a => new MeshNode(a, inventory, Options, product: new ConfigProduct()))];
-        foreach (var node in nodes)
-        {
-            node.Start();
-        }
-
-        while (!(nodes[0].Role == NodeRole.Controller && nodes.Skip(1).All(n => n.Role == NodeRole.Slave && n.Controller == nodes[0].Self)))
-        {
-            await Task.Delay(20, cancellationToken);
-        }
-
-        mesh = new MeshClient([nodes[2].Self], new MeshClientOptions { ConnectTimeout = TimeSpan.FromSeconds(2), RequestTimeout = TimeSpan.FromSeconds(3) });
+        cluster = await ConfigTestMesh.StartAsync(TestContext.CurrentContext.CancellationToken);
+        mesh = new MeshClient([cluster.Nodes[2].Self], new MeshClientOptions { ConnectTimeout = TimeSpan.FromSeconds(2), RequestTimeout = TimeSpan.FromSeconds(3) });
         config = new ConfigClient(mesh);
     }
 
@@ -47,27 +25,7 @@ public class MeshConfigTests
     public async Task StopAsync()
     {
         await mesh.DisposeAsync();
-        foreach (var node in nodes)
-        {
-            await node.DisposeAsync();
-        }
-    }
-
-    private static int[] FreePorts(int count)
-    {
-        TcpListener[] listeners = [.. Enumerable.Range(0, count).Select(_ => new TcpListener(IPAddress.Loopback, 0))];
-        foreach (var listener in listeners)
-        {
-            listener.Start();
-        }
-
-        var ports = listeners.Select(l => ((IPEndPoint)l.LocalEndpoint).Port).ToArray();
-        foreach (var listener in listeners)
-        {
-            listener.Stop();
-        }
-
-        return ports;
+        await cluster.DisposeAsync();
     }
 
     private static string Lf(string text) => text.ReplaceLineEndings("\n");
@@ -119,7 +77,7 @@ public class MeshConfigTests
         Assert.That((await config.ImportAsync("app", App, cancellationToken: cancellationToken)).Status, Is.EqualTo(DataChangeStatus.Done));
         await config.SetAsync("infra", "db", """{ "host": "db2", "port": 6543 }""", cancellationToken);
         // Resolution reads the other collections from the master's copy of them: wait until it has the new one.
-        var appMaster = nodes.Single(n => n.Self == nodes[0].Metadata.MasterOf("app"));
+        var appMaster = cluster.Nodes.Single(n => n.Self == cluster.Nodes[0].Metadata.MasterOf("app"));
         while (appMaster.GetDataVersion("infra") != 2)
         {
             await Task.Delay(20, cancellationToken);

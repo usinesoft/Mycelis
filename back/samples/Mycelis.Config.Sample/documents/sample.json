@@ -1,0 +1,6 @@
+{
+  "Greeting": "Hello from {{ common.Environment }}",
+  "ConnectionString": "Host={{ common.Database.Host }};Port={{ common.Database.Port }};Database=sample",
+  "Database": "{{ common.Database }}",
+  "Features": [ "orders", "invoices" ]
+}

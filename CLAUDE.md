@@ -41,9 +41,11 @@ dotnet run --project src/Mycelis.Config.Server -- --Urls=http://localhost:5101 -
 dotnet run --project src/Mycelis.Config.Cli -- localhost:6100 localhost:6101 localhost:6102
 ```
 
+Sample application configured from the store (`samples/Mycelis.Config.Sample`; import its `documents/*.json` first, see its `Program.cs`): `dotnet run --project samples/Mycelis.Config.Sample` (options in its `appsettings.json`, section `Mycelis`, overridable as `--Mycelis:Collections:0=...`).
+
 Front end (from `front/`): `npm start` (ng serve, proxies `/api` to `localhost:5100` via `proxy.conf.json`), `npx ng test --watch=false` (Vitest).
 
-CI (`.github/workflows/build.yml`): on push to main, PRs and `vX.Y.Z` tags it tests everything, then AOT-publishes the server (with dashboard) and the CLI for win-x64 (windows-latest) and linux-x64 (ubuntu-22.04), as `mycelis-{server,cli}-<label>-<rid>` zip/tar.gz artifacts. A `v*` tag also creates a GitHub release with those archives (a tag with `-`, e.g. `v1.0.0-rc1`, is a prerelease). Publish runs in pwsh because bash drops `ProgramFiles(x86)` on Windows.
+CI (`.github/workflows/build.yml`): on push to main, PRs and `vX.Y.Z` tags it tests everything, then AOT-publishes the server (with dashboard) and the CLI for win-x64 (windows-latest) and linux-x64 (ubuntu-22.04), as `mycelis-{server,cli,config-server,config}-<label>-<rid>` zip/tar.gz artifacts, and on Linux packs the NuGet packages (`Mycelis.Mesh`, `Mycelis.Config`, `Mycelis.Extensions.Configuration`; `IsPackable` is false by default in `Directory.Build.props`, true only there). A `v*` tag also creates a GitHub release with those archives and packages (a tag with `-`, e.g. `v1.0.0-rc1`, is a prerelease). Publish runs in pwsh because bash drops `ProgramFiles(x86)` on Windows.
 
 Environment notes:
 - Angular is pinned to 21 because the local Node (22.13) is below Angular 22's minimum (22.22).
@@ -80,8 +82,10 @@ Each level will be an independent project.
   - `Mycelis` — the plain mesh server (`MeshHost.RunAsync(args)`); serves the dashboard
   - `Mycelis.Shell` — the console client's shell as a library (`CommandShell`, `Command`, `ShellHost.RunAsync(args, name, configure)`), reused by product clients
   - `Mycelis.Cli` — `mycelis-cli.exe`: `ShellHost.RunAsync` with the built-in commands only
-  - `Mycelis.Config` — the configuration store product (see below); `Mycelis.Config.Server` (`mycelis-config-server.exe`) and `Mycelis.Config.Cli` (`mycelis-config.exe`)
-  - `tests/Mycelis.Mesh.Tests`, `tests/Mycelis.Cli.Tests`, `tests/Mycelis.Config.Tests`
+  - `Mycelis.Config` — the configuration store product (see below): server hooks and client, no shell; `Mycelis.Config.Server` (`mycelis-config-server.exe`) and `Mycelis.Config.Cli` (`mycelis-config.exe`, which holds the shell commands, `ConfigCommands`)
+  - `Mycelis.Extensions.Configuration` — the .NET configuration provider over the store (`AddMycelis`)
+  - `samples/Mycelis.Config.Sample` — a console app configured from the store, with reload
+  - `tests/Mycelis.Mesh.Tests`, `tests/Mycelis.Cli.Tests`, `tests/Mycelis.Config.Tests` (also the provider; `ConfigTestMesh` starts three config nodes)
 - `front/` — Angular dashboard, built as part of the backend build and served as static files at `/`. The logo is `src/app/logo.ts` (drawn in `--brand`) with a tile version in `public/favicon.svg`; colour tokens live in `src/styles.css`
 
 ### AOT rules
@@ -216,4 +220,11 @@ The first product: each collection is a JSON document (one per file in git), who
 - **Import/export are raw:** `ConfigClient.ImportAsync` feeds the whole document (one new version, `Unchanged` if identical; on UnknownCollection it adds the collection and retries while the master takes it over), `ExportAsync` joins the items as is, references kept, no versions or markers. `SetAsync` puts one key, keeping its position (`ConfigDocument.ParseValue`: valid JSON as is, other text as a JSON string unless it looks like broken JSON: starts with `{` (but not `{{`), `[` or `"`).
 - **References** (`ReferencePath`, `ConfigTemplate`): `{{ collection.key.sub[0] }}` Jinja-style, `['name with spaces']` for any segment; a path needs at least a collection and a key. A string that is exactly one reference takes the referenced value with its type; otherwise each reference is interpolated as text (string as is, null as empty, anything else as compact JSON). References inside referenced values resolve too.
 - **Resolve on demand, on the server:** `ConfigProduct` handles the product operation `resolve` (body empty = whole document, else a key) on the collection's master, from local snapshots (`ConfigResolver`, one snapshot per collection, cycle detection). The answer is the resolved JSON plus the version of every collection used; any problem (missing collection/key/path, cycle) answers Failed with every error, one per line. Referenced collections are read from the master's replicas, which can be slightly behind.
+- **Versions for polling:** the product operation `versions` (`ConfigClient.VersionsAsync`) answers the version of the collection and of every collection its references reach, transitively, from all the values of those collections (`ConfigResolver.DependencyVersions`: a superset of what a resolution reads, no resolution); missing collections are left out.
 - **Validation:** `ConfigProduct.ValidateChange` rejects (status Rejected with `'key': reason`) a value that is not valid JSON, has duplicate names or bad references, or an item with more than one index.
+- **.NET configuration provider** (`Mycelis.Extensions.Configuration`: `builder.AddMycelis(...)`, `MycelisConfigurationOptions`, `MycelisConfigurationProvider`):
+  - Reads `Collections` in order (later ones override keys), each resolved on its master, and flattens them like the JSON file provider (`JsonConfigurationFlattener`; a test compares both: JSON null → null, empty object → null, empty array → ""). Keys that differ only by case in one document fail the load (configuration keys ignore case).
+  - Options in code or from a section (`AddMycelis(section)` / `Bind`: `Endpoints` and `Collections` as arrays or comma-separated, `Optional`, `LoadTimeout`, `ReloadInterval`, `CacheFile`); the usual bootstrap builds the local sources first and passes their `Mycelis` section.
+  - `Load` blocks (sync over async, on the thread pool) up to `LoadTimeout`: per collection `versions` then `resolve`. On failure: `OnLoadError`, then the cache file if it holds exactly these collections (`Origin = Cache`), else no keys if `Optional` (`Origin = None`), else `MycelisConfigurationException`. On Windows a refused localhost connection takes about 2 s per node, so with several dead endpoints the timeout is reached before the cache is used.
+  - Reload: every `ReloadInterval` (`CheckAsync`) compares the `versions` answers with those of the last load; on a difference it resolves again and calls `OnReload` only if a value changed. From the cache or no keys, it resolves at every check until the store answers. Failures keep the current values.
+  - The cache (last successful load, resolved values in clear text) is written as `.tmp` then moved over. The provider owns a `MeshClient` (one connection per node, no watchdog) unless `Client` is given; `Dispose` (the configuration root's) stops the timer.

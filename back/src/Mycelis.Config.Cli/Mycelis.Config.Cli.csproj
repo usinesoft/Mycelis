@@ -13,6 +13,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Mycelis.Config\Mycelis.Config.csproj" />
+    <ProjectReference Include="..\Mycelis.Shell\Mycelis.Shell.csproj" />
   </ItemGroup>
 
 </Project>

@@ -2,6 +2,8 @@
 
   <PropertyGroup>
     <IsAotCompatible>true</IsAotCompatible>
+    <IsPackable>true</IsPackable>
+    <Description>Mycelis level 0: a fully connected TCP mesh with controller election, replicated metadata and collection data, and its client.</Description>
   </PropertyGroup>
 
   <ItemGroup>

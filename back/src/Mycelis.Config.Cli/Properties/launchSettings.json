@@ -1,0 +1,8 @@
+{
+  "profiles": {
+    "Mycelis.Config.Cli": {
+      "commandName": "Project",
+      "commandLineArgs": "localhost:6100 localhost:6101"
+    }
+  }
+}

@@ -8,6 +8,10 @@
     <Project Path="src/Mycelis.Config/Mycelis.Config.csproj" />
     <Project Path="src/Mycelis.Config.Server/Mycelis.Config.Server.csproj" />
     <Project Path="src/Mycelis.Config.Cli/Mycelis.Config.Cli.csproj" />
+    <Project Path="src/Mycelis.Extensions.Configuration/Mycelis.Extensions.Configuration.csproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/Mycelis.Config.Sample/Mycelis.Config.Sample.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Mycelis.Cli.Tests/Mycelis.Cli.Tests.csproj" />

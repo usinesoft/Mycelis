@@ -1,7 +1,7 @@
 using Mycelis.Mesh;
 using Mycelis.Shell;
 
-namespace Mycelis.Config;
+namespace Mycelis.Config.Cli;
 
 /// <summary>The configuration store's commands, added to the console client's shell.</summary>
 public static class ConfigCommands

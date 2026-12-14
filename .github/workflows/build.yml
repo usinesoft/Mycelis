@@ -1,7 +1,8 @@
 name: Build
 
 # Builds and tests everything, then publishes the server (with the dashboard) and the CLI as Native AOT binaries for
-# win-x64 and linux-x64 (built on Ubuntu 22.04, so they run on 22.04 and later). A vX.Y.Z tag also creates a release.
+# win-x64 and linux-x64 (built on Ubuntu 22.04, so they run on 22.04 and later), and the NuGet packages (on Linux).
+# A vX.Y.Z tag also creates a release.
 
 on:
   push:
@@ -110,6 +111,17 @@ jobs:
             fi
           done
           ls -l ../dist
+
+      # The libraries for applications (Mycelis.Mesh, Mycelis.Config, Mycelis.Extensions.Configuration): once is enough.
+      - name: Pack NuGet packages
+        if: runner.os == 'Linux'
+        working-directory: back
+        run: |
+          for project in src/Mycelis.Mesh/Mycelis.Mesh.csproj src/Mycelis.Config/Mycelis.Config.csproj \
+                         src/Mycelis.Extensions.Configuration/Mycelis.Extensions.Configuration.csproj; do
+            dotnet pack "$project" -c Release -p:Version=${{ steps.version.outputs.version }} -o "$GITHUB_WORKSPACE/dist"
+          done
+          ls -l "$GITHUB_WORKSPACE/dist"
 
       - uses: actions/upload-artifact@v4
         with:

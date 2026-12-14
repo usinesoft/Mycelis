@@ -1,13 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- The configuration store product: JSON documents with references, on the mesh. Server hooks, client, commands. -->
+  <!-- The configuration store product: JSON documents with references, on the mesh. Server hooks and client. -->
   <PropertyGroup>
     <IsAotCompatible>true</IsAotCompatible>
+    <IsPackable>true</IsPackable>
+    <Description>Mycelis configuration store: JSON documents with references between collections, resolved on the mesh; product hooks and client.</Description>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Mycelis.Mesh\Mycelis.Mesh.csproj" />
-    <ProjectReference Include="..\Mycelis.Shell\Mycelis.Shell.csproj" />
   </ItemGroup>
 
   <ItemGroup>

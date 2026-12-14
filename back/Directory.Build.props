@@ -6,5 +6,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <!-- NuGet packages: only the libraries that set IsPackable (Mycelis.Mesh, Mycelis.Config, Mycelis.Extensions.Configuration). -->
+    <IsPackable>false</IsPackable>
+    <Authors>usinesoft</Authors>
+    <RepositoryUrl>https://github.com/usinesoft/Mycelis</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/usinesoft/Mycelis</PackageProjectUrl>
   </PropertyGroup>
 </Project>

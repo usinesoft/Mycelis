@@ -13,6 +13,10 @@ public sealed record ConfigExport(DataChangeStatus Status, long Version, NodeAdd
 /// <param name="Error">For Failed: every problem, one per line.</param>
 public sealed record ConfigResolution(ProductStatus Status, string? Json, IReadOnlyDictionary<string, long> Versions, string? Error);
 
+/// <summary>Versions a resolution depends on (<see cref="ConfigClient.VersionsAsync"/>).</summary>
+/// <param name="Versions">The collection's version and those of the collections its references reach; empty unless Done.</param>
+public sealed record ConfigVersions(ProductStatus Status, IReadOnlyDictionary<string, long> Versions, string? Error);
+
 /// <summary>
 /// The configuration store over a <see cref="IMeshClient"/>: collections are JSON documents (see
 /// <see cref="ConfigDocument"/>), imported whole as a new version, exported raw, and resolved on demand by the
@@ -97,7 +101,25 @@ public sealed class ConfigClient(IMeshClient client)
             answer.RootElement.GetProperty("value").WriteTo(writer);
         }
 
-        var versions = answer.RootElement.GetProperty("versions").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetInt64(), StringComparer.Ordinal);
-        return new ConfigResolution(result.Status, Encoding.UTF8.GetString(stream.ToArray()) + Environment.NewLine, versions, null);
+        return new ConfigResolution(result.Status, Encoding.UTF8.GetString(stream.ToArray()) + Environment.NewLine, ReadVersions(answer), null);
     }
+
+    /// <summary>
+    /// The version of <paramref name="collection"/> and of every collection its references reach, read on its master:
+    /// when none changed, its resolution did not change either. Much cheaper than <see cref="ResolveAsync"/> to poll.
+    /// </summary>
+    public async Task<ConfigVersions> VersionsAsync(string collection, CancellationToken cancellationToken = default)
+    {
+        var result = await Mesh.RequestAsync(collection, ConfigProduct.VersionsOperation, [], cancellationToken).ConfigureAwait(false);
+        if (result.Status != ProductStatus.Done)
+        {
+            return new ConfigVersions(result.Status, new Dictionary<string, long>(), result.Error);
+        }
+
+        using var answer = JsonDocument.Parse(result.Body);
+        return new ConfigVersions(result.Status, ReadVersions(answer), null);
+    }
+
+    private static Dictionary<string, long> ReadVersions(JsonDocument answer) =>
+        answer.RootElement.GetProperty("versions").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetInt64(), StringComparer.Ordinal);
 }

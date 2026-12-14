@@ -1,0 +1,7 @@
+{
+  "Environment": "development",
+  "Database": {
+    "Host": "db1.internal",
+    "Port": 5432
+  }
+}

@@ -47,6 +47,83 @@ public sealed class ConfigResolver(Func<string, CollectionSnapshot?> source)
         return document;
     }
 
+    /// <summary>
+    /// The version of <paramref name="collection"/> and of every collection its values refer to, directly or through
+    /// the values of those collections; collections that do not exist are left out. A superset of what resolving the
+    /// collection reads (every value of a referenced collection counts, not only the referenced ones), and far cheaper:
+    /// if none of these versions changed, neither did the resolution.
+    /// </summary>
+    public static IReadOnlyDictionary<string, long> DependencyVersions(Func<string, CollectionSnapshot?> source, string collection)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(collection);
+        var versions = new Dictionary<string, long>(StringComparer.Ordinal);
+        var seen = new HashSet<string>(StringComparer.Ordinal) { collection };
+        var pending = new Queue<string>([collection]);
+        while (pending.TryDequeue(out var name))
+        {
+            if (source(name) is not { } snapshot)
+            {
+                continue;
+            }
+
+            versions[name] = snapshot.Version;
+            foreach (var item in snapshot.Items.Select(e => e.Item).OfType<DataItem>())
+            {
+                foreach (var referenced in ReferencedCollections(item.Value))
+                {
+                    if (seen.Add(referenced))
+                    {
+                        pending.Enqueue(referenced);
+                    }
+                }
+            }
+        }
+
+        return versions;
+    }
+
+    /// <summary>The collections the references in a stored value name; an invalid value or reference names none.</summary>
+    private static List<string> ReferencedCollections(byte[] json)
+    {
+        List<string> names = [];
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            Visit(document.RootElement);
+        }
+        catch (Exception ex) when (ex is JsonException or FormatException)
+        {
+            // Stored values passed validation; anything else references nothing we could follow.
+        }
+
+        return names;
+
+        void Visit(JsonElement element)
+        {
+            switch (element.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    foreach (var property in element.EnumerateObject())
+                    {
+                        Visit(property.Value);
+                    }
+
+                    break;
+                case JsonValueKind.Array:
+                    foreach (var child in element.EnumerateArray())
+                    {
+                        Visit(child);
+                    }
+
+                    break;
+                case JsonValueKind.String when ConfigTemplate.Parse(element.GetString()!) is { } parts:
+                    names.AddRange(parts.Select(p => p.Reference?.Collection).OfType<string>());
+                    break;
+            }
+        }
+    }
+
     /// <summary>The value of <paramref name="key"/> in <paramref name="collection"/>, resolved.</summary>
     public JsonNode? ResolveKey(string collection, string key)
     {
