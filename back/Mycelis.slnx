@@ -10,14 +10,18 @@
     <Project Path="src/Mycelis.Config.Cli/Mycelis.Config.Cli.csproj" />
     <Project Path="src/Mycelis.Extensions.Configuration/Mycelis.Extensions.Configuration.csproj" />
     <Project Path="src/Mycelis.Index/Mycelis.Index.csproj" />
+    <Project Path="src/Mycelis.Cache/Mycelis.Cache.csproj" />
+    <Project Path="src/Mycelis.Cache.Server/Mycelis.Cache.Server.csproj" />
   </Folder>
   <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/Mycelis.Cache.Benchmark/Mycelis.Cache.Benchmark.csproj" />
     <Project Path="benchmarks/Mycelis.Index.Benchmark/Mycelis.Index.Benchmark.csproj" />
   </Folder>
   <Folder Name="/samples/">
     <Project Path="samples/Mycelis.Config.Sample/Mycelis.Config.Sample.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Mycelis.Cache.Tests/Mycelis.Cache.Tests.csproj" />
     <Project Path="tests/Mycelis.Cli.Tests/Mycelis.Cli.Tests.csproj" />
     <Project Path="tests/Mycelis.Config.Tests/Mycelis.Config.Tests.csproj" />
     <Project Path="tests/Mycelis.Index.Tests/Mycelis.Index.Tests.csproj" />

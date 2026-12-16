@@ -69,6 +69,13 @@ public sealed partial class MeshNode
     public long? GetDataVersion(string collection) =>
         stores.TryGetValue(collection, out var state) ? Read(state, s => s.Version) : null;
 
+    /// <summary>
+    /// The store of <paramref name="collection"/> on this node, or null, for a product that brings its own store
+    /// (<c>storeFactory</c>) and reads it directly. The node calls the store under its own lock: a product may only use
+    /// what the store makes safe to call concurrently (such as lock-free reads of published snapshots).
+    /// </summary>
+    public CollectionStore? GetStore(string collection) => stores.TryGetValue(collection, out var state) ? state.Store : null;
+
     /// <summary>This node's copy of the item stored under <paramref name="key"/>, or null (it may be behind the master).</summary>
     public DataItem? GetItem(string collection, string key) => GetEntry(collection, key)?.Item;
 

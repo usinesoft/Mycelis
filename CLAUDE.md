@@ -52,6 +52,13 @@ Index benchmark (`Mycelis.Index`, 20M items by default, about 2 min, needs ~8 GB
 dotnet run -c Release --project benchmarks/Mycelis.Index.Benchmark -- --items 20000000
 ```
 
+Cache experiment: a node is `mycelis-cache-server` (same options as `Mycelis`; `--Cache:Keys=N`, default 3; its `appsettings.json` has no data directory: memory only). The load client runs the same workload (load, get, query by customer, put, mixed) against a cache mesh or Redis (`REDIS_PASSWORD` for a password; options in its `Program.cs`):
+
+```bash
+dotnet run -c Release --project benchmarks/Mycelis.Cache.Benchmark -- --target mycelis --endpoints localhost:6300,localhost:6301,localhost:6302
+dotnet run -c Release --project benchmarks/Mycelis.Cache.Benchmark -- --target redis --endpoints myserver:6379
+```
+
 Front end (from `front/`): `npm start` (ng serve, proxies `/api` to `localhost:5100` via `proxy.conf.json`), `npx ng test --watch=false` (Vitest).
 
 CI (`.github/workflows/build.yml`): on push to main, PRs and `vX.Y.Z` tags it tests everything, then AOT-publishes the server (with dashboard) and the CLI for win-x64 (windows-latest) and linux-x64 (ubuntu-22.04), as `mycelis-{server,cli,config-server,config}-<label>-<rid>` zip/tar.gz artifacts, and on Linux packs the NuGet packages (`Mycelis.Mesh`, `Mycelis.Config`, `Mycelis.Extensions.Configuration`; `IsPackable` is false by default in `Directory.Build.props`, true only there). A `v*` tag also creates a GitHub release with those archives and packages (or adds them to a release made by hand on GitHub, which made the tag) (a tag with `-`, e.g. `v1.0.0-rc1`, is a prerelease). Publish runs in pwsh because bash drops `ProgramFiles(x86)` on Windows.
@@ -95,7 +102,8 @@ Each level will be an independent project.
   - `Mycelis.Extensions.Configuration` — the .NET configuration provider over the store (`AddMycelis`)
   - `samples/Mycelis.Config.Sample` — a console app configured from the store, with reload
   - `Mycelis.Index` — experiment for the future cache product: copy-on-write B+tree indexes (see below); `benchmarks/Mycelis.Index.Benchmark` compares it with read-only layouts (results in its `results/`)
-  - `tests/Mycelis.Mesh.Tests`, `tests/Mycelis.Cli.Tests`, `tests/Mycelis.Config.Tests` (also the provider; `ConfigTestMesh` starts three config nodes), `tests/Mycelis.Index.Tests`
+  - `Mycelis.Cache` — the minimal cache product over `Mycelis.Index` (see below), `Mycelis.Cache.Server` (`mycelis-cache-server.exe`); `benchmarks/Mycelis.Cache.Benchmark` is the load client (Mycelis or Redis)
+  - `tests/Mycelis.Mesh.Tests`, `tests/Mycelis.Cli.Tests`, `tests/Mycelis.Config.Tests` (also the provider; `ConfigTestMesh` starts three config nodes), `tests/Mycelis.Index.Tests`, `tests/Mycelis.Cache.Tests`
 - `front/` — Angular dashboard, built as part of the backend build and served as static files at `/`. The logo is `src/app/logo.ts` (drawn in `--brand`) with a tile version in `public/favicon.svg`; colour tokens live in `src/styles.css`
 
 ### AOT rules
@@ -247,6 +255,15 @@ Groundwork for the cache product (objects = long keys + opaque bytes in memory-m
 - **`DocTable`:** document number → keys and location (`DocLocation`: segment, offset, length, version), a radix tree of 64-way inner blocks over 32-document chunks (one `long[]` of records each). Removed documents keep their number until a compaction.
 - **Findings (20M items, 3 keys, results in the benchmark's `results/`):** memory 94 bytes/item (frozen sorted arrays 60, FrozenCache's layout 100); one-thread primary lookup ~0.65 µs (sorted arrays 0.36, Dictionary 0.17), equal at 24 threads; a secondary lookup is ~4× slower than sorted arrays (each result reads the doc table, ~85 ns against ~25 ns for a flat array). Before node reuse, writes allocated 2.5–25 KB per item (workstation GC: ~200–350 gen1 collections in 10 s, read p99.9 3–7 ms under a writer). With reuse (`*-node-reuse-*` results): ~99.9 % of copies come from the pool, 10–130 bytes per item in transactions of 10+ (~1 KB per transaction: writers and view), writes 200–850 K items/s; 22 readers keep p99.9 ~0.35 ms with or without a 66 K items/s writer, with 0–4 GC pauses in 10 s (Server GC: none; workstation GC: a gen0 pause still takes ~30 ms with the 3 GB heap, so it is the max latency). A lease costs ~12 ns.
 - A lease held long stops node reuse (the writer falls back to allocating, the retired batches wait): hold one for one request only. In benchmarks, keep views out of the long-running top-level code (the JIT may keep its locals and temporaries alive to the end).
+
+## Minimal cache product (`Mycelis.Cache`)
+
+For the end-to-end comparison with Redis; not the final design (no memory-mapped files, no transactions API, no query language).
+
+- **`CacheStore`** (a `CollectionStore`, created by `CacheProduct.CreateStore`, the node's store factory): items have `KeyCount` long keys in `DataItem.Indexes` (key 0 unique) and the mesh key must be key 0 in canonical invariant decimal (`KeyOf`, `CanPut`). Indexes in an `IndexedCollection`, values appended to a `ValueLog` (64 MiB `byte[]` segments, never overwritten: the stand-in for memory-mapped files; replaced values stay until a feed or full copy builds a new log). Each mesh change = one index transaction, begun by the first `SetCore` and committed in `OnChanged`; `Load` (after `ClearCore`) and a feed build a new index and log (`Generation`, swapped atomically). Delete markers in a dictionary by key 0. `Items`/`Entries`/`ChangesSince` are built from the view (scan of the doc table).
+- **Reads bypass the node's lock:** `CacheStore.Read()` gives a `CacheRead` (a read lease plus the log), safe on any thread. The product reaches its store with `MeshNode.GetStore` (added for products with their own store; the node still calls the store under its lock).
+- **`CacheProduct`** operations (on the master, see its doc comment for the wire format): `get` (several key-0 values at once) and `query` (key index, inclusive range, limit). Puts and deletes are ordinary mesh changes. **`CacheClient`** wraps an `IMeshClient` (`EnsureCollectionAsync`, `PutAsync`/`PutManyAsync`, `DeleteAsync`, `GetAsync`/`GetManyAsync`, `QueryAsync`; failures throw `CacheException`).
+- **First local results** (3 nodes and the client on one 24-thread PC, 1M items of 100–300 bytes, 64 in flight): load ~300 K items/s (batches of 1000), get 300–500 K/s (p50 ~0.1 ms), query by customer ~67 K/s (76 items per answer), put ~20 K/s (p50 ~3 ms). Puts are bound by the mesh: a collection's changes run one at a time on the master, each waiting for a replica's ack. Against Redis 8 in WSL2 on the same PC (`results/`): Mycelis gets ~2× and queries ~7.5× faster (Redis: SMEMBERS + MGET), puts ~9× slower (Redis does not replicate), memory ~1.5× per copy.
 
 # Configuration store (`Mycelis.Config`)
 

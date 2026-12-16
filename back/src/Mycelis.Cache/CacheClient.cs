@@ -1,0 +1,120 @@
+using System.Buffers.Binary;
+using Mycelis.Mesh;
+
+namespace Mycelis.Cache;
+
+/// <summary>An item of a cache collection: its keys (key 0 unique) and value.</summary>
+public sealed record CacheItem(long[] Keys, byte[] Value);
+
+/// <summary>A cache operation the mesh did not carry out.</summary>
+public sealed class CacheException(string message) : Exception(message);
+
+/// <summary>
+/// The cache's client, over any <see cref="IMeshClient"/>: puts and deletes are mesh changes (confirmed once a
+/// replica holds them), reads are <see cref="CacheProduct"/> requests answered by the collection's master.
+/// </summary>
+public sealed class CacheClient(IMeshClient client)
+{
+    /// <summary>Adds the collection; true if added, false if it existed.</summary>
+    public async Task<bool> EnsureCollectionAsync(string collection, CancellationToken cancellationToken = default)
+    {
+        var result = await client.ChangeCollectionAsync(CollectionChange.Add(collection), cancellationToken).ConfigureAwait(false);
+        return result.Status switch
+        {
+            CollectionChangeStatus.Done => true,
+            CollectionChangeStatus.AlreadyExists => false,
+            _ => throw new CacheException($"Could not add {collection}: {result.Status}."),
+        };
+    }
+
+    public Task<long> PutAsync(string collection, long[] keys, byte[] value, CancellationToken cancellationToken = default) =>
+        PutManyAsync(collection, [new CacheItem(keys, value)], cancellationToken);
+
+    /// <summary>Inserts or replaces (by key 0) every item, as one change; returns its version.</summary>
+    public async Task<long> PutManyAsync(string collection, IReadOnlyList<CacheItem> items, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        var result = await client.PutManyAsync(collection, [.. items.Select(ToDataItem)], cancellationToken).ConfigureAwait(false);
+        return Checked(result, collection);
+    }
+
+    public async Task<long> DeleteAsync(string collection, long key, CancellationToken cancellationToken = default) =>
+        Checked(await client.DeleteAsync(collection, CacheStore.KeyOf(key), cancellationToken).ConfigureAwait(false), collection);
+
+    /// <summary>The value of the item whose key 0 is <paramref name="key"/>, or null.</summary>
+    public async Task<byte[]?> GetAsync(string collection, long key, CancellationToken cancellationToken = default) =>
+        (await GetManyAsync(collection, [key], cancellationToken).ConfigureAwait(false))[0];
+
+    /// <summary>The values of the items whose key 0 are <paramref name="keys"/>, null where absent, read together.</summary>
+    public async Task<byte[]?[]> GetManyAsync(string collection, long[] keys, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        var body = new byte[keys.Length * 8];
+        for (var i = 0; i < keys.Length; i++)
+        {
+            BinaryPrimitives.WriteInt64LittleEndian(body.AsSpan(i * 8), keys[i]);
+        }
+
+        var answer = await RequestAsync(collection, CacheProduct.GetOperation, body, cancellationToken).ConfigureAwait(false);
+        var values = new byte[]?[keys.Length];
+        var at = 0;
+        for (var i = 0; i < keys.Length; i++)
+        {
+            var length = BinaryPrimitives.ReadInt32LittleEndian(answer.AsSpan(at));
+            at += 4;
+            if (length >= 0)
+            {
+                values[i] = answer.AsSpan(at, length).ToArray();
+                at += length;
+            }
+        }
+
+        return values;
+    }
+
+    /// <summary>The items whose key <paramref name="keyIndex"/> is in [from, to], in key order, at most <paramref name="limit"/> (0 = all): key 0 and value.</summary>
+    public async Task<IReadOnlyList<(long Key, byte[] Value)>> QueryAsync(
+        string collection, int keyIndex, long from, long to, int limit = 0, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(keyIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(keyIndex, byte.MaxValue);
+        var body = new byte[21];
+        body[0] = (byte)keyIndex;
+        BinaryPrimitives.WriteInt64LittleEndian(body.AsSpan(1), from);
+        BinaryPrimitives.WriteInt64LittleEndian(body.AsSpan(9), to);
+        BinaryPrimitives.WriteInt32LittleEndian(body.AsSpan(17), limit);
+        var answer = await RequestAsync(collection, CacheProduct.QueryOperation, body, cancellationToken).ConfigureAwait(false);
+        var count = BinaryPrimitives.ReadInt32LittleEndian(answer);
+        var items = new (long, byte[])[count];
+        var at = 4;
+        for (var i = 0; i < count; i++)
+        {
+            var key = BinaryPrimitives.ReadInt64LittleEndian(answer.AsSpan(at));
+            var length = BinaryPrimitives.ReadInt32LittleEndian(answer.AsSpan(at + 8));
+            items[i] = (key, answer.AsSpan(at + 12, length).ToArray());
+            at += 12 + length;
+        }
+
+        return items;
+    }
+
+    private static DataItem ToDataItem(CacheItem item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        ArgumentOutOfRangeException.ThrowIfZero(item.Keys.Length, nameof(item));
+        return new DataItem(CacheStore.KeyOf(item.Keys[0]), item.Keys, item.Value);
+    }
+
+    private static long Checked(DataChangeResult result, string collection) =>
+        result.Status is DataChangeStatus.Done or DataChangeStatus.Unchanged
+            ? result.Version
+            : throw new CacheException($"Change to {collection} failed: {result.Status}.");
+
+    private async Task<byte[]> RequestAsync(string collection, string operation, byte[] body, CancellationToken cancellationToken)
+    {
+        var result = await client.RequestAsync(collection, operation, body, cancellationToken).ConfigureAwait(false);
+        return result.Status == ProductStatus.Done
+            ? result.Body
+            : throw new CacheException($"{operation} on {collection} failed: {result.Status} {result.Error}".TrimEnd());
+    }
+}

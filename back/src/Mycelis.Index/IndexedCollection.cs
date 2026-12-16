@@ -103,9 +103,10 @@ public sealed class IndexedCollection
 
     /// <summary>
     /// Replaces the whole content (a feed): documents numbered in input order, every index sorted and built
-    /// bottom-up (in parallel). <paramref name="keys"/>[k][i] is key k of document i; key 0 must be unique.
+    /// bottom-up (in parallel). <paramref name="keys"/>[k][i] is key k of document i; key 0 must be unique. Every
+    /// document gets the feed's version, or keeps the one of its location with <paramref name="keepVersions"/>.
     /// </summary>
-    public CollectionView Feed(long[][] keys, ReadOnlySpan<DocLocation> locations, double fill = 0.9)
+    public CollectionView Feed(long[][] keys, ReadOnlySpan<DocLocation> locations, double fill = 0.9, bool keepVersions = false)
     {
         ArgumentOutOfRangeException.ThrowIfNotEqual(keys.Length, KeyCount, nameof(keys));
         var n = locations.Length;
@@ -137,7 +138,7 @@ public sealed class IndexedCollection
                     row[k] = keys[k][i];
                 }
 
-                docs.Add(row, locations[i] with { Version = version });
+                docs.Add(row, keepVersions ? locations[i] : locations[i] with { Version = version });
             }
 
             var view = new CollectionView(version, trees, docs.Commit());
@@ -248,12 +249,15 @@ public sealed class CollectionTransaction : IDisposable
     public long BlocksCopied => indexes.Sum(w => w.NodesCopied) + docs.BlocksCopied;
 
     /// <summary>Inserts the document, or replaces the one with the same primary key (keys[0]). True if new.</summary>
-    public bool Put(ReadOnlySpan<long> keys, int segment, int offset, int length)
+    public bool Put(ReadOnlySpan<long> keys, int segment, int offset, int length) =>
+        Put(keys, new DocLocation(segment, offset, length, Version));
+
+    /// <summary>As <see cref="Put(ReadOnlySpan{long}, int, int, int)"/>, with the location's own version (e.g. the owner's numbering).</summary>
+    public bool Put(ReadOnlySpan<long> keys, DocLocation location)
     {
         ObjectDisposedException.ThrowIf(done, this);
         ArgumentOutOfRangeException.ThrowIfNotEqual(keys.Length, indexes.Length, nameof(keys));
-        ArgumentOutOfRangeException.ThrowIfNegative(length);
-        var location = new DocLocation(segment, offset, length, Version);
+        ArgumentOutOfRangeException.ThrowIfNegative(location.Length, nameof(location));
 
         if (indexes[0].TryGetFirst(keys[0], out var doc))
         {
