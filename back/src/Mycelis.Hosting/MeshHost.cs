@@ -10,7 +10,22 @@ public sealed class MeshHostOptions
 
     /// <summary>Creates the store of a collection; default <see cref="MemoryCollectionStore"/>.</summary>
     public Func<string, CollectionStore>? StoreFactory { get; init; }
+
+    /// <summary>
+    /// Creates the node's storage in its data directory (<c>Mesh:DataDirectory</c>, one folder per node); default
+    /// <see cref="JsonFileMeshStorage"/>. Not called without a data directory: the node then keeps everything in memory.
+    /// </summary>
+    public Func<string, MeshStorage>? StorageFactory { get; init; }
 }
+
+/// <summary>What a product can read before it plugs into <see cref="MeshHost"/>: its own settings, among others.</summary>
+/// <param name="Configuration">The host's configuration: <c>appsettings.json</c>, then environment variables, then the command line.</param>
+/// <param name="Self">The node's own address, resolved.</param>
+/// <param name="DataDirectory">
+/// The node's own data directory (<c>Mesh:DataDirectory</c>, one folder per node), where its storage keeps metadata and
+/// collections; a product may keep its own files in a sub-folder. Null when the node keeps everything in memory.
+/// </param>
+public sealed record MeshHostContext(IConfiguration Configuration, NodeAddress Self, string? DataDirectory);
 
 /// <summary>
 /// A mesh node as a web host: the node runs as a background service (TCP server and peer connections), the web part
@@ -19,9 +34,16 @@ public sealed class MeshHostOptions
 /// </summary>
 public static class MeshHost
 {
-    public static async Task RunAsync(string[] args, MeshHostOptions? hostOptions = null)
+    public static Task RunAsync(string[] args, MeshHostOptions? hostOptions = null) => RunAsync(args, _ => hostOptions ?? new MeshHostOptions());
+
+    /// <summary>
+    /// As <see cref="RunAsync(string[], MeshHostOptions?)"/>, with the product's hooks made from the host's configuration
+    /// (e.g. its own section, <c>--Cache:Keys=4</c>), once it is read and before the node is built.
+    /// </summary>
+    public static async Task RunAsync(string[] args, Func<MeshHostContext, MeshHostOptions> configure)
     {
         ArgumentNullException.ThrowIfNull(args);
+        ArgumentNullException.ThrowIfNull(configure);
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
         {
             Args = args,
@@ -35,18 +57,19 @@ public static class MeshHost
         var meshOptions = builder.Configuration.GetSection(MeshOptions.SectionName).Get<MeshOptions>() ?? new MeshOptions();
         var self = await NodeAddressResolver.ResolveAsync(meshOptions.Host, meshOptions.Port).ConfigureAwait(false);
         var inventory = await StaticNodeInventory.ResolveAsync(meshOptions.Nodes).ConfigureAwait(false);
+        var dataDirectory = meshOptions.NodeDataDirectory(self, AppContext.BaseDirectory);
+        var hostOptions = configure(new MeshHostContext(builder.Configuration, self, dataDirectory));
 
         builder.Services.AddSingleton(meshOptions);
         builder.Services.AddSingleton<INodeInventory>(inventory);
-        var dataDirectory = meshOptions.NodeDataDirectory(self, AppContext.BaseDirectory);
         builder.Services.AddSingleton(sp => new MeshNode(
             self,
             sp.GetRequiredService<INodeInventory>(),
             meshOptions,
             sp.GetRequiredService<ILogger<MeshNode>>(),
-            storeFactory: hostOptions?.StoreFactory,
-            storage: dataDirectory is null ? null : new JsonFileMeshStorage(dataDirectory),
-            product: hostOptions?.Product));
+            storeFactory: hostOptions.StoreFactory,
+            storage: dataDirectory is null ? null : (hostOptions.StorageFactory ?? (d => new JsonFileMeshStorage(d)))(dataDirectory),
+            product: hostOptions.Product));
         builder.Services.AddSingleton<ActiveMeshView>();
         builder.Services.AddHostedService<MeshService>();
 

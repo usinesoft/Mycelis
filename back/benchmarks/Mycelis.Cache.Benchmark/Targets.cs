@@ -45,7 +45,20 @@ internal sealed class MycelisTarget : ITarget
             new MeshClientOptions { PoolSize = connections, RequestTimeout = TimeSpan.FromSeconds(30) });
         await mesh.ConnectAsync().ConfigureAwait(false);
         var target = new MycelisTarget(mesh);
-        await target.cache.EnsureCollectionAsync(Collection).ConfigureAwait(false);
+
+        // A mesh that just started may still be electing its controller.
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                await target.cache.EnsureCollectionAsync(Collection).ConfigureAwait(false);
+                break;
+            }
+            catch (CacheException) when (attempt < 100)
+            {
+                await Task.Delay(100).ConfigureAwait(false);
+            }
+        }
 
         // The new master takes the collection over before it serves.
         for (var attempt = 0; ; attempt++)

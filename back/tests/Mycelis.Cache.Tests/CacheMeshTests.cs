@@ -72,6 +72,116 @@ public class CacheMeshTests
         }
     }
 
+    [Test, CancelAfter(60_000)]
+    public async Task A_mesh_with_mapped_values_restarts_with_its_data(CancellationToken cancellationToken)
+    {
+        var inventory = new StaticNodeInventory([.. FreePorts(3).Select(p => new NodeAddress(IPAddress.Loopback, p))]);
+        var root = Directory.CreateTempSubdirectory("mycelis-cache-mesh-").FullName;
+        string FolderOf(NodeAddress node) => Path.Combine(root, node.Port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        MeshNode[] Start()
+        {
+            MeshNode[] started = [.. inventory.Nodes.Select(a =>
+            {
+                var product = new CacheProduct(2, Path.Combine(FolderOf(a), "cache"), flushToDisk: false) { SegmentSize = 1 << 16 };
+                return new MeshNode(a, inventory, Options, storeFactory: product.CreateStore, storage: new LogFileMeshStorage(FolderOf(a), flushToDisk: false), product: product);
+            })];
+            foreach (var node in started)
+            {
+                node.Start();
+            }
+
+            return started;
+        }
+
+        var nodes = Start();
+        try
+        {
+            await using (var mesh = new MeshClient(inventory.Nodes, new MeshClientOptions { HealthCheckInterval = TimeSpan.Zero }))
+            {
+                var cache = new CacheClient(mesh);
+                while (!await TryEnsureAsync(cache, "orders", cancellationToken))
+                {
+                    await Task.Delay(50, cancellationToken);
+                }
+
+                for (var batch = 0; batch < 10; batch++)
+                {
+                    await cache.PutManyAsync("orders", [.. Enumerable.Range(batch * 100, 100).Select(i => new CacheItem([i, i % 10], Encoding.UTF8.GetBytes($"order {i} " + new string('o', 200))))], cancellationToken);
+                }
+
+                await cache.DeleteAsync("orders", 7, cancellationToken);
+                await cache.PutAsync("orders", [8, 3], "eight"u8.ToArray(), cancellationToken);
+                var master = nodes.Single(n => n.Metadata.MasterOf("orders") == n.Self);
+                while (nodes.Any(n => n.GetDataVersion("orders") != master.GetDataVersion("orders")))
+                {
+                    await Task.Delay(20, cancellationToken);
+                }
+            }
+
+            var versions = nodes.Select(n => n.GetDataVersion("orders")).ToArray();
+            foreach (var node in nodes)
+            {
+                await node.DisposeAsync();
+            }
+
+            nodes = Start();
+            await using (var mesh = new MeshClient(inventory.Nodes, new MeshClientOptions { HealthCheckInterval = TimeSpan.Zero }))
+            {
+                var cache = new CacheClient(mesh);
+                byte[]?[] values;
+                while (true)
+                {
+                    try
+                    {
+                        values = await cache.GetManyAsync("orders", [7, 8, 999], cancellationToken);
+                        break;
+                    }
+                    catch (Exception e) when (e is CacheException or MeshClientException)
+                    {
+                        await Task.Delay(50, cancellationToken);
+                    }
+                }
+
+                using (Assert.EnterMultipleScope())
+                {
+                    Assert.That(nodes.Select(n => n.GetDataVersion("orders")), Is.EqualTo(versions));
+                    Assert.That(values[0], Is.Null);
+                    Assert.That(values[1], Is.EqualTo("eight"u8.ToArray()));
+                    Assert.That(Encoding.UTF8.GetString(values[2]!), Does.StartWith("order 999 "));
+                    Assert.That((await cache.QueryAsync("orders", 1, 3, 3, cancellationToken: cancellationToken)).Select(i => i.Key), Does.Contain(8L));
+                    foreach (var node in nodes)
+                    {
+                        var store = (CacheStore)node.GetStore("orders")!;
+                        Assert.That(store.Count, Is.EqualTo(999), node.Self.ToString());
+                        Assert.That(store.ValueBytes.Reserved, Is.GreaterThan(0), "values in files");
+                    }
+                }
+            }
+        }
+        finally
+        {
+            foreach (var node in nodes)
+            {
+                await node.DisposeAsync();
+            }
+
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static async Task<bool> TryEnsureAsync(CacheClient cache, string collection, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await cache.EnsureCollectionAsync(collection, cancellationToken);
+            return true;
+        }
+        catch (Exception e) when (e is CacheException or MeshClientException)
+        {
+            return false;
+        }
+    }
+
     private static int[] FreePorts(int count)
     {
         TcpListener[] listeners = [.. Enumerable.Range(0, count).Select(_ => new TcpListener(IPAddress.Loopback, 0))];

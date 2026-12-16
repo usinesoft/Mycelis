@@ -80,6 +80,12 @@ public sealed class IndexedCollection
     /// <summary>Node reuse statistics (read them while no transaction runs).</summary>
     public PoolStats Pool => new(pool.Reused, pool.Allocated, pool.Waiting, pool.Free);
 
+    /// <summary>
+    /// Whether a reader holds a lease now (a full fence first). Once the owner stopped handing out this collection (it
+    /// published another one, and readers check that after <see cref="Read"/>), false means no reader will use it again.
+    /// </summary>
+    public bool HasReaders => readers.OldestRead() != long.MaxValue;
+
     /// <summary>The latest view, kept intact until the lease is disposed.</summary>
     public ReadLease Read()
     {

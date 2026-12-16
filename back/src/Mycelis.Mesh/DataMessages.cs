@@ -365,6 +365,11 @@ internal static class DataMessages
         uint id, string collection, SnapshotKind kind, long version, long baseVersion, IReadOnlyList<LineageSegment> lineage, IReadOnlyList<DataEntry> entries) =>
         Build(w => w.Id(id).Name(collection).Byte((byte)kind).Int64(version).Int64(baseVersion).Lineage(lineage).Entries(entries));
 
+    /// <summary>A snapshot body without request id: a record of <see cref="LogFileMeshStorage"/>.</summary>
+    public static byte[] SerializeSnapshotBody(
+        string collection, SnapshotKind kind, long version, long baseVersion, IReadOnlyList<LineageSegment> lineage, IReadOnlyList<DataEntry> entries) =>
+        Build(w => w.Name(collection).Byte((byte)kind).Int64(version).Int64(baseVersion).Lineage(lineage).Entries(entries));
+
     public static byte[] SerializeContent(uint id, MeshMetadata metadata, IReadOnlyList<CollectionDataStatus> data) =>
         Build(w =>
         {

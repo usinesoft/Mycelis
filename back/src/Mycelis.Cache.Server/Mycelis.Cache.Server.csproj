@@ -7,6 +7,7 @@
     <PublishAot>true</PublishAot>
     <InvariantGlobalization>true</InvariantGlobalization>
     <ServerGarbageCollection>true</ServerGarbageCollection>
+    <EnableConfigurationBindingGenerator>true</EnableConfigurationBindingGenerator>
     <!-- Same SDK-bundled ILCompiler advisory as Mycelis.csproj: remove once the .NET SDK is updated. -->
     <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1903</WarningsNotAsErrors>
   </PropertyGroup>

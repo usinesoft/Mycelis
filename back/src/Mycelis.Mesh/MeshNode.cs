@@ -643,6 +643,15 @@ public sealed partial class MeshNode : IAsyncDisposable
         }
 
         await Task.WhenAll(clients.Values).ConfigureAwait(false);
+        foreach (var state in stores.Values)
+        {
+            lock (state.Sync)
+            {
+                state.Store.Dispose();
+            }
+        }
+
+        storage?.Dispose();
         logger.LogInformation("Mesh node {Self} stopped", Self);
     }
 

@@ -167,15 +167,21 @@ public class JsonFileMeshStorageTests
     }
 }
 
-/// <summary>Saved state over real loopback sockets: restarts and failed saves.</summary>
+/// <summary>Saved state over real loopback sockets: restarts and failed saves, with each storage.</summary>
 [CancelAfter(20_000)]
-public class MeshPersistenceTests
+[TestFixture(false)]
+[TestFixture(true)]
+public class MeshPersistenceTests(bool log)
 {
     private static DataItem Item(string key, string value) => new(key, [], Encoding.UTF8.GetBytes(value));
 
-    private static async Task<TestMesh> StartAsync(int count, CancellationToken cancellationToken, params string[] collections)
+    private MeshStorage Open(string directory) => log ? new LogFileMeshStorage(directory) : new JsonFileMeshStorage(directory);
+
+    private string Extension => log ? ".log" : ".json";
+
+    private async Task<TestMesh> StartAsync(int count, CancellationToken cancellationToken, params string[] collections)
     {
-        var mesh = TestMesh.Create(count, TempDirectory.Create());
+        var mesh = TestMesh.Create(count, TempDirectory.Create(), storageFactory: Open);
         mesh.StartAll();
         await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
         await mesh.WaitUntilAllActiveAsync(cancellationToken);
@@ -211,7 +217,12 @@ public class MeshPersistenceTests
         Assert.That((await mesh[0].ExecuteCollectionChangeAsync(CollectionChange.Remove("users"), cancellationToken)).Status, Is.EqualTo(CollectionChangeStatus.Done));
         var metadataVersion = mesh[0].Metadata.Version;
 
-        var saved = new JsonFileMeshStorage(Path.GetDirectoryName(CollectionsDirectory(mesh, mesh[rank]))!).LoadCollections().Single(c => c.Name == "orders");
+        StoredCollection saved;
+        using (var storage = Open(Path.GetDirectoryName(CollectionsDirectory(mesh, mesh[rank]))!))
+        {
+            saved = storage.LoadCollections().Single(c => c.Name == "orders");
+        }
+
         mesh.StartAgain(rank);
         var restarted = mesh[rank];
         var reloaded = (restarted.GetDataVersion("orders"), restarted.GetItem("orders", "a"));
@@ -272,7 +283,7 @@ public class MeshPersistenceTests
         await using var mesh = await StartAsync(3, cancellationToken, "orders");
         var master = mesh.Nodes.Single(n => n.Self == mesh[0].Metadata.MasterOf("orders"));
         // A directory where the master's file goes makes its save fail.
-        var blocker = Path.Combine(CollectionsDirectory(mesh, master), JsonFileMeshStorage.FileNameOf("orders") + ".json");
+        var blocker = Path.Combine(CollectionsDirectory(mesh, master), JsonFileMeshStorage.FileNameOf("orders") + Extension);
         Directory.CreateDirectory(blocker);
 
         var failed = await mesh.Nodes.First(n => n != master).PutAsync("orders", Item("a", "1"), cancellationToken);
@@ -285,6 +296,101 @@ public class MeshPersistenceTests
             Assert.That((failed.Status, failed.Version), Is.EqualTo((DataChangeStatus.StorageFailed, 0L)));
             Assert.That(versions, Is.All.EqualTo(0));
             Assert.That((done.Status, done.Version), Is.EqualTo((DataChangeStatus.Done, 1L)));
+        }
+    }
+}
+
+public class LogFileMeshStorageTests
+{
+    private string directory = null!;
+
+    [SetUp]
+    public void SetUp() => directory = TempDirectory.Create();
+
+    [TearDown]
+    public void TearDown() => TempDirectory.Delete(directory);
+
+    private static DataItem Item(string key, string value) => new(key, [1, 2], Encoding.UTF8.GetBytes(value));
+
+    private static readonly LineageSegment[] Lineage = [new(new NodeAddress(IPAddress.Loopback, 6100), 1)];
+
+    [Test]
+    public void Changes_are_appended_and_reloaded_into_one_copy()
+    {
+        using (var storage = new LogFileMeshStorage(directory))
+        {
+            storage.SaveCollection(new StoredCollection("orders", 1, 1, Lineage, [new DataEntry("a", 1, Item("a", "1")), new DataEntry("b", 1, Item("b", "1"))]));
+            storage.SaveChanges(new StoredCollection("orders", 2, 1, Lineage, [new DataEntry("a", 2, Item("a", "2")), new DataEntry("b", 2, null)]), () => throw new AssertionException("no whole copy"));
+            storage.SaveChanges(new StoredCollection("orders", 3, 1, Lineage, [new DataEntry("c", 3, Item("c", "3")), new DataEntry("a", 1, Item("a", "old"))]), () => throw new AssertionException("no whole copy"));
+            storage.SaveChanges(new StoredCollection("users", 1, 0, Lineage, [new DataEntry("u", 1, Item("u", "1"))]), () => throw new AssertionException("no whole copy"));
+        }
+
+        var path = new LogFileMeshStorage(directory).PathOf("orders");
+        var before = new FileInfo(path).Length;
+        IReadOnlyList<StoredCollection> loaded;
+        using (var storage = new LogFileMeshStorage(directory))
+        {
+            loaded = storage.LoadCollections();
+        }
+
+        var orders = loaded.Single(c => c.Name == "orders");
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((orders.Version, orders.BaseVersion, orders.Lineage), Is.EqualTo((3L, 1L, Lineage)));
+            Assert.That(orders.Entries, Is.EquivalentTo(new[] { new DataEntry("a", 2, Item("a", "2")), new DataEntry("b", 2, null), new DataEntry("c", 3, Item("c", "3")) }), "an older entry does not win");
+            Assert.That(loaded.Single(c => c.Name == "users").Entries.Single().Key, Is.EqualTo("u"), "a first save may be a change");
+            Assert.That(new FileInfo(path).Length, Is.LessThan(before), "compacted at load");
+        }
+    }
+
+    [Test]
+    public void A_record_cut_short_at_the_end_is_dropped_and_other_damage_reported()
+    {
+        string path;
+        using (var storage = new LogFileMeshStorage(directory))
+        {
+            storage.SaveCollection(new StoredCollection("orders", 1, 1, Lineage, [new DataEntry("a", 1, Item("a", "1"))]));
+            storage.SaveChanges(new StoredCollection("orders", 2, 1, Lineage, [new DataEntry("b", 2, Item("b", "2"))]), () => []);
+            path = storage.PathOf("orders");
+        }
+
+        var whole = File.ReadAllBytes(path);
+        File.WriteAllBytes(path, whole[..^3]);
+        StoredCollection torn;
+        using (var storage = new LogFileMeshStorage(directory))
+        {
+            torn = storage.LoadCollections().Single();
+        }
+
+        var damaged = (byte[])whole.Clone();
+        damaged[^5] ^= 0xFF;
+        damaged[12] ^= 0xFF;
+        File.WriteAllBytes(path, damaged);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((torn.Version, torn.Entries.Select(e => e.Key)), Is.EqualTo((1L, new[] { "a" })), "the last change never completed");
+            Assert.That(() => new LogFileMeshStorage(directory).LoadCollections(), Throws.InstanceOf<InvalidDataException>());
+        }
+    }
+
+    [Test]
+    public void A_whole_copy_replaces_the_log_and_a_removal_deletes_it()
+    {
+        using var storage = new LogFileMeshStorage(directory);
+        storage.SaveChanges(new StoredCollection("orders", 1, 0, Lineage, [new DataEntry("a", 1, Item("a", "1"))]), () => []);
+        storage.SaveCollection(new StoredCollection("orders", 5, 5, Lineage, [.. Enumerable.Range(0, 70_000).Select(i => new DataEntry($"k{i}", 5, Item($"k{i}", "v")))]));
+        storage.SaveChanges(new StoredCollection("orders", 6, 5, Lineage, [new DataEntry("k0", 6, null)]), () => []);
+        storage.SaveChanges(new StoredCollection("gone", 1, 0, Lineage, []), () => []);
+        storage.DeleteCollection("gone");
+
+        var loaded = storage.LoadCollections();
+        var orders = loaded.Single();
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((orders.Name, orders.Version, orders.BaseVersion), Is.EqualTo(("orders", 6L, 5L)));
+            Assert.That(orders.Entries, Has.Count.EqualTo(70_000), "over several records");
+            Assert.That(orders.Entries.Single(e => e.Key == "k0").IsDeleted, Is.True);
+            Assert.That(orders.Entries.Any(e => e.Key == "a"), Is.False);
         }
     }
 }

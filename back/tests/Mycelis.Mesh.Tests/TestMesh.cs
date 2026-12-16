@@ -14,12 +14,20 @@ internal sealed class TestMesh : IAsyncDisposable
 
     private readonly MeshProduct? product;
 
+    private readonly Func<string, MeshStorage> storageFactory;
+
     // Datacenter/rack per node address, when given.
     private readonly Dictionary<NodeAddress, NodeLocation> locations = [];
 
     private TestMesh(
-        IReadOnlyList<NodeAddress> addresses, string? storageRoot, MeshProduct? product, IReadOnlyList<NodeLocation>? locations = null, IReadOnlyList<int>? outboundOnly = null)
+        IReadOnlyList<NodeAddress> addresses,
+        string? storageRoot,
+        MeshProduct? product,
+        IReadOnlyList<NodeLocation>? locations = null,
+        IReadOnlyList<int>? outboundOnly = null,
+        Func<string, MeshStorage>? storageFactory = null)
     {
+        this.storageFactory = storageFactory ?? (directory => new JsonFileMeshStorage(directory));
         var sorted = addresses.Order().ToList();
         inventory = new StaticNodeInventory(addresses, (outboundOnly ?? []).Select(rank => sorted[rank]));
         StorageRoot = storageRoot;
@@ -38,7 +46,7 @@ internal sealed class TestMesh : IAsyncDisposable
 
     private MeshNode CreateNode(NodeAddress address)
     {
-        var storage = StorageRoot is null ? null : new JsonFileMeshStorage(Path.Combine(StorageRoot, address.Port.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        var storage = StorageRoot is null ? null : storageFactory(Path.Combine(StorageRoot, address.Port.ToString(System.Globalization.CultureInfo.InvariantCulture)));
         var options = Options;
         if (locations.TryGetValue(address, out var location))
         {
@@ -102,9 +110,15 @@ internal sealed class TestMesh : IAsyncDisposable
     /// <param name="product">If given, plugged into every node.</param>
     /// <param name="locations">If given, the datacenter and rack of the node of each rank.</param>
     /// <param name="outboundOnly">Ranks of the nodes that only open connections.</param>
+    /// <param name="storageFactory">The storage of a node's directory; default <see cref="JsonFileMeshStorage"/>.</param>
     public static TestMesh Create(
-        int count, string? storageRoot = null, MeshProduct? product = null, IReadOnlyList<NodeLocation>? locations = null, IReadOnlyList<int>? outboundOnly = null) =>
-        new([.. FreeLoopbackPorts(count).Select(port => new NodeAddress(IPAddress.Loopback, port))], storageRoot, product, locations, outboundOnly);
+        int count,
+        string? storageRoot = null,
+        MeshProduct? product = null,
+        IReadOnlyList<NodeLocation>? locations = null,
+        IReadOnlyList<int>? outboundOnly = null,
+        Func<string, MeshStorage>? storageFactory = null) =>
+        new([.. FreeLoopbackPorts(count).Select(port => new NodeAddress(IPAddress.Loopback, port))], storageRoot, product, locations, outboundOnly, storageFactory);
 
     /// <summary>Whether two nodes can be connected (not both outbound-only).</summary>
     public bool CanConnect(MeshNode a, MeshNode b) => !(inventory.OutboundOnly.Contains(a.Self) && inventory.OutboundOnly.Contains(b.Self));

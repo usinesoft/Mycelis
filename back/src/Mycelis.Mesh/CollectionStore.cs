@@ -67,8 +67,13 @@ public sealed record DataEntry(string Key, long Version, DataItem? Item)
 /// thread-safe: <see cref="MeshNode"/> serializes every call on a store, except the building of a feed, which touches
 /// only the feed until its switch.
 /// </para>
+/// <para>
+/// <b>Persistence.</b> By default the node's <see cref="MeshStorage"/> saves the entries. A store that keeps its own
+/// files (<see cref="PersistsItself"/>) saves each change in <see cref="Save"/> (a feed in <see cref="SwitchCore"/>),
+/// before it takes effect, and reloads them in <see cref="Restore"/>; the node's storage then keeps only the lineage.
+/// </para>
 /// </summary>
-public abstract class CollectionStore
+public abstract class CollectionStore : IDisposable
 {
     /// <param name="version">The version of the data the store starts with (a persisted store reloads it).</param>
     /// <param name="baseVersion">The version made by the last feed the data had, 0 if none.</param>
@@ -92,6 +97,13 @@ public abstract class CollectionStore
 
     /// <summary>Number of items (delete markers not included).</summary>
     public abstract int Count { get; }
+
+    /// <summary>
+    /// Whether the store saves its own content (<see cref="Save"/>, <see cref="Restore"/>): the node's storage then
+    /// keeps only what the store does not know (the lineage), and an exception from a change (an <see cref="IOException"/>
+    /// or <see cref="UnauthorizedAccessException"/>) means it could not be saved, and nothing changed.
+    /// </summary>
+    public virtual bool PersistsItself => false;
 
     /// <summary>Every item, with its version (delete markers not included).</summary>
     public abstract IReadOnlyList<DataEntry> Items { get; }
@@ -170,6 +182,7 @@ public abstract class CollectionStore
             SetCore(new DataEntry(operation.Key!, version, operation.Item));
         }
 
+        Save(version, BaseVersion);
         Version = version;
         OnChanged();
     }
@@ -220,6 +233,7 @@ public abstract class CollectionStore
             }
         }
 
+        Save(version, BaseVersion);
         Version = version;
         OnChanged();
     }
@@ -240,9 +254,48 @@ public abstract class CollectionStore
             SetCore(entry);
         }
 
+        Save(version, baseVersion);
         Version = version;
         BaseVersion = baseVersion;
         OnChanged();
+    }
+
+    /// <summary>
+    /// At the node's start, for a collection of its saved metadata: reloads the content this store saved itself
+    /// (<see cref="PersistsItself"/>; none: it stays empty at version 0).
+    /// </summary>
+    public void Restore()
+    {
+        var (version, baseVersion) = RestoreCore();
+        ArgumentOutOfRangeException.ThrowIfNegative(baseVersion);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(baseVersion, version);
+        Version = version;
+        BaseVersion = baseVersion;
+        OnChanged();
+    }
+
+    /// <summary>The collection was renamed: a store that keeps its own files records the new name.</summary>
+    public virtual void Renamed(string name)
+    {
+    }
+
+    /// <summary>
+    /// The collection was removed (or, at the node's start, is no longer in the metadata): a store that keeps its own
+    /// files deletes them, also when it was never restored. The store is not used for changes any more.
+    /// </summary>
+    public virtual void Removed()
+    {
+    }
+
+    public void Dispose()
+    {
+        Dispose(true);
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>Releases the store's files (the node disposes its stores when it stops).</summary>
+    protected virtual void Dispose(bool disposing)
+    {
     }
 
     /// <summary>Stores <paramref name="entry"/> under its key, replacing what was there (item or delete marker).</summary>
@@ -254,10 +307,26 @@ public abstract class CollectionStore
     /// <summary>A builder for a new content at <paramref name="version"/>, apart from the current one.</summary>
     protected abstract CollectionFeed CreateFeed(long version);
 
-    /// <summary>Makes the content built by <paramref name="feed"/> the store's content, in one step.</summary>
+    /// <summary>
+    /// Makes the content built by <paramref name="feed"/> the store's content, in one step. A store that keeps its own
+    /// files saves the new content first; if that fails it throws and keeps the current content.
+    /// </summary>
     protected abstract void SwitchCore(CollectionFeed feed);
 
-    /// <summary>Called after every change of content or version (a persistent store saves here).</summary>
+    /// <summary>
+    /// Called after the <see cref="SetCore"/> calls of a change (or of a full copy, after <see cref="ClearCore"/>), before
+    /// it takes effect: a store that keeps its own files saves the change here, as version <paramref name="version"/>
+    /// whose last feed made <paramref name="baseVersion"/>. If it throws, the change does not happen: the store must
+    /// drop what <see cref="SetCore"/> and <see cref="ClearCore"/> prepared.
+    /// </summary>
+    protected virtual void Save(long version, long baseVersion)
+    {
+    }
+
+    /// <summary>Reloads the saved content (<see cref="Restore"/>); returns its version and base version.</summary>
+    protected virtual (long Version, long BaseVersion) RestoreCore() => (0, 0);
+
+    /// <summary>Called after every change of content or version.</summary>
     protected virtual void OnChanged()
     {
     }

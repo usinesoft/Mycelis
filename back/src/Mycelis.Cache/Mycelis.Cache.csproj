@@ -3,6 +3,8 @@
   <!-- Experiment: the cache product on the mesh (long keys + opaque values, B+tree indexes). Server hooks, store and client. -->
   <PropertyGroup>
     <IsAotCompatible>true</IsAotCompatible>
+    <!-- Values are read through pointers into memory-mapped files (MappedValueLog). -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>

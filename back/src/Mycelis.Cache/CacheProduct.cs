@@ -15,14 +15,25 @@ namespace Mycelis.Cache;
 /// answer = count (int32 LE), then per item key 0 (int64 LE), value length (int32 LE) and value, in key order.</item>
 /// </list>
 /// </summary>
-public sealed class CacheProduct(int keyCount = 3) : MeshProduct
+/// <param name="keyCount">Keys per item.</param>
+/// <param name="directory">
+/// Where the stores keep their values, in memory-mapped files (one folder per collection); null to keep them in memory.
+/// </param>
+/// <param name="flushToDisk">Whether each change is flushed to disk before it is confirmed (else to the OS only).</param>
+public sealed class CacheProduct(int keyCount = 3, string? directory = null, bool flushToDisk = true) : MeshProduct
 {
     public const string GetOperation = "get";
     public const string QueryOperation = "query";
 
     public int KeyCount { get; } = keyCount;
 
-    public CollectionStore CreateStore(string collection) => new CacheStore(KeyCount);
+    public string? Directory { get; } = directory;
+
+    /// <summary>Size of a value segment file (a larger change makes a larger one).</summary>
+    public int SegmentSize { get; init; } = MappedValueLog.DefaultSegmentSize;
+
+    public CollectionStore CreateStore(string collection) =>
+        new CacheStore(KeyCount, Directory is null ? null : new CacheFiles(Directory, collection, flushToDisk, SegmentSize));
 
     public override Task<ProductReply> HandleRequestAsync(MeshNode node, ProductRequest request, CancellationToken cancellationToken)
     {

@@ -58,6 +58,9 @@ public sealed partial class MeshNode
         /// <summary>The masters this node's data came from, oldest first.</summary>
         public LineageSegment[] Lineage { get; set; } = lineage;
 
+        /// <summary>For a store that persists itself: the lineage last saved in the node's storage (null: none yet).</summary>
+        public LineageSegment[]? SavedLineage { get; set; }
+
         /// <summary>As master: caught up with the most advanced active peer, so it may serve changes and reads.</summary>
         public volatile bool Ready;
 
@@ -403,11 +406,9 @@ public sealed partial class MeshNode
         bool saved;
         lock (state.Sync)
         {
-            saved = TrySave(state, version, state.Store.BaseVersion, lineage, () => Merged(state.Store, AsEntries(change.Operations, version)));
-            if (saved)
-            {
-                state.Store.Apply(change.Operations, version);
-            }
+            var changed = AsEntries(change.Operations, version);
+            saved = TryChange(
+                state, version, state.Store.BaseVersion, lineage, () => Merged(state.Store, changed), changed, () => state.Store.Apply(change.Operations, version));
         }
 
         if (!saved)
@@ -511,12 +512,10 @@ public sealed partial class MeshNode
 
             lock (state.Sync)
             {
-                if (!TrySave(state, version, version, state.Lineage, () => Fed(items, version)))
+                if (!TryChange(state, version, version, state.Lineage, () => Fed(items, version), null, feed.Commit))
                 {
                     return false;
                 }
-
-                feed.Commit();
             }
         }
 
@@ -530,7 +529,10 @@ public sealed partial class MeshNode
     /// state's lock): what a node confirms or replicates is on its disk. Returns false if it could not be saved; the
     /// change must then not be made.
     /// </summary>
-    private bool TrySave(CollectionState state, long version, long baseVersion, LineageSegment[] lineage, Func<IReadOnlyList<DataEntry>> entries)
+    /// <param name="entries">Every entry after the change, computed only if the storage keeps whole copies.</param>
+    /// <param name="changed">The entries the change sets, if it amends the saved copy; null to replace it whole.</param>
+    private bool TrySave(
+        CollectionState state, long version, long baseVersion, LineageSegment[] lineage, Func<IReadOnlyList<DataEntry>> entries, IReadOnlyList<DataEntry>? changed = null)
     {
         if (storage is null || state.Removed)
         {
@@ -539,7 +541,24 @@ public sealed partial class MeshNode
 
         try
         {
-            storage.SaveCollection(new StoredCollection(state.Name, version, baseVersion, lineage, entries()));
+            if (state.Store.PersistsItself)
+            {
+                // The store saves its entries itself: keep only the lineage, when it changed.
+                if (state.SavedLineage is null || !state.SavedLineage.SequenceEqual(lineage))
+                {
+                    storage.SaveCollection(new StoredCollection(state.Name, version, baseVersion, lineage, []));
+                    state.SavedLineage = lineage;
+                }
+            }
+            else if (changed is not null)
+            {
+                storage.SaveChanges(new StoredCollection(state.Name, version, baseVersion, lineage, changed), entries);
+            }
+            else
+            {
+                storage.SaveCollection(new StoredCollection(state.Name, version, baseVersion, lineage, entries()));
+            }
+
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -547,6 +566,50 @@ public sealed partial class MeshNode
             logger.LogError(e, "{Collection}: could not save v{Version}", state.Name, version);
             return false;
         }
+    }
+
+    /// <summary>
+    /// <see cref="TrySave"/>, then makes <paramref name="change"/> (under the state's lock). A store that persists itself
+    /// saves in the change: an I/O failure there leaves it unchanged, and returns false like a failed save.
+    /// </summary>
+    private bool TryChange(
+        CollectionState state,
+        long version,
+        long baseVersion,
+        LineageSegment[] lineage,
+        Func<IReadOnlyList<DataEntry>> entries,
+        IReadOnlyList<DataEntry>? changed,
+        Action change)
+    {
+        if (!TrySave(state, version, baseVersion, lineage, entries, changed))
+        {
+            return false;
+        }
+
+        try
+        {
+            change();
+            return true;
+        }
+        catch (Exception e) when (state.Store.PersistsItself && e is IOException or UnauthorizedAccessException)
+        {
+            logger.LogError(e, "{Collection}: the store could not save v{Version}", state.Name, version);
+            return false;
+        }
+    }
+
+    private void RemoveStore(CollectionStore store, string collection)
+    {
+        try
+        {
+            store.Removed();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            logger.LogError(e, "{Collection}: the store could not delete its files", collection);
+        }
+
+        store.Dispose();
     }
 
     private bool TrySaveMetadata(MeshMetadata saved)
@@ -596,8 +659,8 @@ public sealed partial class MeshNode
         return [.. all.Values];
     }
 
-    private static IEnumerable<DataEntry> AsEntries(IReadOnlyList<DataOperation> operations, long version) =>
-        operations.Select(o => new DataEntry(o.Key!, version, o.Item));
+    private static IReadOnlyList<DataEntry> AsEntries(IReadOnlyList<DataOperation> operations, long version) =>
+        [.. operations.Select(o => new DataEntry(o.Key!, version, o.Item))];
 
     private static IReadOnlyList<DataEntry> Fed(IReadOnlyList<DataItem> items, long version) =>
         [.. items.Select(i => new DataEntry(i.Key!, version, i))];
@@ -627,13 +690,23 @@ public sealed partial class MeshNode
             {
                 var store = storeFactory(name);
                 LineageSegment[] lineage = [];
-                if (collections.Remove(name, out var collection))
+                var found = collections.Remove(name, out var collection);
+                if (found)
                 {
-                    store.Load(collection.Entries, collection.Version, collection.BaseVersion);
-                    lineage = [.. collection.Lineage];
+                    lineage = [.. collection!.Lineage];
                 }
 
-                stores[name] = new CollectionState(name, store, lineage);
+                if (store.PersistsItself)
+                {
+                    // The store reloads its own files; the node's storage keeps only the lineage.
+                    store.Restore();
+                }
+                else if (found)
+                {
+                    store.Load(collection!.Entries, collection.Version, collection.BaseVersion);
+                }
+
+                stores[name] = new CollectionState(name, store, lineage) { SavedLineage = found ? lineage : null };
             }
 
             reconciled = saved;
@@ -642,6 +715,7 @@ public sealed partial class MeshNode
         foreach (var orphan in collections.Keys)
         {
             TryDeleteSaved(orphan);
+            RemoveStore(storeFactory(orphan), orphan);
         }
 
         Volatile.Write(ref metadata, saved);
@@ -756,8 +830,7 @@ public sealed partial class MeshNode
                 var local = state.Store.Version;
                 if (change.Kind == DataChangeKind.Feed && version > local && state.Store.CanFeed(change.Items))
                 {
-                    saveFailed = !TrySave(state, version, version, [.. lineage], () => Fed(change.Items, version));
-                    if (!saveFailed)
+                    saveFailed = !TryChange(state, version, version, [.. lineage], () => Fed(change.Items, version), null, () =>
                     {
                         using var feed = state.Store.BeginFeed(version);
                         foreach (var item in change.Items)
@@ -766,6 +839,9 @@ public sealed partial class MeshNode
                         }
 
                         feed.Commit();
+                    });
+                    if (!saveFailed)
+                    {
                         state.Lineage = [.. lineage];
                         applied = true;
                     }
@@ -773,11 +849,11 @@ public sealed partial class MeshNode
                 else if (change.Kind == DataChangeKind.Apply && version == local + 1 && IsPrefix(state.Lineage, local, lineage, version)
                     && change.Operations.All(state.Store.CanApply))
                 {
-                    saveFailed = !TrySave(
-                        state, version, state.Store.BaseVersion, [.. lineage], () => Merged(state.Store, AsEntries(change.Operations, version)));
+                    var changed = AsEntries(change.Operations, version);
+                    saveFailed = !TryChange(
+                        state, version, state.Store.BaseVersion, [.. lineage], () => Merged(state.Store, changed), changed, () => state.Store.Apply(change.Operations, version));
                     if (!saveFailed)
                     {
-                        state.Store.Apply(change.Operations, version);
                         state.Lineage = [.. lineage];
                         applied = true;
                     }
@@ -1081,23 +1157,22 @@ public sealed partial class MeshNode
 
             if (kind == SnapshotKind.Changes && version >= state.Store.Version && IsPrefix(state.Lineage, state.Store.Version, theirs, version))
             {
-                if (!TrySave(state, version, state.Store.BaseVersion, [.. theirs], () => Merged(state.Store, entries, keepNewer: true)))
+                if (!TryChange(
+                    state, version, state.Store.BaseVersion, [.. theirs], () => Merged(state.Store, entries, keepNewer: true), entries, () => state.Store.CatchUp(entries, version)))
                 {
                     return false;
                 }
 
-                state.Store.CatchUp(entries, version);
                 state.Lineage = [.. theirs];
                 logger.LogInformation("{Collection}: caught up to v{Version} with {Count} entries from {Remote}", collection, version, entries.Count, connection.Remote);
             }
             else if (kind == SnapshotKind.Full && (version > state.Store.Version || !state.Lineage.SequenceEqual(theirs)))
             {
-                if (!TrySave(state, version, baseVersion, [.. theirs], () => entries))
+                if (!TryChange(state, version, baseVersion, [.. theirs], () => entries, null, () => state.Store.Load(entries, version, baseVersion)))
                 {
                     return false;
                 }
 
-                state.Store.Load(entries, version, baseVersion);
                 state.Lineage = [.. theirs];
                 logger.LogInformation("{Collection}: loaded v{Version} ({Count} entries) from {Remote}", collection, version, entries.Count, connection.Remote);
             }
@@ -1216,6 +1291,8 @@ public sealed partial class MeshNode
                 lock (renamed.Sync)
                 {
                     renamed.Name = added[0];
+                    renamed.Store.Renamed(added[0]);
+                    renamed.SavedLineage = null;
                     if (storage is not null
                         && TrySave(renamed, renamed.Store.Version, renamed.Store.BaseVersion, renamed.Lineage, () => renamed.Store.Entries))
                     {
@@ -1236,6 +1313,7 @@ public sealed partial class MeshNode
                     {
                         dropped.Removed = true;
                         TryDeleteSaved(name);
+                        RemoveStore(dropped.Store, name);
                     }
                 }
             }
@@ -1391,7 +1469,7 @@ public sealed partial class MeshNode
                 if (state.Lineage.Length == 0 || state.Lineage[^1].Master != Self)
                 {
                     LineageSegment[] lineage = [.. state.Lineage, new LineageSegment(Self, version + 1)];
-                    if (!TrySave(state, version, state.Store.BaseVersion, lineage, () => state.Store.Entries))
+                    if (!TrySave(state, version, state.Store.BaseVersion, lineage, () => state.Store.Entries, []))
                     {
                         return;
                     }

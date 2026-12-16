@@ -1,10 +1,18 @@
-using System.Globalization;
 using Mycelis.Cache;
 using Mycelis.Hosting;
+using Mycelis.Mesh;
 
-// --Cache:Keys=N: keys per item in every collection (default 3).
-var keys = args.Select(a => a.Split('=', 2)).FirstOrDefault(a => a.Length == 2 && a[0].TrimStart('-') == "Cache:Keys") is { } option
-    ? int.Parse(option[1], CultureInfo.InvariantCulture)
-    : 3;
-var product = new CacheProduct(keys);
-await MeshHost.RunAsync(args, new MeshHostOptions { Product = product, StoreFactory = product.CreateStore });
+await MeshHost.RunAsync(args, context =>
+{
+    var options = context.Configuration.GetSection(CacheOptions.SectionName).Get<CacheOptions>() ?? new CacheOptions();
+    // Values in memory-mapped files under the node's folder (in memory without one); the node's storage keeps the
+    // metadata and each collection's lineage.
+    var product = new CacheProduct(
+        options.Keys, context.DataDirectory is { } data ? Path.Combine(data, "cache") : null, options.FlushToDisk);
+    return new MeshHostOptions
+    {
+        Product = product,
+        StoreFactory = product.CreateStore,
+        StorageFactory = directory => new LogFileMeshStorage(directory, options.FlushToDisk),
+    };
+});

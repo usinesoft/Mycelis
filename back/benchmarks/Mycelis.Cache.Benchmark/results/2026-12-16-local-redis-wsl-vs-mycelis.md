@@ -53,3 +53,56 @@ Items/op: items found per operation (a query by the customer of a random item fa
 | query by customer | 66,515 | 76.4 | 496 us | 8.89 ms | 27.64 ms | 79.73 ms | 0 |
 | put (replace value) | 112,865 | 0 | 534 us | 1.03 ms | 12.08 ms | 60.37 ms | 0 |
 | mixed 90 % get / 10 % put | 380,426 | 0.9 | 85 us | 907 us | 3.96 ms | 95.75 ms | 0 |
+
+## Mycelis with logs (LogFileMeshStorage), flushed to disk on every change
+
+Load: 1,000,000 items in 5.4 s (186,717 items/s, batches of 1000, 4 in flight).
+
+Items/op: items found per operation (a query by the customer of a random item favours the big customers).
+
+| operation | ops/s | items/op | p50 | p99 | p99.9 | max | errors |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| get by id | 457,096 | 1 | 112 us | 676 us | 1.79 ms | 53.56 ms | 0 |
+| query by customer | 67,618 | 76.4 | 496 us | 8.58 ms | 28.07 ms | 75.96 ms | 0 |
+| put (replace value) | 26,823 | 0 | 2.58 ms | 3.43 ms | 13.78 ms | 47.74 ms | 0 |
+| mixed 90 % get / 10 % put | 204,782 | 0.9 | 53 us | 2.63 ms | 3.25 ms | 43.59 ms | 0 |
+
+## Mycelis with logs, flushed to the OS only (--Cache:FlushToDisk=false)
+
+Load: 1,000,000 items in 2.6 s (391,206 items/s, batches of 1000, 4 in flight).
+
+Items/op: items found per operation (a query by the customer of a random item favours the big customers).
+
+| operation | ops/s | items/op | p50 | p99 | p99.9 | max | errors |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| get by id | 467,816 | 1 | 113 us | 673 us | 1.92 ms | 56.82 ms | 0 |
+| query by customer | 73,244 | 76.4 | 486 us | 6.57 ms | 23.79 ms | 59.76 ms | 0 |
+| put (replace value) | 95,248 | 0 | 631 us | 1.37 ms | 15.29 ms | 54.45 ms | 0 |
+| mixed 90 % get / 10 % put | 342,070 | 0.9 | 91 us | 970 us | 5.85 ms | 47.64 ms | 0 |
+
+Restart of the 3 nodes on their logs: 1M items reloaded (372 MB of log compacted to 252 MB per node), served in under 3 s.
+
+## Mycelis with values in memory-mapped files (same day, later)
+
+The PC was much slower than for the runs above: the last commit's server, memory only, also capped at ~103 K gets/s
+(it gave ~450 K/s before). So these runs are only compared with each other: alternated, two rounds each (5 s per
+operation), the last commit (memory only) against the new code (memory only, mapped values flushed to disk, mapped
+values flushed to the OS only). Round 2 below; round 1 within 3 %.
+
+| setup | load items/s | get | query | put | mixed 90/10 |
+|---|---:|---:|---:|---:|---:|
+| last commit, memory only | 166,403 | 102,425 | 30,024 | 62,380 | 96,217 |
+| new code, memory only | 172,785 | 103,414 | 29,789 | 61,973 | 97,272 |
+| mapped values, flushed to disk | 128,119 | 103,816 | 26,600 | 24,217 | 69,211 |
+| mapped values, flushed to the OS | 137,427 | 102,592 | 26,786 | 57,656 | 94,327 |
+
+In the store alone (no network, one thread, 1M items of 3 keys and 100-300 bytes), a get costs the same with mapped
+values as in memory: ~0.73 us including a random number.
+
+Memory per node after loading 1M items and the runs (private bytes): memory only 497-510 MB; mapped values 272-281 MB
+on the replicas, 402 MB on the master that served the requests (the values are in the working set as file pages, which
+the OS can drop). Cache files: 512 MB per node (two 256 MB segments, created at full size).
+
+Restart of the 3 nodes on their files: all 1M items served at the same version 8.4 s after start (3 s of it the
+startup grace, then the masters take over). A 1M-item store alone restores in 0.4-0.8 s.
+

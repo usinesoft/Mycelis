@@ -9,9 +9,9 @@ namespace Mycelis.Mesh;
 /// The durable copy of what a node holds: its metadata, and per collection its data (entries with their versions,
 /// delete markers included), version, base version and lineage. <see cref="MeshNode"/> writes it before it changes its
 /// memory (a master before it replicates, a replica before it confirms) and reloads it when it starts. Without a
-/// storage a node keeps everything in memory only.
+/// storage a node keeps everything in memory only. The node disposes its storage when it stops.
 /// </summary>
-public abstract class MeshStorage
+public abstract class MeshStorage : IDisposable
 {
     /// <summary>The saved metadata, or null if none was saved.</summary>
     /// <exception cref="InvalidDataException">The saved metadata is unreadable.</exception>
@@ -27,8 +27,33 @@ public abstract class MeshStorage
     /// <summary>Replaces the saved copy of <see cref="StoredCollection.Name"/>, atomically.</summary>
     public abstract void SaveCollection(StoredCollection collection);
 
+    /// <summary>
+    /// Saves a change to a collection already saved, atomically: <paramref name="changes"/> holds the collection's
+    /// version, base version and lineage after the change, and only the entries it changed (none for a change of
+    /// lineage only); an entry replaces the saved one of its key unless that one has a higher version. A storage that
+    /// keeps whole copies calls <paramref name="entries"/> for every entry after the change (the default:
+    /// <see cref="SaveCollection"/>); one that appends saves only the changes.
+    /// </summary>
+    public virtual void SaveChanges(StoredCollection changes, Func<IReadOnlyList<DataEntry>> entries)
+    {
+        ArgumentNullException.ThrowIfNull(changes);
+        ArgumentNullException.ThrowIfNull(entries);
+        SaveCollection(changes with { Entries = entries() });
+    }
+
     /// <summary>Deletes the saved copy of collection <paramref name="name"/>, if any.</summary>
     public abstract void DeleteCollection(string name);
+
+    public void Dispose()
+    {
+        Dispose(disposing: true);
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>Releases what the storage keeps open (files).</summary>
+    protected virtual void Dispose(bool disposing)
+    {
+    }
 }
 
 /// <summary>The saved state of one collection on one node.</summary>
