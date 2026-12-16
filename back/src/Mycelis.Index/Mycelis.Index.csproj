@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Experiment: in-memory copy-on-write B+tree indexes for a memory-mapped cache (see Mycelis.Index.Benchmark). -->
+  <PropertyGroup>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Mycelis.Index.Tests" />
+    <InternalsVisibleTo Include="Mycelis.Index.Benchmark" />
+  </ItemGroup>
+
+</Project>

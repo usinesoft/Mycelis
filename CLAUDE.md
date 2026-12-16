@@ -46,6 +46,12 @@ dotnet run --project src/Mycelis.Config.Cli -- localhost:6100 localhost:6101 loc
 
 Sample application configured from the store (`samples/Mycelis.Config.Sample`; import its `documents/*.json` first, see its `Program.cs`): `dotnet run --project samples/Mycelis.Config.Sample` (options in its `appsettings.json`, section `Mycelis`, overridable as `--Mycelis:Collections:0=...`).
 
+Index benchmark (`Mycelis.Index`, 20M items by default, about 2 min, needs ~8 GB of RAM; options in its `Program.cs`; `DOTNET_gcServer=1` for Server GC):
+
+```bash
+dotnet run -c Release --project benchmarks/Mycelis.Index.Benchmark -- --items 20000000
+```
+
 Front end (from `front/`): `npm start` (ng serve, proxies `/api` to `localhost:5100` via `proxy.conf.json`), `npx ng test --watch=false` (Vitest).
 
 CI (`.github/workflows/build.yml`): on push to main, PRs and `vX.Y.Z` tags it tests everything, then AOT-publishes the server (with dashboard) and the CLI for win-x64 (windows-latest) and linux-x64 (ubuntu-22.04), as `mycelis-{server,cli,config-server,config}-<label>-<rid>` zip/tar.gz artifacts, and on Linux packs the NuGet packages (`Mycelis.Mesh`, `Mycelis.Config`, `Mycelis.Extensions.Configuration`; `IsPackable` is false by default in `Directory.Build.props`, true only there). A `v*` tag also creates a GitHub release with those archives and packages (or adds them to a release made by hand on GitHub, which made the tag) (a tag with `-`, e.g. `v1.0.0-rc1`, is a prerelease). Publish runs in pwsh because bash drops `ProgramFiles(x86)` on Windows.
@@ -88,7 +94,8 @@ Each level will be an independent project.
   - `Mycelis.Config` — the configuration store product (see below): server hooks and client, no shell; `Mycelis.Config.Server` (`mycelis-config-server.exe`) and `Mycelis.Config.Cli` (`mycelis-config.exe`, which holds the shell commands, `ConfigCommands`)
   - `Mycelis.Extensions.Configuration` — the .NET configuration provider over the store (`AddMycelis`)
   - `samples/Mycelis.Config.Sample` — a console app configured from the store, with reload
-  - `tests/Mycelis.Mesh.Tests`, `tests/Mycelis.Cli.Tests`, `tests/Mycelis.Config.Tests` (also the provider; `ConfigTestMesh` starts three config nodes)
+  - `Mycelis.Index` — experiment for the future cache product: copy-on-write B+tree indexes (see below); `benchmarks/Mycelis.Index.Benchmark` compares it with read-only layouts (results in its `results/`)
+  - `tests/Mycelis.Mesh.Tests`, `tests/Mycelis.Cli.Tests`, `tests/Mycelis.Config.Tests` (also the provider; `ConfigTestMesh` starts three config nodes), `tests/Mycelis.Index.Tests`
 - `front/` — Angular dashboard, built as part of the backend build and served as static files at `/`. The logo is `src/app/logo.ts` (drawn in `--brand`) with a tile version in `public/favicon.svg`; colour tokens live in `src/styles.css`
 
 ### AOT rules
@@ -228,6 +235,18 @@ These are not obvious from the spec above. Keep them unless the spec changes.
   - The client learns the master from product answers too and sends the next request straight there.
 - **Per-node metadata on the dashboard:** `MeshNode.ReadAllContentAsync` reads every peer's own metadata and data status (version, item count per collection) over the peer connection (kinds 16/17, which a disabled or inactive peer also answers; the answer is read, never adopted). `/api/mesh` gives each node its version and `collections` with master, `dataVersion` and `itemCount` (null if it did not answer in 1 s), and the dashboard shows one card per node, marked "behind" below the highest version. An inactive node gets no pushes and stays behind until it is activated.
 - API: `GET /api/health`, `GET /api/mesh` (DTOs and `MonitoringJsonContext` in `MonitoringApi.cs`). The SPA fallback serves `index.html`.
+
+# Cache index experiment (`Mycelis.Index`)
+
+Groundwork for the cache product (objects = long keys + opaque bytes in memory-mapped files, indexes in memory, transactions, feeds). Not wired to the mesh yet.
+
+- **Snapshots, one writer:** a `CollectionView` is one version (one `BTree` per key, key 0 unique, plus a `DocTable`); readers take `IndexedCollection.Read()`, a `ReadLease` (struct, dispose it, do not use the view after), and no lock. `Begin()` gives the single `CollectionTransaction` (`Put` = insert or update by key 0, `Delete`), `Commit` publishes a new view atomically; `Feed` replaces everything (sort + bottom-up build, indexes in parallel).
+- **Copy-on-write by epoch:** every writer has a new epoch (`BTree.NextEpoch`); a node or block carrying it is changed in place, any other is copied first (the path to the root), so a transaction copies a node once however many changes it makes, and a published node does not change while a reader may see it.
+- **Node reuse** (`Reclamation.cs`: `NodePool`, `ReaderSlots`, `ReadLease`; `IndexedCollection.Pool` gives `PoolStats`): the published nodes and blocks a transaction replaces go to a list retired with its version R at commit (published first with a full fence); `Begin` returns to the pool every batch with R ≤ the oldest version a lease announces, and writers take copies and new nodes from the pool (`CopyFrom`), so steady writes allocate almost nothing. Nodes a writer made and dropped itself go back at once; an abandoned transaction discards its list; a feed does not recycle the old trees. A lease claims a padded slot by CAS, announces the version, then re-reads the current view until both match (Dekker with the writer's publish-then-scan). `Current` (internal) is the unleased view: tests and single-threaded code only. A mutation that reclaims ignoring readers fails the lease and concurrency tests.
+- **`BTree`:** entries (key, doc) ordered by key then doc, so duplicates of a secondary key are neighbours. One object per node, arrays inline (`[InlineArray]`, `Node.MaxCapacity` = 64, one slot of slack for an insert before a split). Separators are lower bounds (a delete does not update them), so range walks may continue into the next children (`Walk`). Deletes merge a child below a quarter full with a neighbour when both fit in three quarters; no borrowing.
+- **`DocTable`:** document number → keys and location (`DocLocation`: segment, offset, length, version), a radix tree of 64-way inner blocks over 32-document chunks (one `long[]` of records each). Removed documents keep their number until a compaction.
+- **Findings (20M items, 3 keys, results in the benchmark's `results/`):** memory 94 bytes/item (frozen sorted arrays 60, FrozenCache's layout 100); one-thread primary lookup ~0.65 µs (sorted arrays 0.36, Dictionary 0.17), equal at 24 threads; a secondary lookup is ~4× slower than sorted arrays (each result reads the doc table, ~85 ns against ~25 ns for a flat array). Before node reuse, writes allocated 2.5–25 KB per item (workstation GC: ~200–350 gen1 collections in 10 s, read p99.9 3–7 ms under a writer). With reuse (`*-node-reuse-*` results): ~99.9 % of copies come from the pool, 10–130 bytes per item in transactions of 10+ (~1 KB per transaction: writers and view), writes 200–850 K items/s; 22 readers keep p99.9 ~0.35 ms with or without a 66 K items/s writer, with 0–4 GC pauses in 10 s (Server GC: none; workstation GC: a gen0 pause still takes ~30 ms with the 3 GB heap, so it is the max latency). A lease costs ~12 ns.
+- A lease held long stops node reuse (the writer falls back to allocating, the retired batches wait): hold one for one request only. In benchmarks, keep views out of the long-running top-level code (the JIT may keep its locals and temporaries alive to the end).
 
 # Configuration store (`Mycelis.Config`)
 
