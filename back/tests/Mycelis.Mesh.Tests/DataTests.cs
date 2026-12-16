@@ -277,15 +277,19 @@ public class DataMessagesTests
             Assert.That(change!.Operations, Is.EqualTo(new[] { DataOperation.Put(Item), DataOperation.Delete("x") }));
             Assert.That(DataMessages.SerializeReplicateAck(8, true), Is.EqualTo(new byte[] { 8, 0, 0, 0, 1 }));
 
-            Assert.That(DataMessages.TryParseSyncRequest(DataMessages.SerializeSyncRequest(9, "c", 3, Lineage), out var id, out var sc, out var sv, out var sl), Is.True);
-            Assert.That((id, sc, sv), Is.EqualTo((9u, "c", 3L)));
+            Assert.That(DataMessages.TryParseSyncRequest(
+                DataMessages.SerializeSyncRequest(9, "c", 3, Lineage, 7, 20), out var id, out var sc, out var sv, out var sl, out var session, out var offset), Is.True);
+            Assert.That((id, sc, sv, session, offset), Is.EqualTo((9u, "c", 3L, 7u, 20)));
             Assert.That(sl, Is.EqualTo(Lineage));
 
-            var snapshot = DataMessages.SerializeSnapshot(9, "c", SnapshotKind.Changes, 12, 3, Lineage, entries);
-            Assert.That(DataMessages.TryParseSnapshotBody(snapshot.AsSpan(sizeof(uint)), out var name, out var kind, out var version, out var baseVersion, out var lineage, out var all), Is.True);
-            Assert.That((name, kind, version, baseVersion), Is.EqualTo(("c", SnapshotKind.Changes, 12L, 3L)));
-            Assert.That(lineage, Is.EqualTo(Lineage));
-            Assert.That(all, Is.EqualTo(entries));
+            var snapshot = DataMessages.SerializeSnapshotPage(9, 5, 30, "c", SnapshotKind.Changes, 12, 3, Lineage, entries);
+            Assert.That(DataMessages.TryParseSnapshotPage(snapshot.AsSpan(sizeof(uint)), out var page), Is.True);
+            Assert.That((page!.Collection, page.Kind, page.Version, page.BaseVersion, page.Session, page.Total), Is.EqualTo(("c", SnapshotKind.Changes, 12L, 3L, 5u, 30)));
+            Assert.That(page.Lineage, Is.EqualTo(Lineage));
+            Assert.That(page.Entries, Is.EqualTo(entries));
+
+            var empty = DataMessages.SerializeSnapshotPage(9, 5, 30, "c", SnapshotKind.Changes, 12, 3, Lineage, []);
+            Assert.That(snapshot.Length - empty.Length, Is.EqualTo(entries.Sum(DataMessages.EntrySize)), "EntrySize is the encoded size");
         }
     }
 
@@ -325,8 +329,10 @@ public class DataMessagesTests
             Assert.That(DataMessages.TryParseReplicate(DataMessages.SerializeReplicate(1, "c", 0, Lineage, DataChange.Apply([DataOperation.Put(Item)])), out _, out _, out _, out _, out _),
                 Is.False, "version 0 is not a change");
             Assert.That(DataMessages.TryParseChange(feedWithDelete, out _, out _), Is.False, "a feed holds puts only");
-            Assert.That(DataMessages.TryParseSnapshotBody(DataMessages.SerializeSnapshot(1, "c", SnapshotKind.Full, 2, 5, [], []).AsSpan(sizeof(uint)), out _, out _, out _, out _, out _, out _),
+            Assert.That(DataMessages.TryParseSnapshotPage(DataMessages.SerializeSnapshotPage(1, 0, 0, "c", SnapshotKind.Full, 2, 5, [], []).AsSpan(sizeof(uint)), out _),
                 Is.False, "a base after the version");
+            Assert.That(DataMessages.TryParseSnapshotPage(DataMessages.SerializeSnapshotPage(1, 0, -1, "c", SnapshotKind.Full, 2, 1, [], []).AsSpan(sizeof(uint)), out _),
+                Is.False, "a negative total");
             Assert.That(DataMessages.TryParseQuery([1, 1, 0, (byte)'c', 0], out _, out _, out _), Is.False, "trailing byte after an 'all' query");
             Assert.That(DataMessages.TryParseQuery([0, 1, 0, (byte)'c'], out _, out _, out _), Is.False, "'one' query without a key");
             Assert.That(DataMessages.TryParseResult([9, 0, 0, 0, 0, 0, 0, 0, 0, 0], out _), Is.False, "unknown status");
@@ -617,6 +623,66 @@ public class MeshDataReplicationTests
             Assert.That(replica.GetEntry("orders", "k1"), Is.Null);
             Assert.That(replica.GetItem("orders", "k2"), Is.EqualTo(Item("k2", "changed")));
             Assert.That(mesh.Nodes.Select(n => n.DataStatus.Single().Count), Is.All.EqualTo(98));
+        }
+    }
+
+    private static DataItem[] LargeItems(string prefix, int count) =>
+        [.. Enumerable.Range(0, count).Select(i => Item($"{prefix}{i}", new string('v', 1000)))];
+
+    [Test]
+    public async Task A_catch_up_larger_than_a_frame_comes_in_pages(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartWithCollectionAsync(3, "orders", cancellationToken);
+        var master = mesh.Nodes.Single(n => n.Self == mesh[0].Metadata.MasterOf("orders"));
+        var replica = mesh.Nodes.Last(n => n != master);
+        replica.Deactivate();
+        await TestMesh.WaitForStateAsync(master, replica.Self, NodeState.Disabled, cancellationToken);
+        for (var batch = 0; batch < 4; batch++)
+        {
+            Assert.That((await master.PutManyAsync("orders", LargeItems($"b{batch}-", 500), cancellationToken)).Status, Is.EqualTo(DataChangeStatus.Done));
+        }
+
+        var synced = replica.EntriesSynced;
+        var frames = master.FramesSent(MessageKind.DataSnapshot);
+        replica.Activate();
+        await WaitForDataAsync(mesh, "orders", 4, cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(replica.EntriesSynced - synced, Is.EqualTo(2000), "the changes, about 2 MB: twice MaxMessageSize");
+            Assert.That(master.FramesSent(MessageKind.DataSnapshot) - frames, Is.GreaterThanOrEqualTo(2000 * 1000 / TestMesh.Options.SyncPageSize));
+            Assert.That(replica.DataStatus.Single().Count, Is.EqualTo(2000));
+            Assert.That(replica.GetItem("orders", "b3-499"), Is.EqualTo(LargeItems("b3-", 500)[^1]));
+            Assert.That(master.SyncSessionCount, Is.Zero, "the last page ends the session");
+        }
+    }
+
+    [Test]
+    public async Task A_full_copy_larger_than_a_frame_comes_in_pages(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartWithCollectionAsync(3, "orders", cancellationToken);
+        var master = mesh.Nodes.Single(n => n.Self == mesh[0].Metadata.MasterOf("orders"));
+        var replica = mesh.Nodes.Last(n => n != master);
+        await master.PutAsync("orders", Item("old", "gone"), cancellationToken);
+        await WaitForDataAsync(mesh, "orders", 1, cancellationToken);
+        replica.Deactivate();
+        await TestMesh.WaitForStateAsync(master, replica.Self, NodeState.Disabled, cancellationToken);
+        Assert.That((await master.FeedAsync("orders", LargeItems("f", 500), cancellationToken)).Status, Is.EqualTo(DataChangeStatus.Done));
+        for (var batch = 0; batch < 2; batch++)
+        {
+            Assert.That((await master.PutManyAsync("orders", LargeItems($"b{batch}-", 500), cancellationToken)).Status, Is.EqualTo(DataChangeStatus.Done));
+        }
+
+        var synced = replica.EntriesSynced;
+        replica.Activate();
+        await WaitForDataAsync(mesh, "orders", 4, cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(replica.EntriesSynced - synced, Is.EqualTo(1500), "a full copy (the replica is older than the feed): 1.5 MB");
+            Assert.That(replica.GetEntry("orders", "old"), Is.Null);
+            Assert.That(replica.DataStatus.Single().Count, Is.EqualTo(1500));
+            Assert.That(master.SyncSessionCount, Is.Zero);
         }
     }
 

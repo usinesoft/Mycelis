@@ -113,12 +113,23 @@ internal enum SnapshotKind : byte
     /// <summary>Every entry, delete markers included: the requester's data took another path.</summary>
     Full = 1,
 
-    /// <summary>The answer would exceed <c>MaxMessageSize</c>: nothing is sent.</summary>
+    /// <summary>An entry alone would exceed <c>MaxMessageSize</c>: nothing is sent.</summary>
     TooLarge = 2,
+
+    /// <summary>The paged answer's session is gone (expired, finished or unknown): ask again from the start.</summary>
+    Expired = 3,
 }
 
 /// <summary>
-/// Wire format of the data frames (little-endian). Every operation is one data frame on each hop, whatever the number
+/// One page of a sync answer: <see cref="Entries"/> start at the offset the requester asked for, out of
+/// <see cref="Total"/>. <see cref="Session"/> names the answer kept for the next pages, 0 when this is the last.
+/// </summary>
+internal sealed record SnapshotPage(
+    string Collection, SnapshotKind Kind, long Version, long BaseVersion, IReadOnlyList<LineageSegment> Lineage,
+    IReadOnlyList<DataEntry> Entries, uint Session, int Total);
+
+/// <summary>
+/// Wire format of the data frames (little-endian). Every operation is one data frame on each hop (except paged sync answers), whatever the number
 /// of items. Building blocks:
 /// <list type="bullet">
 /// <item>name: as in <see cref="MeshMetadata"/> (uint16 length + UTF-8); key: int32 length + UTF-8;</item>
@@ -134,7 +145,9 @@ internal enum SnapshotKind : byte
 /// <item>query request, client to node: query (1 byte), name, [key]; response: status, version, master, entries;</item>
 /// <item>query forward, node to master: id, query request; ack: id, status, version, entries;</item>
 /// <item>version notice, master to peer: name, version;</item>
-/// <item>sync request: id, name, the requester's version and lineage; snapshot: id, name, kind (1 byte), version, lineage, entries;</item>
+/// <item>sync request: id, name, the requester's version and lineage, session (uint32, 0 = a new answer), offset (int32,
+/// first entry wanted); snapshot page: id, session (0 = last page), total entry count (int32), name, kind (1 byte),
+/// version, base version, lineage, the page's entries;</item>
 /// <item>content request, peer to peer: id; content: id, metadata length (int32), metadata, count (int32), then per
 /// collection its name, version (int64) and item count (int32).</item>
 /// </list>
@@ -358,12 +371,27 @@ internal static class DataMessages
     public static byte[] SerializeNotice(string collection, long version) =>
         Build(w => w.Name(collection).Int64(version));
 
-    public static byte[] SerializeSyncRequest(uint id, string collection, long version, IReadOnlyList<LineageSegment> lineage) =>
-        Build(w => w.Id(id).Name(collection).Int64(version).Lineage(lineage));
+    public static byte[] SerializeSyncRequest(
+        uint id, string collection, long version, IReadOnlyList<LineageSegment> lineage, uint session = 0, int offset = 0) =>
+        Build(w => w.Id(id).Name(collection).Int64(version).Lineage(lineage).Id(session).Int32(offset));
 
-    public static byte[] SerializeSnapshot(
-        uint id, string collection, SnapshotKind kind, long version, long baseVersion, IReadOnlyList<LineageSegment> lineage, IReadOnlyList<DataEntry> entries) =>
-        Build(w => w.Id(id).Name(collection).Byte((byte)kind).Int64(version).Int64(baseVersion).Lineage(lineage).Entries(entries));
+    public static byte[] SerializeSnapshotPage(
+        uint id, uint session, int total, string collection, SnapshotKind kind, long version, long baseVersion,
+        IReadOnlyList<LineageSegment> lineage, IReadOnlyList<DataEntry> entries) =>
+        Build(w => w.Id(id).Id(session).Int32(total).Name(collection).Byte((byte)kind).Int64(version).Int64(baseVersion).Lineage(lineage).Entries(entries));
+
+    /// <summary>The bytes <paramref name="entry"/> takes in a list of entries.</summary>
+    public static long EntrySize(DataEntry entry)
+    {
+        long size = 1 + sizeof(long);
+        if (entry.Item is not { } item)
+        {
+            return size + sizeof(int) + Encoding.UTF8.GetByteCount(entry.Key);
+        }
+
+        size += 1 + (item.Key is null ? 0 : sizeof(int) + Encoding.UTF8.GetByteCount(item.Key));
+        return size + sizeof(int) + ((long)item.Indexes.Length * sizeof(long)) + sizeof(int) + item.Value.Length;
+    }
 
     /// <summary>A snapshot body without request id: a record of <see cref="LogFileMeshStorage"/>.</summary>
     public static byte[] SerializeSnapshotBody(
@@ -822,14 +850,42 @@ internal static class DataMessages
     }
 
     public static bool TryParseSyncRequest(
-        ReadOnlySpan<byte> body, out uint id, [NotNullWhen(true)] out string? collection, out long version, [NotNullWhen(true)] out IReadOnlyList<LineageSegment>? lineage)
+        ReadOnlySpan<byte> body,
+        out uint id,
+        [NotNullWhen(true)] out string? collection,
+        out long version,
+        [NotNullWhen(true)] out IReadOnlyList<LineageSegment>? lineage,
+        out uint session,
+        out int offset)
     {
         var reader = new Reader(body);
         collection = null;
         version = 0;
         lineage = null;
+        session = 0;
+        offset = 0;
         return reader.Id(out id) && reader.Name(out collection) && reader.Int64(out version) && version >= 0
-            && reader.Lineage(out lineage) && reader.End;
+            && reader.Lineage(out lineage) && reader.Id(out session) && reader.Count(out offset) && reader.End;
+    }
+
+    /// <summary>Parses a snapshot page without its request id.</summary>
+    public static bool TryParseSnapshotPage(ReadOnlySpan<byte> body, [NotNullWhen(true)] out SnapshotPage? page)
+    {
+        page = null;
+        if (body.Length < sizeof(uint) + sizeof(int))
+        {
+            return false;
+        }
+
+        var session = BinaryPrimitives.ReadUInt32LittleEndian(body);
+        var total = BinaryPrimitives.ReadInt32LittleEndian(body[sizeof(uint)..]);
+        if (total < 0 || !TryParseSnapshotBody(body[(sizeof(uint) + sizeof(int))..], out var collection, out var kind, out var version, out var baseVersion, out var lineage, out var entries))
+        {
+            return false;
+        }
+
+        page = new SnapshotPage(collection, kind, version, baseVersion, lineage, entries, session, total);
+        return true;
     }
 
     /// <summary>Parses a snapshot body without its request id.</summary>
@@ -848,7 +904,7 @@ internal static class DataMessages
         baseVersion = 0;
         lineage = null;
         entries = null;
-        if (!reader.Name(out collection) || !reader.Byte(out var value) || value > (byte)SnapshotKind.TooLarge)
+        if (!reader.Name(out collection) || !reader.Byte(out var value) || value > (byte)SnapshotKind.Expired)
         {
             return false;
         }

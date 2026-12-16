@@ -1292,6 +1292,8 @@ public sealed partial class MeshNode : IAsyncDisposable
                 {
                     RetryTakeOvers();
                 }
+
+                ExpireSyncSessions();
             }
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false));
         }

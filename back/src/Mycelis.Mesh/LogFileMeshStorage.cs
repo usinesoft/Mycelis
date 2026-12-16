@@ -237,7 +237,7 @@ public sealed class LogFileMeshStorage : MeshStorage
             {
                 file.ReadExactly(body, 0, length);
                 if (!DataMessages.TryParseSnapshotBody(body.AsSpan(0, length), out var name, out var kind, out var version, out var baseVersion, out var lineage, out var changed)
-                    || kind == SnapshotKind.TooLarge || (last is not null && name != last.Name))
+                    || kind is not (SnapshotKind.Changes or SnapshotKind.Full) || (last is not null && name != last.Name))
                 {
                     throw new InvalidDataException($"'{path}' has a damaged record at {file.Position - length - prefix.Length}.");
                 }

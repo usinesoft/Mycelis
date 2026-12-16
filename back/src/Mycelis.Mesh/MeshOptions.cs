@@ -32,6 +32,19 @@ public sealed class MeshOptions
     /// <summary>Largest frame payload accepted or sent, in bytes (includes the 1-byte message kind).</summary>
     public uint MaxMessageSize { get; set; } = 16 * 1024 * 1024;
 
+    /// <summary>
+    /// Largest page of a sync answer (catch-up of a replica or a new master), in bytes, capped by
+    /// <see cref="MaxMessageSize"/>. A larger answer goes in several pages, one request each, so a catch-up of any size
+    /// fits and other traffic to the peer waits for at most one page.
+    /// </summary>
+    public int SyncPageSize { get; set; } = 1024 * 1024;
+
+    /// <summary>
+    /// How long a node keeps a paged sync answer after the requester last asked for a page. The requester then has to
+    /// start again.
+    /// </summary>
+    public TimeSpan SyncSessionTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
     /// <summary>How often every node sends a heartbeat to every active peer.</summary>
     public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(1);
 
