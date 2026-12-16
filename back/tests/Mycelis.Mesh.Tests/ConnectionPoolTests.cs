@@ -119,12 +119,14 @@ public class PooledMeshClientTests
         await using var client = new MeshClient([mesh[2].Self], Options(poolSize: 3));
 
         var results = await Task.WhenAll(Enumerable.Range(0, 60).Select(i => client.PutAsync("orders", Item($"k{i}", "v"), cancellationToken)));
-        await TestMesh.WaitUntilAsync(() => mesh.Nodes.All(n => n.GetDataVersion("orders") == 60), cancellationToken);
+        var last = results.Max(r => r.Version);
+        await TestMesh.WaitUntilAsync(() => mesh.Nodes.All(n => n.GetDataVersion("orders") == last), cancellationToken);
 
         using (Assert.EnterMultipleScope())
         {
             Assert.That(results.Select(r => r.Status), Is.All.EqualTo(DataChangeStatus.Done));
-            Assert.That(results.Select(r => r.Version).Order(), Is.EqualTo(Enumerable.Range(1, 60).Select(v => (long)v)), "60 distinct versions");
+            Assert.That(last, Is.InRange(1, 60), "puts that wait together are committed together");
+            Assert.That(mesh.Nodes.Select(n => n.GetItems("orders")!.Count), Is.All.EqualTo(60));
             Assert.That(mesh.Nodes.Select(n => n.ClientCount), Is.All.LessThanOrEqualTo(3));
         }
     }

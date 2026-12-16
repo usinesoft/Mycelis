@@ -460,6 +460,33 @@ public class MeshDataReplicationTests
     }
 
     [Test]
+    public async Task Concurrent_puts_are_committed_together_and_a_refused_one_fails_alone(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartWithCollectionAsync(3, "orders", cancellationToken);
+        var master = mesh.Nodes.Single(n => n.Self == mesh[0].Metadata.MasterOf("orders"));
+
+        // While the first change waits for its replica, the others queue up and go together in the next ones.
+        var puts = Enumerable.Range(0, 100).Select(i => master.PutAsync("orders", Item($"k{i}", $"v{i}"), cancellationToken)).ToList();
+        var refused = master.PutManyAsync("orders", [Item("bad", "1"), new DataItem(null, [], [1])], cancellationToken);
+        var empty = master.ApplyAsync("orders", [], cancellationToken);
+        var results = await Task.WhenAll(puts);
+        var last = results.Max(r => r.Version);
+        await WaitForDataAsync(mesh, "orders", last, cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(results.Select(r => r.Status), Is.All.EqualTo(DataChangeStatus.Done));
+            Assert.That(last, Is.LessThan(50), "far fewer versions than puts");
+            Assert.That(results.GroupBy(r => r.Version).Max(g => g.Count()), Is.GreaterThan(1), "puts committed together share a version");
+            Assert.That((await refused).Status, Is.EqualTo(DataChangeStatus.InvalidItem));
+            Assert.That((await empty).Status, Is.EqualTo(DataChangeStatus.InvalidItem));
+            Assert.That(mesh.Nodes.Select(n => n.DataStatus.Single().Count), Is.All.EqualTo(100));
+            Assert.That(mesh.Nodes.Select(n => n.GetItem("orders", "k99")), Is.All.EqualTo(Item("k99", "v99")));
+            Assert.That(mesh.Nodes.Select(n => n.GetItem("orders", "bad")), Is.All.Null, "all or nothing per request");
+        }
+    }
+
+    [Test]
     public async Task Each_operation_is_one_data_frame_per_hop(CancellationToken cancellationToken)
     {
         // "first" goes to rank 0 and "orders" to rank 1, so rank 2 routes to a master that is not the controller.

@@ -52,6 +52,9 @@ public sealed partial class MeshNode
         /// <summary>Master side: one change, read or take-over at a time, so changes reach every peer in version order.</summary>
         public SemaphoreSlim Writes { get; } = new(1, 1);
 
+        /// <summary>Master side: puts and deletes waiting for group commit, in arrival order (locked on itself).</summary>
+        public List<PendingChange> Queue { get; } = [];
+
         /// <summary>The masters this node's data came from, oldest first.</summary>
         public LineageSegment[] Lineage { get; set; } = lineage;
 
@@ -208,7 +211,13 @@ public sealed partial class MeshNode
             : new DataChangeResult(DataChangeStatus.Unreachable, GetDataVersion(collection) ?? 0, master);
     }
 
-    /// <summary>The master's side of a change: apply or feed at the next version, replicate, wait for one confirmation.</summary>
+    /// <summary>
+    /// The master's side of a change. A feed runs alone: applied at the next version, replicated, confirmed. Puts and
+    /// deletes go through <b>group commit</b>: each request joins the collection's queue, and whoever holds
+    /// <c>Writes</c> commits everything queued as one change (one version, one frame per peer, one confirmation), so
+    /// the requests that arrive while a change waits for its replica go together in the next round trip. Each request
+    /// is still checked alone (store, product) and stays all or nothing; requests committed together share a version.
+    /// </summary>
     private async Task<DataChangeResult> ApplyAsMasterAsync(string collection, DataChange change, CancellationToken cancellationToken)
     {
         if (!stores.TryGetValue(collection, out var state))
@@ -217,86 +226,268 @@ public sealed partial class MeshNode
         }
 
         await EnsureReadyAsync(state, collection, cancellationToken).ConfigureAwait(false);
-        await state.Writes.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        if (change.Kind == DataChangeKind.Feed)
         {
-            if (!IsActive || Metadata.MasterOf(collection) != Self || !state.Ready)
+            await state.Writes.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                return new DataChangeResult(DataChangeStatus.NotMaster, Read(state, s => s.Version), Metadata.MasterOf(collection));
+                return await FeedAsMasterAsync(state, collection, change, cancellationToken).ConfigureAwait(false);
             }
-
-            long current;
-            LineageSegment[] lineage;
-            bool unchanged;
-            lock (state.Sync)
+            finally
             {
-                current = state.Store.Version;
-                lineage = state.Lineage;
-                var valid = change.Kind == DataChangeKind.Feed
-                    ? state.Store.CanFeed(change.Items)
-                    : change.Operations.Count > 0 && change.Operations.All(state.Store.CanApply);
-                if (!valid)
+                state.Writes.Release();
+            }
+        }
+
+        var pending = new PendingChange(change);
+        lock (state.Queue)
+        {
+            state.Queue.Add(pending);
+        }
+
+        // Taken from the queue and completed only under Writes: holding Writes with an incomplete request means it
+        // is still queued, so the holder commits it (with whatever else is queued).
+        while (!pending.Result.Task.IsCompleted)
+        {
+            try
+            {
+                await state.Writes.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                lock (state.Queue)
                 {
-                    return new DataChangeResult(DataChangeStatus.InvalidItem, current, Self);
-                }
-
-                unchanged = change.Kind == DataChangeKind.Feed && state.Store.HasSameContent(change.Items);
-            }
-
-            // The product's rules, outside the store's lock (it may read other collections). Writes keeps the
-            // collection's changes one at a time.
-            if (Validate(collection, change) is { } reason)
-            {
-                return new DataChangeResult(DataChangeStatus.Rejected, current, Self, reason);
-            }
-
-            if (unchanged)
-            {
-                return new DataChangeResult(DataChangeStatus.Unchanged, current, Self);
-            }
-
-            // Check the frame before changing anything: a peer drops a connection that sends a frame over its limit.
-            var version = current + 1;
-            if (DataMessages.SerializeReplicate(0, collection, version, lineage, change).Length + 1L > options.MaxMessageSize)
-            {
-                return new DataChangeResult(DataChangeStatus.TooLarge, current, Self);
-            }
-
-            bool saved;
-            if (change.Kind == DataChangeKind.Feed)
-            {
-                saved = Feed(state, change.Items, version);
-            }
-            else
-            {
-                lock (state.Sync)
-                {
-                    saved = TrySave(state, version, state.Store.BaseVersion, lineage, () => Merged(state.Store, AsEntries(change.Operations, version)));
-                    if (saved)
+                    if (state.Queue.Remove(pending))
                     {
-                        state.Store.Apply(change.Operations, version);
+                        throw;
                     }
                 }
+
+                // Taken by the group being committed: its answer follows.
+                break;
             }
 
-            if (!saved)
+            try
             {
-                return new DataChangeResult(DataChangeStatus.StorageFailed, current, Self);
+                if (!pending.Result.Task.IsCompleted)
+                {
+                    await CommitGroupAsync(state, collection).ConfigureAwait(false);
+                }
             }
-
-            logger.LogDebug("{Collection} v{Version}: {Kind} of {Count} operation(s)", collection, version, change.Kind, change.Operations.Count);
-            var confirmed = await ReplicateAsync(collection, version, lineage, change, cancellationToken).ConfigureAwait(false);
-            if (!confirmed)
+            finally
             {
-                logger.LogWarning("{Collection} v{Version}: no replica confirmed the change", collection, version);
+                state.Writes.Release();
             }
-
-            return new DataChangeResult(confirmed ? DataChangeStatus.Done : DataChangeStatus.NotReplicated, version, Self);
         }
-        finally
+
+        return await pending.Result.Task.ConfigureAwait(false);
+    }
+
+    /// <summary>A put/delete request waiting in its collection's queue for group commit.</summary>
+    private sealed class PendingChange(DataChange change)
+    {
+        public DataChange Change { get; } = change;
+
+        /// <summary>An upper bound of its operations' bytes in a replicate frame.</summary>
+        public long Size { get; } = change.Operations.Sum(o =>
+            32L + (3L * (o.Key?.Length ?? 0)) + (o.Item is { } item ? (8L * item.Indexes.Length) + item.Value.Length : 0));
+
+        public TaskCompletionSource<DataChangeResult> Result { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    /// <summary>
+    /// Under <c>Writes</c>: takes the queued requests (the first always, then while the frame stays well under
+    /// <see cref="MeshOptions.MaxMessageSize"/>), checks each, commits the accepted ones as one change and answers them all.
+    /// </summary>
+    private async Task CommitGroupAsync(CollectionState state, string collection)
+    {
+        List<PendingChange> group = [];
+        lock (state.Queue)
         {
-            state.Writes.Release();
+            var budget = Math.Max(0L, options.MaxMessageSize - (64L * 1024));
+            long size = 0;
+            foreach (var request in state.Queue)
+            {
+                if (group.Count > 0 && size + request.Size > budget)
+                {
+                    break;
+                }
+
+                group.Add(request);
+                size += request.Size;
+            }
+
+            state.Queue.RemoveRange(0, group.Count);
         }
+
+        try
+        {
+            await CommitAsync(state, collection, group).ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            foreach (var request in group)
+            {
+                request.Result.TrySetException(e);
+            }
+        }
+    }
+
+    private async Task CommitAsync(CollectionState state, string collection, List<PendingChange> group)
+    {
+        if (!IsActive || Metadata.MasterOf(collection) != Self || !state.Ready)
+        {
+            var result = new DataChangeResult(DataChangeStatus.NotMaster, Read(state, s => s.Version), Metadata.MasterOf(collection));
+            group.ForEach(r => r.Result.TrySetResult(result));
+            return;
+        }
+
+        long current;
+        LineageSegment[] lineage;
+        List<PendingChange> accepted = [];
+        lock (state.Sync)
+        {
+            current = state.Store.Version;
+            lineage = state.Lineage;
+            foreach (var request in group)
+            {
+                if (request.Change.Operations.Count > 0 && request.Change.Operations.All(state.Store.CanApply))
+                {
+                    accepted.Add(request);
+                }
+                else
+                {
+                    request.Result.TrySetResult(new DataChangeResult(DataChangeStatus.InvalidItem, current, Self));
+                }
+            }
+        }
+
+        // The product's rules, outside the store's lock (it may read other collections), against the content before
+        // the group. Writes keeps the collection's changes one group at a time.
+        for (var i = accepted.Count - 1; i >= 0; i--)
+        {
+            if (Validate(collection, accepted[i].Change) is { } reason)
+            {
+                accepted[i].Result.TrySetResult(new DataChangeResult(DataChangeStatus.Rejected, current, Self, reason));
+                accepted.RemoveAt(i);
+            }
+        }
+
+        if (accepted.Count == 0)
+        {
+            return;
+        }
+
+        // Check the frame before changing anything: a peer drops a connection that sends a frame over its limit. The
+        // size estimate keeps groups well under it; if a group still does not fit, its first request goes alone and
+        // the others back to the head of the queue.
+        var version = current + 1;
+        var change = Merged(accepted);
+        if (accepted.Count > 1 && !FitsFrame(collection, version, lineage, change))
+        {
+            lock (state.Queue)
+            {
+                state.Queue.InsertRange(0, accepted.Skip(1));
+            }
+
+            accepted.RemoveRange(1, accepted.Count - 1);
+            change = accepted[0].Change;
+        }
+
+        if (!FitsFrame(collection, version, lineage, change))
+        {
+            accepted[0].Result.TrySetResult(new DataChangeResult(DataChangeStatus.TooLarge, current, Self));
+            return;
+        }
+
+        bool saved;
+        lock (state.Sync)
+        {
+            saved = TrySave(state, version, state.Store.BaseVersion, lineage, () => Merged(state.Store, AsEntries(change.Operations, version)));
+            if (saved)
+            {
+                state.Store.Apply(change.Operations, version);
+            }
+        }
+
+        if (!saved)
+        {
+            var failed = new DataChangeResult(DataChangeStatus.StorageFailed, current, Self);
+            accepted.ForEach(r => r.Result.TrySetResult(failed));
+            return;
+        }
+
+        logger.LogDebug("{Collection} v{Version}: {Requests} request(s), {Count} operation(s)", collection, version, accepted.Count, change.Operations.Count);
+
+        // The group serves many callers: one caller's cancellation does not cut its replication short.
+        var confirmed = await ReplicateAsync(collection, version, lineage, change, CancellationToken.None).ConfigureAwait(false);
+        if (!confirmed)
+        {
+            logger.LogWarning("{Collection} v{Version}: no replica confirmed the change", collection, version);
+        }
+
+        var outcome = new DataChangeResult(confirmed ? DataChangeStatus.Done : DataChangeStatus.NotReplicated, version, Self);
+        accepted.ForEach(r => r.Result.TrySetResult(outcome));
+    }
+
+    private static DataChange Merged(List<PendingChange> requests) =>
+        requests.Count == 1 ? requests[0].Change : DataChange.Apply([.. requests.SelectMany(r => r.Change.Operations)]);
+
+    private bool FitsFrame(string collection, long version, LineageSegment[] lineage, DataChange change) =>
+        DataMessages.SerializeReplicate(0, collection, version, lineage, change).Length + 1L <= options.MaxMessageSize;
+
+    /// <summary>A feed, alone under <c>Writes</c>: built aside, switched in at the next version, replicated, confirmed.</summary>
+    private async Task<DataChangeResult> FeedAsMasterAsync(CollectionState state, string collection, DataChange change, CancellationToken cancellationToken)
+    {
+        if (!IsActive || Metadata.MasterOf(collection) != Self || !state.Ready)
+        {
+            return new DataChangeResult(DataChangeStatus.NotMaster, Read(state, s => s.Version), Metadata.MasterOf(collection));
+        }
+
+        long current;
+        LineageSegment[] lineage;
+        bool unchanged;
+        lock (state.Sync)
+        {
+            current = state.Store.Version;
+            lineage = state.Lineage;
+            if (!state.Store.CanFeed(change.Items))
+            {
+                return new DataChangeResult(DataChangeStatus.InvalidItem, current, Self);
+            }
+
+            unchanged = state.Store.HasSameContent(change.Items);
+        }
+
+        if (Validate(collection, change) is { } reason)
+        {
+            return new DataChangeResult(DataChangeStatus.Rejected, current, Self, reason);
+        }
+
+        if (unchanged)
+        {
+            return new DataChangeResult(DataChangeStatus.Unchanged, current, Self);
+        }
+
+        var version = current + 1;
+        if (!FitsFrame(collection, version, lineage, change))
+        {
+            return new DataChangeResult(DataChangeStatus.TooLarge, current, Self);
+        }
+
+        if (!Feed(state, change.Items, version))
+        {
+            return new DataChangeResult(DataChangeStatus.StorageFailed, current, Self);
+        }
+
+        logger.LogDebug("{Collection} v{Version}: feed of {Count} item(s)", collection, version, change.Operations.Count);
+        var confirmed = await ReplicateAsync(collection, version, lineage, change, cancellationToken).ConfigureAwait(false);
+        if (!confirmed)
+        {
+            logger.LogWarning("{Collection} v{Version}: no replica confirmed the change", collection, version);
+        }
+
+        return new DataChangeResult(confirmed ? DataChangeStatus.Done : DataChangeStatus.NotReplicated, version, Self);
     }
 
     /// <summary>

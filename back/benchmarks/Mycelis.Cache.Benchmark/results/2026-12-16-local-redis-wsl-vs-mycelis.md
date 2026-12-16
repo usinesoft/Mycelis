@@ -40,3 +40,16 @@ Items/op: items found per operation (a query by the customer of a random item fa
 | query by customer | 66,893 | 76.4 | 508 us | 8.41 ms | 27.36 ms | 69.73 ms | 0 |
 | put (replace value) | 18,601 | 0 | 3.38 ms | 4.13 ms | 12.98 ms | 15.68 ms | 0 |
 | mixed 90 % get / 10 % put | 142,337 | 0.9 | 34 us | 4.57 ms | 5.27 ms | 31.13 ms | 0 |
+
+## Mycelis with group commit (same setup, run after the change)
+
+Load: 1,000,000 items in 4.0 s (247,515 items/s, batches of 1000, 4 in flight).
+
+Items/op: items found per operation (a query by the customer of a random item favours the big customers).
+
+| operation | ops/s | items/op | p50 | p99 | p99.9 | max | errors |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| get by id | 436,483 | 1 | 120 us | 667 us | 1.72 ms | 54.69 ms | 0 |
+| query by customer | 66,515 | 76.4 | 496 us | 8.89 ms | 27.64 ms | 79.73 ms | 0 |
+| put (replace value) | 112,865 | 0 | 534 us | 1.03 ms | 12.08 ms | 60.37 ms | 0 |
+| mixed 90 % get / 10 % put | 380,426 | 0.9 | 85 us | 907 us | 3.96 ms | 95.75 ms | 0 |
