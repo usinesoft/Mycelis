@@ -1,6 +1,6 @@
 name: Build
 
-# Builds and tests everything, then publishes the server (with the dashboard) and the CLI as Native AOT binaries for
+# Builds and tests everything, then publishes the servers (with the dashboard) and the CLIs as Native AOT binaries for
 # win-x64 and linux-x64 (built on Ubuntu 22.04, so they run on 22.04 and later), and the NuGet packages (on Linux).
 # A vX.Y.Z tag also creates a release.
 
@@ -94,6 +94,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet publish src/Mycelis.Config.Cli/Mycelis.Config.Cli.csproj @common -o "$env:GITHUB_WORKSPACE/out/mycelis-config"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet publish src/Mycelis.Cache.Server/Mycelis.Cache.Server.csproj @common -o "$env:GITHUB_WORKSPACE/out/mycelis-cache-server"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Package
         id: package
@@ -103,7 +105,7 @@ jobs:
           find . -type f \( -name '*.pdb' -o -name '*.dbg' \) -delete
           suffix="${{ steps.version.outputs.label }}-${{ matrix.rid }}"
           mkdir -p ../dist
-          for app in mycelis-server mycelis-cli mycelis-config-server mycelis-config; do
+          for app in mycelis-server mycelis-cli mycelis-config-server mycelis-config mycelis-cache-server; do
             if [[ "${{ runner.os }}" == "Windows" ]]; then
               7z a -tzip "../dist/$app-$suffix.zip" "./$app/*" > /dev/null
             else

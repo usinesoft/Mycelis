@@ -85,7 +85,7 @@ internal sealed class FrozenCacheTarget(Aggregator aggregator, int keys) : IFeed
 /// A Mycelis cache mesh: puts are mesh changes (master, then one replica confirms), reads go to the master, or with
 /// replica reads to every node in turn.
 /// </summary>
-internal sealed class MycelisTarget : ITarget
+internal sealed class MycelisTarget : IFeedTarget
 {
     private const string Collection = "bench";
     private readonly MeshClient mesh;
@@ -142,6 +142,10 @@ internal sealed class MycelisTarget : ITarget
     public Task LoadAsync(IReadOnlyList<(long Id, long Customer, long Day, byte[] Value)> items) =>
         cache.PutManyAsync(Collection, [.. items.Select(i => new CacheItem(Keys(i.Id, i.Customer, i.Day), i.Value))]);
 
+    /// <summary>One streamed feed (<see cref="CacheClient.FeedAsync"/>): pages to the master, which passes each to its replicas.</summary>
+    public Task FeedAsync(IEnumerable<(long Id, long Customer, long Day, byte[] Value)> items) =>
+        cache.FeedAsync(Collection, items.Select(i => new CacheItem(Keys(i.Id, i.Customer, i.Day), i.Value)));
+
     private long[] Keys(long id, long customer, long day) => keys == 2 ? [id, customer] : [id, customer, day];
 
     public async Task<int> GetAsync(long id) => (await cache.GetAsync(Collection, id).ConfigureAwait(false))?.Length ?? -1;
@@ -154,29 +158,62 @@ internal sealed class MycelisTarget : ITarget
 }
 
 /// <summary>
-/// Redis with the usual hand-made index: the value under <c>o:{id}</c>, the ids of a customer in the set
-/// <c>c:{customer}</c>; a query is SMEMBERS then MGET (two round trips). One multiplexed connection (pipelining).
+/// Redis: one primary, optionally with replicas (all endpoints given; StackExchange.Redis finds the primary). Items are
+/// strings <c>o:{id}</c>, and a set <c>c:{customer}</c> of ids per customer. A query is one call (a read-only Lua
+/// script: SMEMBERS, then MGET by chunks). With <c>wait</c> > 0 every write is followed by <c>WAIT wait</c> (the put fails
+/// if fewer replicas confirm it within 2 s), like a Mycelis change confirmed by a replica; WAIT blocks its connection,
+/// so writes go over a pool of connections, reads over another one. With replica reads, gets and queries prefer the
+/// replicas.
 /// </summary>
-internal sealed class RedisTarget(ConnectionMultiplexer redis) : ITarget
+internal sealed class RedisTarget(ConnectionMultiplexer reads, ConnectionMultiplexer[] writes, int wait, bool replicaReads) : ITarget
 {
-    private readonly IDatabase db = redis.GetDatabase();
+    private const string QueryScript = """
+        local ids = redis.call('SMEMBERS', KEYS[1])
+        local out = {}
+        for i = 1, #ids, 1000 do
+          local keys = {}
+          for j = i, math.min(i + 999, #ids) do keys[#keys + 1] = 'o:' .. ids[j] end
+          local values = redis.call('MGET', unpack(keys))
+          for j = 1, #keys do out[#out + 1] = values[j] end
+        end
+        return out
+        """;
 
-    public string Name => "Redis";
+    // Milliseconds a write waits for its replicas, as Mycelis's default ForwardTimeout.
+    private const int WaitTimeout = 2000;
 
-    public static async Task<RedisTarget> ConnectAsync(string endpoint, string? password)
+    private readonly CommandFlags readFlags = replicaReads ? CommandFlags.PreferReplica : CommandFlags.PreferMaster;
+    private int next;
+
+    public string Name => $"Redis{(wait > 0 ? $", WAIT {wait}" : "")}{(replicaReads ? ", replica reads" : "")}";
+
+    public static async Task<RedisTarget> ConnectAsync(IReadOnlyList<string> endpoints, string? password, int wait, bool replicaReads, int writeConnections)
     {
-        var options = ConfigurationOptions.Parse(endpoint);
-        options.Password = password;
-        options.AbortOnConnectFail = true;
-        options.AllowAdmin = true; // FLUSHDB before a load
-        options.SyncTimeout = options.AsyncTimeout = 30_000;
-        return new RedisTarget(await ConnectionMultiplexer.ConnectAsync(options).ConfigureAwait(false));
+        async Task<ConnectionMultiplexer> ConnectOneAsync()
+        {
+            var options = ConfigurationOptions.Parse(string.Join(',', endpoints));
+            options.Password = password;
+            options.AbortOnConnectFail = true;
+            options.AllowAdmin = true; // FLUSHALL before a load
+            options.SyncTimeout = options.AsyncTimeout = 30_000;
+            return await ConnectionMultiplexer.ConnectAsync(options).ConfigureAwait(false);
+        }
+
+        var reads = await ConnectOneAsync().ConfigureAwait(false);
+        var writes = new ConnectionMultiplexer[wait > 0 ? Math.Max(1, writeConnections) : 1];
+        for (var i = 0; i < writes.Length; i++)
+        {
+            writes[i] = await ConnectOneAsync().ConfigureAwait(false);
+        }
+
+        return new RedisTarget(reads, writes, wait, replicaReads);
     }
 
-    public Task FlushAsync() => db.ExecuteAsync("FLUSHDB");
+    public Task FlushAsync() => Writer().ExecuteAsync("FLUSHALL", [], CommandFlags.DemandMaster);
 
     public async Task LoadAsync(IReadOnlyList<(long Id, long Customer, long Day, byte[] Value)> items)
     {
+        var db = Writer();
         var batch = db.CreateBatch();
         var tasks = new List<Task>(items.Count * 2);
         foreach (var (id, customer, _, value) in items)
@@ -185,27 +222,48 @@ internal sealed class RedisTarget(ConnectionMultiplexer redis) : ITarget
             tasks.Add(batch.SetAddAsync(CustomerKey(customer), id));
         }
 
+        var confirmed = wait > 0 ? batch.ExecuteAsync("WAIT", [wait, WaitTimeout], CommandFlags.DemandMaster) : null;
         batch.Execute();
         await Task.WhenAll(tasks).ConfigureAwait(false);
+        await CheckAsync(confirmed).ConfigureAwait(false);
     }
 
-    public async Task<int> GetAsync(long id) => (await db.StringGetAsync(ObjectKey(id)).ConfigureAwait(false)) is { HasValue: true } v ? ((byte[])v!).Length : -1;
+    public async Task<int> GetAsync(long id) =>
+        (await reads.GetDatabase().StringGetAsync(ObjectKey(id), readFlags).ConfigureAwait(false)) is { HasValue: true } v ? ((byte[])v!).Length : -1;
 
     public async Task<int> QueryAsync(long customer)
     {
-        var ids = await db.SetMembersAsync(CustomerKey(customer)).ConfigureAwait(false);
-        if (ids.Length == 0)
-        {
-            return 0;
-        }
-
-        var values = await db.StringGetAsync([.. ids.Select(id => ObjectKey((long)id))]).ConfigureAwait(false);
-        return values.Count(v => v.HasValue);
+        var result = await reads.GetDatabase().ExecuteAsync("EVAL_RO", [QueryScript, 1, CustomerKey(customer)], readFlags).ConfigureAwait(false);
+        return result.IsNull ? 0 : ((RedisResult[])result!).Count(v => !v.IsNull);
     }
 
-    public Task PutAsync(long id, long customer, long day, byte[] value) => db.StringSetAsync(ObjectKey(id), value);
+    public async Task PutAsync(long id, long customer, long day, byte[] value)
+    {
+        var db = Writer();
+        var set = db.StringSetAsync(ObjectKey(id), value);
+        var confirmed = wait > 0 ? db.ExecuteAsync("WAIT", [wait, WaitTimeout], CommandFlags.DemandMaster) : null;
+        await set.ConfigureAwait(false);
+        await CheckAsync(confirmed).ConfigureAwait(false);
+    }
 
-    public async ValueTask DisposeAsync() => await redis.DisposeAsync().ConfigureAwait(false);
+    public async ValueTask DisposeAsync()
+    {
+        await reads.DisposeAsync().ConfigureAwait(false);
+        foreach (var connection in writes)
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private IDatabase Writer() => writes[(int)((uint)Interlocked.Increment(ref next) % (uint)writes.Length)].GetDatabase();
+
+    private async Task CheckAsync(Task<RedisResult>? confirmed)
+    {
+        if (confirmed is not null && (long)await confirmed.ConfigureAwait(false) < wait)
+        {
+            throw new InvalidOperationException($"Fewer than {wait} replica(s) confirmed the write within {WaitTimeout} ms.");
+        }
+    }
 
     private static RedisKey ObjectKey(long id) => "o:" + id.ToString(CultureInfo.InvariantCulture);
 

@@ -2,19 +2,23 @@
 //
 //   dotnet run -c Release --project benchmarks/Mycelis.Cache.Benchmark -- --target mycelis --endpoints 127.0.0.1:6300,127.0.0.1:6301,127.0.0.1:6302
 //   dotnet run -c Release --project benchmarks/Mycelis.Cache.Benchmark -- --target redis --endpoints myserver:6379   (password: REDIS_PASSWORD)
+//   ... --target redis --redis-wait 1 --endpoints host:7379,host:7380,host:7381   (a primary and its replicas; see linux/bench.sh)
 //   dotnet run -c Release --project benchmarks/Mycelis.Cache.Benchmark -- --target frozencache --keys 2 --endpoints localhost:5123,localhost:5124,localhost:5125
 //
 //   --items N         items loaded (default 1000000); ids 0..N-1, customer = N/20 customers (skewed), day = 3650 days
 //   --value N         average value size in bytes (default 200, uniform from N/2 to 3N/2)
-//   --concurrency N   requests in flight (default 64; Mycelis: one connection each, Redis: one multiplexed connection)
+//   --concurrency N   requests in flight (default 64; Mycelis: one connection each, Redis: one multiplexed connection for reads)
 //   --seconds N       duration of each run (default 10)
 //   --batch N         items per load batch (default 1000)
 //   --no-load         skip the load (the data is already there)
 //   --keys N          Mycelis and FrozenCache: keys per item, 2 (id, customer) or 3 (id, customer, day; default); the collection is created with it
-//   --replica-reads   Mycelis: gets and queries answered by every node from its copy (spread), not only by the master
+//   --replica-reads   gets and queries answered by every node from its copy (Mycelis: spread over the nodes; Redis: replicas preferred)
+//   --redis-wait N    Redis: WAIT N after every write (put, load batch): confirmed by N replicas, as Mycelis is by one (default 0)
+//   --redis-connections N   Redis with --redis-wait: connections for writes, since WAIT blocks its connection (default 16)
+//   --feed            Mycelis: load by one streamed feed of the whole data set (pages of 4 MiB, switched in at the end), not by batches
 //
-// A Mycelis put is confirmed once the master applied it and a replica holds it; a Redis put once the server has it in
-// memory (no replication, no persistence wait). FrozenCache is loaded by one feed of the whole data set, streamed to
+// A Mycelis put is confirmed once the master applied it and a replica holds it; a Redis put once the primary has it in
+// memory, or with --redis-wait N once N replicas have it (persistence as the servers are configured). FrozenCache is loaded by one feed of the whole data set, streamed to
 // every server in parallel (a new version, switched in once complete); it has no puts, so their runs are skipped.
 
 using System.Diagnostics;
@@ -31,7 +35,8 @@ var options = Options.Parse(args);
 await using ITarget target = options.Target switch
 {
     "mycelis" => await MycelisTarget.ConnectAsync(await ResolveAsync(options.Endpoints), options.Concurrency, options.ReplicaReads, options.Keys),
-    "redis" => await RedisTarget.ConnectAsync(options.Endpoints[0], Environment.GetEnvironmentVariable("REDIS_PASSWORD")),
+    "redis" => await RedisTarget.ConnectAsync(
+        options.Endpoints, Environment.GetEnvironmentVariable("REDIS_PASSWORD"), options.RedisWait, options.ReplicaReads, options.RedisConnections),
     "frozencache" => await FrozenCacheTarget.ConnectAsync(options.Endpoints, options.Concurrency, options.Keys),
     _ => throw new ArgumentException("--target mycelis | redis | frozencache"),
 };
@@ -43,7 +48,7 @@ Console.WriteLine($"- {options.Items:N0} items, values {options.ValueSize / 2}-{
 Console.WriteLine($"- client: {Environment.ProcessorCount} logical processors, .NET {Environment.Version}, endpoints {string.Join(", ", options.Endpoints)}");
 Console.WriteLine();
 
-if (options.Load && target is IFeedTarget feeder)
+if (options.Load && target is IFeedTarget feeder && (options.Feed || !target.SupportsPuts))
 {
     var clock = Stopwatch.StartNew();
     await feeder.FeedAsync(Enumerable.Range(0, options.Items).Select(data.Item));
@@ -203,11 +208,13 @@ internal sealed class Data(int items, int valueSize)
     }
 }
 
-internal sealed record Options(string Target, string[] Endpoints, int Items, int ValueSize, int Concurrency, int Seconds, int Batch, bool Load, bool ReplicaReads, int Keys)
+internal sealed record Options(
+    string Target, string[] Endpoints, int Items, int ValueSize, int Concurrency, int Seconds, int Batch, bool Load, bool ReplicaReads, int Keys, bool Feed,
+    int RedisWait, int RedisConnections)
 {
     public static Options Parse(string[] args)
     {
-        var options = new Options(string.Empty, [], 1_000_000, 200, 64, 10, 1000, true, false, 3);
+        var options = new Options(string.Empty, [], 1_000_000, 200, 64, 10, 1000, true, false, 3, false, 0, 16);
         for (var i = 0; i < args.Length; i++)
         {
             string Next() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"{args[i]} needs a value");
@@ -223,6 +230,9 @@ internal sealed record Options(string Target, string[] Endpoints, int Items, int
                 "--batch" => options with { Batch = Int() },
                 "--no-load" => options with { Load = false },
                 "--replica-reads" => options with { ReplicaReads = true },
+                "--feed" => options with { Feed = true },
+                "--redis-wait" => options with { RedisWait = Int() },
+                "--redis-connections" => options with { RedisConnections = Int() },
                 "--keys" => options with { Keys = Int() is var keys and (2 or 3) ? keys : throw new ArgumentException("--keys is 2 or 3") },
                 _ => throw new ArgumentException($"Unknown option {args[i]}"),
             };
