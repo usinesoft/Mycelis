@@ -32,6 +32,10 @@ internal delegate void ReplayEntry(long key0, ReadOnlySpan<long> keys, long vers
 /// the log goes on from there, later segments are deleted. Damage elsewhere also ends the log there: what follows is
 /// lost, and comes back from the peers.
 /// </para>
+/// <para>
+/// Segments freed by the compaction (<see cref="ValueLog.Free"/>) leave gaps in the numbering: "next segment" leads to
+/// the next existing one.
+/// </para>
 /// </summary>
 internal sealed unsafe class MappedValueLog : ValueLog
 {
@@ -46,12 +50,16 @@ internal sealed unsafe class MappedValueLog : ValueLog
     private const byte PutKind = 1;
     private const byte DeleteKind = 2;
 
+    // What a delete counts for in SegmentBytes (its entry is 17 bytes).
+    private const int DeleteBytes = 16;
+
     private readonly string directory;
     private readonly int keyCount;
     private readonly int segmentSize;
     private readonly bool flushToDisk;
-    private Segment[] segments = [];
-    private int used;
+    private readonly List<int> numbers = [];
+    private Segment?[] segments = [];
+    private long[] written = [];
     private int position;
     private long sequence;
     private long bytes;
@@ -69,7 +77,13 @@ internal sealed unsafe class MappedValueLog : ValueLog
 
     public override long Reserved => reserved;
 
+    public override int SegmentSize => segmentSize;
+
+    public override IReadOnlyList<int> Segments => numbers;
+
     public string Directory => directory;
+
+    public override long SegmentBytes(int segment) => segment < written.Length ? written[segment] : 0;
 
     /// <summary>An empty log in <paramref name="directory"/>, which must hold no segment.</summary>
     public static MappedValueLog Create(string directory, int keyCount, int segmentSize, bool flushToDisk)
@@ -140,7 +154,60 @@ internal sealed unsafe class MappedValueLog : ValueLog
     }
 
     public override ReadOnlySpan<byte> Read(DocLocation location) =>
-        Volatile.Read(ref segments)[location.Segment].Span(location.Offset, location.Length);
+        Volatile.Read(ref segments)[location.Segment]!.Span(location.Offset, location.Length);
+
+    public override bool Scan(int segment, ref int position, long budget, List<LogEntry> entries)
+    {
+        var file = segments[segment] ?? throw new InvalidOperationException($"Segment {segment} is not in use.");
+        if (segment == Writing)
+        {
+            throw new InvalidOperationException("The segment being written can not be scanned.");
+        }
+
+        var at = Math.Max(position, HeaderSize);
+        var start = at;
+        var keys = new long[keyCount];
+        List<long> scratch = [];
+        long ignored = 0;
+        try
+        {
+            while (at - start < budget)
+            {
+                // A closed segment ends with "next segment" (-1); 0 or a block that does not fit: its end too.
+                var length = at + 4L <= file.Length ? file.ReadInt32(at) : -1;
+                if (length <= 0 || at + (long)BlockHeader + length + 4 > file.Length)
+                {
+                    return true;
+                }
+
+                ReadBlock(segment, at + BlockHeader, file.Span(at + BlockHeader, length), keys, entries, scratch, ref ignored);
+                scratch.Clear();
+                at += BlockHeader + length;
+            }
+
+            return false;
+        }
+        finally
+        {
+            position = at;
+        }
+    }
+
+    public override void Free(int segment)
+    {
+        if (segment == Writing || segment >= segments.Length || segments[segment] is not { } file)
+        {
+            throw new InvalidOperationException($"Segment {segment} can not be freed.");
+        }
+
+        segments[segment] = null;
+        numbers.Remove(segment);
+        reserved -= file.Length;
+        bytes -= written[segment];
+        written[segment] = 0;
+        file.Dispose();
+        File.Delete(PathOf(segment));
+    }
 
     protected override void Dispose(bool disposing)
     {
@@ -150,9 +217,9 @@ internal sealed unsafe class MappedValueLog : ValueLog
             return;
         }
 
-        for (var i = 0; i < used; i++)
+        foreach (var segment in all)
         {
-            all[i].Dispose();
+            segment?.Dispose();
         }
     }
 
@@ -164,7 +231,7 @@ internal sealed unsafe class MappedValueLog : ValueLog
     {
         var total = BlockHeader + payloadSize + 4;
         EnsureRoom(total);
-        var segment = used - 1;
+        var segment = Writing;
         var buffer = ArrayPool<byte>.Shared.Rent(total);
         try
         {
@@ -202,15 +269,17 @@ internal sealed unsafe class MappedValueLog : ValueLog
                 {
                     BinaryPrimitives.WriteInt64LittleEndian(payload[p..], long.Parse(entry.Key, CultureInfo.InvariantCulture));
                     p += 8;
+                    written += DeleteBytes;
                 }
             }
 
             BinaryPrimitives.WriteInt32LittleEndian(block, payloadSize);
             BinaryPrimitives.WriteUInt64LittleEndian(block[4..], Checksum(payload));
             BinaryPrimitives.WriteInt32LittleEndian(block[(BlockHeader + payloadSize)..], 0);
-            segments[segment].Write(block, position, flushToDisk);
+            segments[segment]!.Write(block, position, flushToDisk);
             position += BlockHeader + payloadSize;
             bytes += written;
+            this.written[segment] += written;
         }
         finally
         {
@@ -221,77 +290,93 @@ internal sealed unsafe class MappedValueLog : ValueLog
     /// <summary>Makes room for <paramref name="total"/> bytes at <see cref="position"/>, in a new segment if needed.</summary>
     private void EnsureRoom(int total)
     {
-        if (used > 0 && position + (long)total <= segments[used - 1].Length)
+        var last = Writing;
+        if (last >= 0 && position + (long)total <= segments[last]!.Length)
         {
             return;
         }
 
-        if (used > 0)
+        if (last >= 0)
         {
             // Every block leaves room for its end mark, so the "next segment" mark fits.
             Span<byte> next = stackalloc byte[4];
             BinaryPrimitives.WriteInt32LittleEndian(next, -1);
-            segments[used - 1].Write(next, position, flushToDisk);
+            segments[last]!.Write(next, position, flushToDisk);
         }
 
-        var path = PathOf(used);
-        var segment = Segment.Create(path, Math.Max(segmentSize, HeaderSize + total), keyCount, flushToDisk);
-        Add(segment);
+        var number = last + 1;
+        var segment = Segment.Create(PathOf(number), Math.Max(segmentSize, HeaderSize + total), keyCount, flushToDisk);
+        Add(number, segment);
         position = HeaderSize;
     }
 
-    private void Add(Segment segment)
+    private void Add(int number, Segment segment)
     {
         var current = segments;
-        if (used == current.Length)
+        if (number >= current.Length)
         {
-            var grown = new Segment[Math.Max(4, used * 2)];
-            current.AsSpan(0, used).CopyTo(grown);
+            var grown = new Segment?[Math.Max(4, (number + 1) * 2)];
+            current.AsSpan().CopyTo(grown);
             current = grown;
+            Array.Resize(ref written, grown.Length);
         }
 
-        current[used] = segment;
+        current[number] = segment;
         Volatile.Write(ref segments, current);
-        used++;
+        numbers.Add(number);
         reserved += segment.Length;
+    }
+
+    /// <summary>Drops a segment past the end of the log (at <see cref="Open"/>).</summary>
+    private void Drop(int number)
+    {
+        var segment = segments[number]!;
+        segments[number] = null;
+        numbers.Remove(number);
+        reserved -= segment.Length;
+        bytes -= written[number];
+        written[number] = 0;
+        segment.Dispose();
     }
 
     private string PathOf(int segment) => Path.Combine(directory, segment.ToString("D6", CultureInfo.InvariantCulture) + Extension);
 
     private void Replay(ReplayEntry replay, ref long version, ref long baseVersion)
     {
-        var count = 0;
-        while (File.Exists(PathOf(count)))
-        {
-            count++;
-        }
+        // The segment files in log order; gaps are segments freed by the compaction.
+        var files = System.IO.Directory.EnumerateFiles(directory, "*" + Extension)
+            .Select(path => Path.GetFileNameWithoutExtension(path))
+            .Where(name => name.Length == 6 && name.All(char.IsAsciiDigit))
+            .Select(name => int.Parse(name, CultureInfo.InvariantCulture))
+            .Order()
+            .ToList();
 
         // The entries of a write whose last block is not read yet (their keys one after the other in pendingKeys).
-        List<(long Key0, long Version, DocLocation Location, bool Deleted)> pending = [];
+        List<LogEntry> pending = [];
         List<long> pendingKeys = [];
         var pendingBytes = 0L;
         long pendingWrite = 0;
-        var pendingStart = (Segment: 0, Position: HeaderSize);
+        var pendingStart = (Segment: -1, Position: HeaderSize);
         var keys = new long[keyCount];
-        var stop = (Segment: 0, Position: HeaderSize);
-        for (var n = 0; n < count; n++)
+        var stop = (Segment: -1, Position: HeaderSize);
+        for (var i = 0; i < files.Count; i++)
         {
+            var n = files[i];
             var segment = Segment.Open(PathOf(n), keyCount);
             if (segment is null)
             {
                 // Created, but its header never reached the disk: the log ends where it said "next segment".
-                count = n;
                 break;
             }
 
-            Add(segment);
+            Add(n, segment);
             var at = HeaderSize;
             stop = (n, at);
             var next = false;
             while (at + 4L <= segment.Length)
             {
                 var length = segment.ReadInt32(at);
-                if (length == -1 && n + 1 < count)
+                if (length == -1 && i + 1 < files.Count)
                 {
                     next = true;
                     break;
@@ -336,9 +421,18 @@ internal sealed unsafe class MappedValueLog : ValueLog
                         var entryKeys = entry.Deleted ? [] : allKeys.Slice(keyOffset, keyCount);
                         keyOffset += entry.Deleted ? 0 : keyCount;
                         replay(entry.Key0, entryKeys, entry.Version, entry.Location, entry.Deleted);
+                        if (entry.Deleted)
+                        {
+                            written[pendingStart.Segment] += DeleteBytes;
+                            bytes += DeleteBytes;
+                        }
+                        else
+                        {
+                            written[entry.Location.Segment] += entry.Location.Length;
+                            bytes += entry.Location.Length;
+                        }
                     }
 
-                    bytes += pendingBytes;
                     pending.Clear();
                     pendingKeys.Clear();
                     pendingBytes = 0;
@@ -349,7 +443,6 @@ internal sealed unsafe class MappedValueLog : ValueLog
 
             if (!next)
             {
-                count = n + 1;
                 break;
             }
         }
@@ -361,21 +454,19 @@ internal sealed unsafe class MappedValueLog : ValueLog
         }
 
         // Drop the segments after the end, and mark the end (over what a cut-short write left).
-        if (used > 0)
+        while (numbers.Count > 0 && numbers[^1] > stop.Segment)
         {
-            while (used > stop.Segment + 1)
-            {
-                used--;
-                reserved -= segments[used].Length;
-                segments[used].Dispose();
-            }
-
-            position = stop.Position;
-            Span<byte> end = stackalloc byte[4];
-            segments[used - 1].Write(end, position, flushToDisk: true);
+            Drop(numbers[^1]);
         }
 
-        for (var n = used; File.Exists(PathOf(n)) || n < count; n++)
+        if (numbers.Count > 0)
+        {
+            position = stop.Position;
+            Span<byte> end = stackalloc byte[4];
+            segments[Writing]!.Write(end, position, flushToDisk: true);
+        }
+
+        foreach (var n in files.Where(n => n > stop.Segment))
         {
             File.Delete(PathOf(n));
         }
@@ -387,7 +478,7 @@ internal sealed unsafe class MappedValueLog : ValueLog
         int payloadOffset,
         ReadOnlySpan<byte> payload,
         long[] keys,
-        List<(long Key0, long Version, DocLocation Location, bool Deleted)> pending,
+        List<LogEntry> pending,
         List<long> pendingKeys,
         ref long pendingBytes)
     {
@@ -429,14 +520,14 @@ internal sealed unsafe class MappedValueLog : ValueLog
                     throw new InvalidDataException($"{directory}: a block is malformed.");
                 }
 
-                pending.Add((keys[0], entryVersion, new DocLocation(segment, payloadOffset + p, length, entryVersion), false));
+                pending.Add(new LogEntry(keys[0], entryVersion, new DocLocation(segment, payloadOffset + p, length, entryVersion), false));
                 pendingKeys.AddRange(keys);
                 pendingBytes += length;
                 p += length;
             }
             else if (kind == DeleteKind && p + 8 <= payload.Length)
             {
-                pending.Add((BinaryPrimitives.ReadInt64LittleEndian(payload[p..]), entryVersion, default, true));
+                pending.Add(new LogEntry(BinaryPrimitives.ReadInt64LittleEndian(payload[p..]), entryVersion, default, true));
                 p += 8;
             }
             else

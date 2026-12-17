@@ -141,7 +141,8 @@ public class MappedCacheStoreTests
     [Test]
     public void Replaced_values_are_compacted_at_restart()
     {
-        using (var store = Open())
+        // One segment: the one being written, which only the restart compacts.
+        using (var store = Open(segmentSize: 64 * 1024))
         {
             var value = new string('x', 500);
             for (var version = 1; version <= 50; version++)
@@ -152,11 +153,11 @@ public class MappedCacheStoreTests
             store.Apply([DataOperation.Delete("2")], 51);
         }
 
-        using var reopened = Restore();
+        using var reopened = Restore(segmentSize: 64 * 1024);
         using (Assert.EnterMultipleScope())
         {
             Assert.That(Directory.GetDirectories(FolderOf()).Select(Path.GetFileName), Is.EqualTo(new[] { "g2" }));
-            Assert.That(reopened.ValueBytes.Written, Is.EqualTo(502));
+            Assert.That(reopened.ValueBytes.Written, Is.EqualTo(502 + 16), "the value, and the delete entry kept for the marker");
             Assert.That(reopened.Version, Is.EqualTo(51));
             Assert.That(reopened.Entries, Is.EquivalentTo(new[]
             {
@@ -232,11 +233,11 @@ public class MappedCacheStoreTests
         Assert.Throws<InvalidDataException>(other.Restore);
     }
 
-    private CacheStore Open(string name = "c") => new(2, new CacheFiles(root, name, flushToDisk: false, 4096));
+    private CacheStore Open(string name = "c", int segmentSize = 4096) => new(2, new CacheFiles(root, name, flushToDisk: false, segmentSize));
 
-    private CacheStore Restore(string name = "c")
+    private CacheStore Restore(string name = "c", int segmentSize = 4096)
     {
-        var store = Open(name);
+        var store = Open(name, segmentSize);
         store.Restore();
         return store;
     }

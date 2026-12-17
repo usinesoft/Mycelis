@@ -5,7 +5,7 @@ namespace Mycelis.Index;
 /// <summary>Where a document's bytes are (memory-mapped segment, offset, length) and the version that wrote it.</summary>
 public readonly record struct DocLocation(int Segment, int Offset, int Length, long Version)
 {
-    /// <summary>A removed document: its number is not reused before the next compaction.</summary>
+    /// <summary>A removed document: its number is given to a later new document (see <see cref="DocTableWriter"/>).</summary>
     public bool IsRemoved => Length < 0;
 }
 
@@ -163,12 +163,20 @@ public sealed class DocTable
     }
 }
 
-/// <summary>Makes the next snapshot of a <see cref="DocTable"/>, copying a chunk and the blocks above it on their first change.</summary>
+/// <summary>
+/// Makes the next snapshot of a <see cref="DocTable"/>, copying a chunk and the blocks above it on their first change.
+/// With a free list (the numbers of removed documents, owned by the collection), a new document takes a removed one's
+/// number: a reader of an older table still sees that table's own record, since the chunk is copied before it changes.
+/// The numbers removed by this writer are reused only after its commit.
+/// </summary>
 public sealed class DocTableWriter
 {
     private readonly long epoch;
     private readonly NodePool? pool;
     private readonly List<object>? retired;
+    private readonly List<int>? free;
+    private readonly List<int> freed = [];
+    private int taken;
     private readonly int keyCount;
     private readonly int stride;
     private DocBlock root;
@@ -186,10 +194,12 @@ public sealed class DocTableWriter
     /// With a pool, new blocks come from it, and the published blocks this writer replaces go to
     /// <paramref name="retired"/> (to be reused once no reader can see them).
     /// </summary>
-    internal DocTableWriter(DocTable table, NodePool? pool, List<object>? retired)
+    /// <param name="free">The numbers of removed documents, reusable (last first); updated at <see cref="Commit"/>.</param>
+    internal DocTableWriter(DocTable table, NodePool? pool, List<object>? retired, List<int>? free = null)
     {
         this.pool = pool;
         this.retired = retired;
+        this.free = free;
         epoch = BTree.NextEpoch();
         keyCount = table.KeyCount;
         stride = table.Stride;
@@ -218,11 +228,29 @@ public sealed class DocTableWriter
         return Chunk(doc, write: false)[((doc & DocChunk.Mask) * stride) + keyCount + 1] < 0;
     }
 
-    /// <summary>Stores a new document; returns its number.</summary>
+    public DocLocation GetLocation(int doc)
+    {
+        CheckDoc(doc);
+        var records = Chunk(doc, write: false);
+        var at = ((doc & DocChunk.Mask) * stride) + keyCount;
+        return new DocLocation((int)(records[at] >> 32), (int)records[at], (int)records[at + 1], records[at + 2]);
+    }
+
+    /// <summary>Stores a new document, under a removed document's number if one is free; returns its number.</summary>
     public int Add(ReadOnlySpan<long> keys, DocLocation location)
     {
         ObjectDisposedException.ThrowIf(committed, this);
-        var doc = count++;
+        int doc;
+        if (free is not null && taken < free.Count)
+        {
+            doc = free[free.Count - 1 - taken];
+            taken++;
+        }
+        else
+        {
+            doc = count++;
+        }
+
         live++;
         Write(doc, keys, location);
         return doc;
@@ -235,6 +263,24 @@ public sealed class DocTableWriter
         Write(doc, keys, location);
     }
 
+    /// <summary>Moves a document's bytes: replaces its location, keys unchanged.</summary>
+    public void SetLocation(int doc, DocLocation location)
+    {
+        ObjectDisposedException.ThrowIf(committed, this);
+        CheckDoc(doc);
+        ArgumentOutOfRangeException.ThrowIfNegative(location.Length, nameof(location));
+        var records = Chunk(doc, write: true);
+        var at = ((doc & DocChunk.Mask) * stride) + keyCount;
+        if (records[at + 1] < 0)
+        {
+            throw new InvalidOperationException($"Document {doc} is removed.");
+        }
+
+        records[at] = ((long)location.Segment << 32) | (uint)location.Offset;
+        records[at + 1] = location.Length;
+        records[at + 2] = location.Version;
+    }
+
     /// <summary>Marks a document removed (keys kept).</summary>
     public void Remove(int doc, long version)
     {
@@ -244,6 +290,7 @@ public sealed class DocTableWriter
         if (records[at + 1] >= 0)
         {
             live--;
+            freed.Add(doc);
         }
 
         records[at + 1] = -1;
@@ -254,6 +301,12 @@ public sealed class DocTableWriter
     {
         ObjectDisposedException.ThrowIf(committed, this);
         committed = true;
+        if (free is not null)
+        {
+            free.RemoveRange(free.Count - taken, taken);
+            free.AddRange(freed);
+        }
+
         return new DocTable(keyCount, root, height, count, live);
     }
 

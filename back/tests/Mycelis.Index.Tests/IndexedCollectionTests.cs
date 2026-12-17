@@ -38,6 +38,101 @@ public class IndexedCollectionTests
     }
 
     [Test]
+    public void A_removed_document_s_number_goes_to_a_later_new_one_and_older_views_keep_theirs()
+    {
+        var collection = new IndexedCollection(2, nodeCapacity: 4);
+        using (var tx = collection.Begin())
+        {
+            tx.Put([1, 10], 0, 0, 5);
+            tx.Put([2, 20], 0, 5, 5);
+            tx.Put([3, 30], 0, 10, 5);
+            tx.Commit();
+        }
+
+        using (var tx = collection.Begin())
+        {
+            Assert.That(tx.Delete(2), Is.True);
+            Assert.That(tx.Put([4, 40], 0, 15, 5), Is.True);
+            tx.Commit();
+        }
+
+        var view = collection.Current;
+        view.TryGet(1, out var one);
+        Assert.That(view.Docs.Count, Is.EqualTo(4), "a number freed in a transaction is reused only after its commit");
+        Assert.That(collection.FreeDocNumbers, Is.EqualTo(1));
+
+        // An abandoned transaction gives nothing away.
+        using (var tx = collection.Begin())
+        {
+            tx.Put([9, 90], 0, 0, 1);
+        }
+
+        Assert.That(collection.FreeDocNumbers, Is.EqualTo(1));
+        using var lease = collection.Read();
+        var before = lease.View;
+        Assert.That(before.TryGet(3, out var three), Is.True);
+        using (var tx = collection.Begin())
+        {
+            tx.Put([5, 50], 1, 0, 6);
+            tx.Commit();
+        }
+
+        var after = collection.Current;
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(after.TryGet(5, out var five), Is.True);
+            Assert.That(after.Docs.Count, Is.EqualTo(4), "no new number");
+            Assert.That(before.GetLocation(five).IsRemoved, Is.True, "the older view still sees the removed document");
+            Assert.That(after.GetLocation(five), Is.EqualTo(new DocLocation(1, 0, 6, after.Version)));
+            Assert.That(after.GetKey(five, 1), Is.EqualTo(50));
+            Assert.That(Find(after, 1, 50), Is.EqualTo(new[] { 5L }));
+            Assert.That(Find(after, 1, 20), Is.Empty);
+            Assert.That(after.TryGet(2, out _), Is.False);
+            Assert.That(after.Count, Is.EqualTo(4));
+            Assert.That(after.GetLocation(one).Length, Is.EqualTo(5));
+            Assert.That(collection.FreeDocNumbers, Is.Zero);
+        }
+    }
+
+    [Test]
+    public void A_moved_document_keeps_its_keys_and_older_views_their_location()
+    {
+        var collection = new IndexedCollection(2, nodeCapacity: 4);
+        using (var tx = collection.Begin())
+        {
+            tx.Put([1, 10], 0, 0, 5);
+            tx.Commit();
+        }
+
+        var lease = collection.Read();
+        var before = lease.View;
+        using (var tx = collection.Begin())
+        {
+            Assert.That(tx.TryGetLocation(1, out var doc, out var location), Is.True);
+            Assert.That(location, Is.EqualTo(new DocLocation(0, 0, 5, 1)));
+            Assert.That(tx.GetKey(doc, 1), Is.EqualTo(10));
+            tx.SetLocation(doc, location with { Segment = 3, Offset = 64 });
+            Assert.That(tx.TryGetLocation(1, out _, out var moved), Is.True);
+            Assert.That(moved, Is.EqualTo(new DocLocation(3, 64, 5, 1)));
+            Assert.That(tx.TryGetLocation(2, out _, out _), Is.False);
+            tx.Commit();
+        }
+
+        var after = collection.Current;
+        after.TryGet(1, out var d);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(after.GetLocation(d), Is.EqualTo(new DocLocation(3, 64, 5, 1)), "the version is the location's own");
+            Assert.That(before.GetLocation(d), Is.EqualTo(new DocLocation(0, 0, 5, 1)));
+            Assert.That(Find(after, 1, 10), Is.EqualTo(new[] { 1L }));
+            Assert.That(collection.OldestReadVersion, Is.EqualTo(before.Version));
+        }
+
+        lease.Dispose();
+        Assert.That(collection.OldestReadVersion, Is.EqualTo(long.MaxValue));
+    }
+
+    [Test]
     public void A_leased_view_stays_intact_and_its_nodes_are_reused_once_released()
     {
         const int documents = 500;

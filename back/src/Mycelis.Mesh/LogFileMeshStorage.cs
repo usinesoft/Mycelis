@@ -267,6 +267,8 @@ public sealed class LogFileMeshStorage : MeshStorage
         return (Collection(last, entries), records, true);
     }
 
+    // Markers at or below the base version are no longer needed (a purge saved that base): dropped, so the copy
+    // rewritten at load no longer holds them.
     private static StoredCollection? Collection(StoredCollection? last, Dictionary<string, DataEntry> entries) =>
-        last is null ? null : last with { Entries = [.. entries.Values] };
+        last is null ? null : last with { Entries = [.. entries.Values.Where(e => !e.IsDeleted || e.Version > last.BaseVersion)] };
 }

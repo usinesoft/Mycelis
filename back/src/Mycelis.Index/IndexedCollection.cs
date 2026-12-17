@@ -54,6 +54,9 @@ public sealed class IndexedCollection
 {
     private readonly NodePool pool;
     private readonly ReaderSlots readers;
+
+    // Numbers of removed documents, given to new ones (changed only by the writer, at commit).
+    private readonly List<int> free = [];
     private CollectionView current;
     private int writing;
 
@@ -85,6 +88,15 @@ public sealed class IndexedCollection
     /// published another one, and readers check that after <see cref="Read"/>), false means no reader will use it again.
     /// </summary>
     public bool HasReaders => readers.OldestRead() != long.MaxValue;
+
+    /// <summary>
+    /// The oldest version a reader holds now, <see cref="long.MaxValue"/> if none (a full fence first): once a commit
+    /// published version v, a value of v or more means no reader can still see the views before it.
+    /// </summary>
+    public long OldestReadVersion => readers.OldestRead();
+
+    /// <summary>Numbers of removed documents waiting to be given to new ones (read while no transaction runs).</summary>
+    public int FreeDocNumbers => free.Count;
 
     /// <summary>The latest view, kept intact until the lease is disposed.</summary>
     public ReadLease Read()
@@ -149,6 +161,7 @@ public sealed class IndexedCollection
 
             var view = new CollectionView(version, trees, docs.Commit());
             Interlocked.Exchange(ref current, view);
+            free.Clear();
             return view;
         }
         finally
@@ -162,7 +175,7 @@ public sealed class IndexedCollection
     {
         Enter();
         pool.Reclaim(readers.OldestRead());
-        return new CollectionTransaction(this, current, pool);
+        return new CollectionTransaction(this, current, pool, free);
     }
 
     internal void Publish(CollectionView view, List<object> retired)
@@ -237,14 +250,14 @@ public sealed class CollectionTransaction : IDisposable
     private readonly long[] oldKeys;
     private bool done;
 
-    internal CollectionTransaction(IndexedCollection owner, CollectionView view, NodePool pool)
+    internal CollectionTransaction(IndexedCollection owner, CollectionView view, NodePool pool, List<int> free)
     {
         this.owner = owner;
         Version = view.Version + 1;
         var replaced = pool.RentList();
         retired = replaced;
         indexes = [.. Enumerable.Range(0, view.KeyCount).Select(k => new BTreeWriter(view.Index(k), pool, replaced))];
-        docs = new DocTableWriter(view.Docs, pool, replaced);
+        docs = new DocTableWriter(view.Docs, pool, replaced, free);
         oldKeys = new long[view.KeyCount];
     }
 
@@ -290,7 +303,35 @@ public sealed class CollectionTransaction : IDisposable
         return true;
     }
 
-    /// <summary>Removes the document with this primary key; false if there is none.</summary>
+    /// <summary>The document with this primary key as this transaction sees it, and its location.</summary>
+    public bool TryGetLocation(long primaryKey, out int doc, out DocLocation location)
+    {
+        ObjectDisposedException.ThrowIf(done, this);
+        if (indexes[0].TryGetFirst(primaryKey, out doc))
+        {
+            location = docs.GetLocation(doc);
+            return true;
+        }
+
+        location = default;
+        return false;
+    }
+
+    /// <summary>Key <paramref name="keyIndex"/> of a document as this transaction sees it.</summary>
+    public long GetKey(int doc, int keyIndex)
+    {
+        ObjectDisposedException.ThrowIf(done, this);
+        return docs.GetKey(doc, keyIndex);
+    }
+
+    /// <summary>Moves a document's bytes (e.g. a compaction): replaces its location, keys and indexes unchanged.</summary>
+    public void SetLocation(int doc, DocLocation location)
+    {
+        ObjectDisposedException.ThrowIf(done, this);
+        docs.SetLocation(doc, location);
+    }
+
+    /// <summary>Removes the document with this primary key; false if there is none. Its number goes to a later new document.</summary>
     public bool Delete(long primaryKey)
     {
         ObjectDisposedException.ThrowIf(done, this);

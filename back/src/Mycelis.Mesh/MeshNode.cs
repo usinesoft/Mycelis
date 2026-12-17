@@ -1310,6 +1310,7 @@ public sealed partial class MeshNode : IAsyncDisposable
                 }
 
                 ExpireSyncSessions();
+                PurgeOldMarkers();
             }
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false));
         }

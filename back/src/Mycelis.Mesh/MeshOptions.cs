@@ -45,6 +45,14 @@ public sealed class MeshOptions
     /// </summary>
     public TimeSpan SyncSessionTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// How long a node keeps the delete markers of its collections: each node drops, about every sixteenth of it, the
+    /// markers up to the version the collection had this long ago (<see cref="CollectionStore.PurgeMarkers"/>). A node
+    /// that comes back after more than this (behind that version) catches up with a full copy instead of the changes.
+    /// <see cref="Timeout.InfiniteTimeSpan"/> keeps them forever.
+    /// </summary>
+    public TimeSpan MarkerRetention { get; set; } = TimeSpan.FromHours(1);
+
     /// <summary>How often every node sends a heartbeat to every active peer.</summary>
     public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(1);
 

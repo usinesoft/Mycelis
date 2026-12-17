@@ -18,6 +18,7 @@ internal sealed class TestMesh : IAsyncDisposable
 
     // Datacenter/rack per node address, when given.
     private readonly Dictionary<NodeAddress, NodeLocation> locations = [];
+    private readonly TimeSpan? markerRetention;
 
     private TestMesh(
         IReadOnlyList<NodeAddress> addresses,
@@ -25,8 +26,10 @@ internal sealed class TestMesh : IAsyncDisposable
         MeshProduct? product,
         IReadOnlyList<NodeLocation>? locations = null,
         IReadOnlyList<int>? outboundOnly = null,
-        Func<string, MeshStorage>? storageFactory = null)
+        Func<string, MeshStorage>? storageFactory = null,
+        TimeSpan? markerRetention = null)
     {
+        this.markerRetention = markerRetention;
         this.storageFactory = storageFactory ?? (directory => new JsonFileMeshStorage(directory));
         var sorted = addresses.Order().ToList();
         inventory = new StaticNodeInventory(addresses, (outboundOnly ?? []).Select(rank => sorted[rank]));
@@ -48,7 +51,8 @@ internal sealed class TestMesh : IAsyncDisposable
     {
         var storage = StorageRoot is null ? null : storageFactory(Path.Combine(StorageRoot, address.Port.ToString(System.Globalization.CultureInfo.InvariantCulture)));
         var options = Options;
-        if (locations.TryGetValue(address, out var location))
+        var hasLocation = locations.TryGetValue(address, out var location);
+        if (hasLocation || markerRetention is not null)
         {
             options = new MeshOptions
             {
@@ -59,8 +63,9 @@ internal sealed class TestMesh : IAsyncDisposable
                 HeartbeatInterval = Options.HeartbeatInterval,
                 MissedHeartbeatsBeforeDisabled = Options.MissedHeartbeatsBeforeDisabled,
                 ForwardTimeout = Options.ForwardTimeout,
-                Datacenter = location.Datacenter,
-                Rack = location.Rack,
+                Datacenter = location?.Datacenter,
+                Rack = location?.Rack,
+                MarkerRetention = markerRetention ?? Options.MarkerRetention,
             };
         }
 
@@ -119,8 +124,9 @@ internal sealed class TestMesh : IAsyncDisposable
         MeshProduct? product = null,
         IReadOnlyList<NodeLocation>? locations = null,
         IReadOnlyList<int>? outboundOnly = null,
-        Func<string, MeshStorage>? storageFactory = null) =>
-        new([.. FreeLoopbackPorts(count).Select(port => new NodeAddress(IPAddress.Loopback, port))], storageRoot, product, locations, outboundOnly, storageFactory);
+        Func<string, MeshStorage>? storageFactory = null,
+        TimeSpan? markerRetention = null) =>
+        new([.. FreeLoopbackPorts(count).Select(port => new NodeAddress(IPAddress.Loopback, port))], storageRoot, product, locations, outboundOnly, storageFactory, markerRetention);
 
     /// <summary>Whether two nodes can be connected (not both outbound-only).</summary>
     public bool CanConnect(MeshNode a, MeshNode b) => !(inventory.OutboundOnly.Contains(a.Self) && inventory.OutboundOnly.Contains(b.Self));

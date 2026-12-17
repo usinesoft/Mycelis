@@ -20,13 +20,29 @@ namespace Mycelis.Cache;
 /// then applies them to the index in one transaction and publishes it. <see cref="Read"/> is lock-free and may run on
 /// any thread at any time: it sees the last published change.
 /// </para>
+/// <para>
+/// <b>Compaction while serving.</b> The store counts the live bytes of each segment. While the garbage exceeds the
+/// live bytes (the files are more than twice the data), every change also takes a step of compaction, in proportion to
+/// what it wrote: it picks the closed segment with the most garbage (at least half of it, and a quarter of a segment),
+/// scans part of it, copies its live entries to the end of the log (same keys and versions) and
+/// points their documents there, in the change's own transaction. Once a segment is scanned it is freed (file deleted)
+/// as soon as no reader can see a view older than its last move. A delete entry is copied while it is the key's mesh
+/// marker, or while an older segment (which may hold a put of that key) still exists; so the replay at restart, where
+/// the highest version of a key wins (the later entry on a tie: a moved copy), never brings a deleted item back.
+/// </para>
 /// </summary>
 public sealed class CacheStore : CollectionStore
 {
     // Entries per block when a whole generation is written.
     private const int BuildChunk = 1 << 16;
 
+    // Least bytes a compaction step scans, and how many per byte a change writes (garbage is at least half of a victim,
+    // so this frees at least what the change made).
+    private const long MinStep = 64 * 1024;
+    private const int StepFactor = 2;
+
     private readonly CacheFiles? files;
+    private readonly int memorySegmentSize;
     private readonly List<DataEntry> pending = [];
     private readonly List<Generation> retired = [];
 
@@ -43,12 +59,13 @@ public sealed class CacheStore : CollectionStore
     {
     }
 
-    internal CacheStore(int keyCount, CacheFiles? files)
+    internal CacheStore(int keyCount, CacheFiles? files, int memorySegmentSize = MemoryValueLog.DefaultSegmentSize)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(keyCount, 1);
         KeyCount = keyCount;
         this.files = files;
-        current = new Generation(new IndexedCollection(keyCount), new MemoryValueLog(), 0);
+        this.memorySegmentSize = memorySegmentSize;
+        current = new Generation(new IndexedCollection(keyCount), new MemoryValueLog(memorySegmentSize), 0);
     }
 
     public int KeyCount { get; }
@@ -56,7 +73,9 @@ public sealed class CacheStore : CollectionStore
     /// <summary>Whether the values are in files (the store saves and restores itself).</summary>
     public override bool PersistsItself => files is not null;
 
-    /// <summary>Bytes of values written (replaced ones included) and reserved.</summary>
+    /// <summary>
+    /// Bytes of the log's entries (values, replaced ones included until compacted, and 16 per delete) and bytes reserved.
+    /// </summary>
     public (long Written, long Reserved) ValueBytes
     {
         get
@@ -65,6 +84,12 @@ public sealed class CacheStore : CollectionStore
             return (values.Bytes, values.Reserved);
         }
     }
+
+    /// <summary>Segments of values in use (memory or files).</summary>
+    public int ValueSegments => Volatile.Read(ref current).Values.Segments.Count;
+
+    /// <summary>Segments compacted and freed since the store opened its current generation.</summary>
+    public int SegmentsFreed => Volatile.Read(ref current).Freed;
 
     public override int Count
     {
@@ -142,6 +167,8 @@ public sealed class CacheStore : CollectionStore
         return markers.TryGetValue(primaryKey, out var deleted) ? new DataEntry(key, deleted, null) : null;
     }
 
+    public override bool HasMarkersUpTo(long version) => markers.Values.Any(v => v <= version);
+
     public override bool CanPut(DataItem item) =>
         item?.Key is { } key && item.Indexes.Length == KeyCount && TryParseKey(key, out var primaryKey) && primaryKey == item.Indexes[0];
 
@@ -189,12 +216,19 @@ public sealed class CacheStore : CollectionStore
             }
 
             var generation = current;
+            FreeSegments(generation);
+            var bytesBefore = generation.Values.Bytes;
             var locations = generation.Values.Write(version, baseVersion, pending);
             using var transaction = generation.Index.Begin();
             for (var i = 0; i < pending.Count; i++)
             {
                 var entry = pending[i];
                 TryParseKey(entry.Key, out var primaryKey);
+                if (transaction.TryGetLocation(primaryKey, out _, out var previous))
+                {
+                    generation.Dead(previous);
+                }
+
                 if (entry.Item is null)
                 {
                     transaction.Delete(primaryKey);
@@ -203,10 +237,12 @@ public sealed class CacheStore : CollectionStore
                 else
                 {
                     transaction.Put(entry.Item.Indexes, locations[i]);
+                    generation.AddLive(locations[i]);
                     markers.Remove(primaryKey);
                 }
             }
 
+            Compact(generation, transaction, Math.Max(MinStep, StepFactor * (generation.Values.Bytes - bytesBefore)), version, baseVersion);
             transaction.Commit();
         }
         finally
@@ -223,8 +259,9 @@ public sealed class CacheStore : CollectionStore
             return (0, 0);
         }
 
-        // Replay: the last entry of a key wins; deleted documents and markers as the log says. Keys in columns (one
-        // row per key 0), not one array per item.
+        // Replay: the highest version of a key wins, the later entry on a tie (a compaction moves entries to the end of
+        // the log with their version); deleted documents and markers as the log says. Keys in columns (one row per key
+        // 0), not one array per item.
         var rows = new Dictionary<long, int>();
         var columns = new List<long>[KeyCount];
         for (var k = 0; k < KeyCount; k++)
@@ -233,7 +270,7 @@ public sealed class CacheStore : CollectionStore
         }
 
         var locations = new List<DocLocation>();
-        var restoredMarkers = new Dictionary<long, long>();
+        var deletedAt = new Dictionary<long, long>();
         var log = MappedValueLog.Open(
             files.GenerationPath(number),
             KeyCount,
@@ -241,15 +278,21 @@ public sealed class CacheStore : CollectionStore
             files.FlushToDisk,
             (key0, itemKeys, entryVersion, location, deleted) =>
             {
+                var exists = rows.TryGetValue(key0, out var row);
+                if ((exists && locations[row].Version > entryVersion) || (deletedAt.TryGetValue(key0, out var gone) && gone > entryVersion))
+                {
+                    return;
+                }
+
                 if (deleted)
                 {
-                    restoredMarkers[key0] = entryVersion;
+                    deletedAt[key0] = entryVersion;
                     rows.Remove(key0);
                     return;
                 }
 
-                restoredMarkers.Remove(key0);
-                if (!rows.TryGetValue(key0, out var row))
+                deletedAt.Remove(key0);
+                if (!exists)
                 {
                     row = locations.Count;
                     rows[key0] = row;
@@ -283,8 +326,10 @@ public sealed class CacheStore : CollectionStore
         var liveLocations = live.Select(row => locations[row]).ToArray();
         var index = new IndexedCollection(KeyCount);
         index.Feed(liveKeys, liveLocations, keepVersions: true);
-        current = new Generation(index, log, number);
-        markers = restoredMarkers;
+        current = new Generation(index, log, number, liveLocations);
+
+        // Deletes at or below the base version are no longer markers (a purge or a feed passed them).
+        markers = deletedAt.Where(d => d.Value > baseVersion).ToDictionary();
         files.DeleteGenerationsBut(number);
 
         // Compaction at restart only: a new generation of the live items when replaced values take most of the log.
@@ -295,6 +340,24 @@ public sealed class CacheStore : CollectionStore
         }
 
         return (version, baseVersion);
+    }
+
+    protected override int PurgeCore(long floor)
+    {
+        ThrowIfUnusable();
+        var old = markers.Where(m => m.Value <= floor).Select(m => m.Key).ToList();
+        if (files is not null && current.Number > 0)
+        {
+            // The new base version, saved before the markers go: the replay leaves out the deletes at or below it.
+            current.Values.Write(Version, floor, []);
+        }
+
+        foreach (var key in old)
+        {
+            markers.Remove(key);
+        }
+
+        return old.Count;
     }
 
     protected override CollectionFeed CreateFeed(long version) => new Feed(this, version);
@@ -314,6 +377,7 @@ public sealed class CacheStore : CollectionStore
         }
 
         disposed = true;
+        FreeSegments(current);
         retired.Add(current);
 
         // Readers are short: wait for them a little; a generation still read then is left to the finalizers.
@@ -348,7 +412,7 @@ public sealed class CacheStore : CollectionStore
         string? folder = null;
         if (files is null)
         {
-            values = new MemoryValueLog();
+            values = new MemoryValueLog(memorySegmentSize);
         }
         else
         {
@@ -382,7 +446,7 @@ public sealed class CacheStore : CollectionStore
             files?.WriteCurrent(number);
             var index = new IndexedCollection(KeyCount);
             index.Feed(Columns([.. keys]), [.. locations], keepVersions: true);
-            return new Generation(index, values, number);
+            return new Generation(index, values, number, locations);
 
             void WriteChunk(bool final = false)
             {
@@ -449,6 +513,118 @@ public sealed class CacheStore : CollectionStore
         }
 
         return retired.Count > 0;
+    }
+
+    /// <summary>
+    /// A step of compaction in <paramref name="transaction"/> (after the change's own operations): scans about
+    /// <paramref name="budget"/> bytes of the segment being compacted (picks one if none), copies its live entries to the
+    /// end of the log and moves their documents there. A segment fully scanned is freed later (<see cref="FreeSegments"/>).
+    /// If the copy can not be written, the step is skipped (the next change tries again).
+    /// </summary>
+    private void Compact(Generation generation, CollectionTransaction transaction, long budget, long version, long baseVersion)
+    {
+        var values = generation.Values;
+        if (generation.Victim < 0 && !generation.PickVictim())
+        {
+            return;
+        }
+
+        var victim = generation.Victim;
+        var scanned = new List<LogEntry>();
+        var position = generation.Cursor;
+        var done = values.Scan(victim, ref position, budget, scanned);
+
+        // An older segment may hold a put of a deleted key: its delete entry must stay until no such segment exists.
+        var oldest = values.Segments[0] == victim;
+        var copies = new List<DataEntry>();
+        var moves = new List<(int Doc, DocLocation From)>();
+        foreach (var entry in scanned)
+        {
+            var live = transaction.TryGetLocation(entry.Key0, out var doc, out var location);
+            if (!entry.Deleted)
+            {
+                if (live && location.Segment == victim && location.Offset == entry.Location.Offset)
+                {
+                    var keys = new long[KeyCount];
+                    for (var k = 0; k < KeyCount; k++)
+                    {
+                        keys[k] = transaction.GetKey(doc, k);
+                    }
+
+                    var key = KeyOf(entry.Key0);
+                    copies.Add(new DataEntry(key, location.Version, new DataItem(key, keys, values.Read(location).ToArray())));
+                    moves.Add((doc, location));
+                }
+            }
+            else if (!live && (markers.TryGetValue(entry.Key0, out var marker) ? marker == entry.Version : !oldest))
+            {
+                copies.Add(new DataEntry(KeyOf(entry.Key0), entry.Version, null));
+                moves.Add((-1, default));
+            }
+        }
+
+        if (copies.Count > 0)
+        {
+            DocLocation[] moved;
+            try
+            {
+                moved = values.Write(version, baseVersion, copies);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                return;
+            }
+
+            for (var i = 0; i < copies.Count; i++)
+            {
+                if (moves[i].Doc >= 0)
+                {
+                    transaction.SetLocation(moves[i].Doc, moved[i]);
+                    generation.Dead(moves[i].From);
+                    generation.AddLive(moved[i]);
+                }
+            }
+        }
+
+        generation.Cursor = position;
+        if (done)
+        {
+            // Freed once no reader holds a view older than this transaction's (the last that pointed into it).
+            generation.Freeing.Add((victim, transaction.Version));
+            generation.Victim = -1;
+            generation.Cursor = 0;
+            generation.Recheck();
+        }
+    }
+
+    /// <summary>Frees the compacted segments of <paramref name="generation"/> that no reader can see any more.</summary>
+    private static void FreeSegments(Generation generation)
+    {
+        if (generation.Freeing.Count == 0)
+        {
+            return;
+        }
+
+        var oldestRead = generation.Index.OldestReadVersion;
+        for (var i = generation.Freeing.Count - 1; i >= 0; i--)
+        {
+            var (segment, version) = generation.Freeing[i];
+            if (oldestRead >= version)
+            {
+                try
+                {
+                    generation.Values.Free(segment);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    // Its file stays: the replay at restart finds the moved copies later in the log, and they win.
+                }
+
+                generation.Live.Remove(segment);
+                generation.Freeing.RemoveAt(i);
+                generation.Freed++;
+            }
+        }
     }
 
     /// <summary>The items of a change list with the last entry of each key: items, and delete markers.</summary>
@@ -525,7 +701,92 @@ public sealed class CacheStore : CollectionStore
     }
 
     /// <summary>An index with its values; <see cref="Number"/> is its folder (0: in memory, or none yet).</summary>
-    private sealed record Generation(IndexedCollection Index, ValueLog Values, int Number);
+    private sealed class Generation
+    {
+        // A segment is checked for compaction once this much garbage was made since the last look.
+        private long deadSinceCheck = long.MaxValue / 2;
+
+        public Generation(IndexedCollection index, ValueLog values, int number, IEnumerable<DocLocation>? live = null)
+        {
+            Index = index;
+            Values = values;
+            Number = number;
+            foreach (var location in live ?? [])
+            {
+                AddLive(location);
+            }
+        }
+
+        public IndexedCollection Index { get; }
+
+        public ValueLog Values { get; }
+
+        public int Number { get; }
+
+        /// <summary>Bytes of live values per segment.</summary>
+        public Dictionary<int, long> Live { get; } = [];
+
+        /// <summary>Bytes of live values in all.</summary>
+        public long TotalLive { get; private set; }
+
+        /// <summary>The segment being compacted (-1: none), and where its scan is.</summary>
+        public int Victim { get; set; } = -1;
+
+        public int Cursor { get; set; }
+
+        /// <summary>Segments compacted, and the version from which no view points into them.</summary>
+        public List<(int Segment, long Version)> Freeing { get; } = [];
+
+        public int Freed { get; set; }
+
+        /// <summary>Looks for another segment to compact at the next step.</summary>
+        public void Recheck() => deadSinceCheck = long.MaxValue / 2;
+
+        public void AddLive(DocLocation location)
+        {
+            Live[location.Segment] = Live.GetValueOrDefault(location.Segment) + location.Length;
+            TotalLive += location.Length;
+        }
+
+        public void Dead(DocLocation location)
+        {
+            if (!location.IsRemoved)
+            {
+                Live[location.Segment] = Live.GetValueOrDefault(location.Segment) - location.Length;
+                TotalLive -= location.Length;
+                deadSinceCheck += location.Length;
+            }
+        }
+
+        /// <summary>
+        /// Picks the closed segment with the most garbage, if the garbage exceeds the live bytes and that segment is worth
+        /// compacting.
+        /// </summary>
+        public bool PickVictim()
+        {
+            var least = Values.SegmentSize / 4;
+            if (deadSinceCheck < least / 4 || Values.Bytes - TotalLive < Math.Max(TotalLive, least))
+            {
+                return false;
+            }
+
+            deadSinceCheck = 0;
+            var (best, bestDead) = (-1, 0L);
+            foreach (var segment in Values.Segments)
+            {
+                var written = Values.SegmentBytes(segment);
+                var dead = written - Live.GetValueOrDefault(segment);
+                if (segment != Values.Writing && dead >= least && dead * 2 >= written && dead > bestDead && !Freeing.Exists(f => f.Segment == segment))
+                {
+                    (best, bestDead) = (segment, dead);
+                }
+            }
+
+            Victim = best;
+            Cursor = 0;
+            return best >= 0;
+        }
+    }
 
     private sealed class Feed(CacheStore store, long version) : CollectionFeed(store, version)
     {

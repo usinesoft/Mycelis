@@ -62,6 +62,11 @@ public sealed record DataEntry(string Key, long Version, DataItem? Item)
 /// behind needs a full copy.
 /// </para>
 /// <para>
+/// Markers are not kept forever: <see cref="PurgeMarkers"/> drops those up to a version and raises
+/// <see cref="BaseVersion"/> to it, with the same effect as a feed for the nodes behind it. A store may drop the markers
+/// at or below its base version at any time.
+/// </para>
+/// <para>
 /// Only the collection's master decides changes (<see cref="MeshNode.ApplyAsync"/>, <see cref="MeshNode.FeedAsync"/>);
 /// the other nodes apply the master's changes in order, or catch up from it. Implementations do not need to be
 /// thread-safe: <see cref="MeshNode"/> serializes every call on a store, except the building of a feed, which touches
@@ -90,8 +95,8 @@ public abstract class CollectionStore : IDisposable
     public long Version { get; private set; }
 
     /// <summary>
-    /// The version made by the last feed, 0 if none: <see cref="ChangesSince"/> is complete only for a version at or
-    /// after it.
+    /// The oldest version <see cref="ChangesSince"/> is complete for: made by the last feed, or raised by
+    /// <see cref="PurgeMarkers"/>; 0 if neither happened.
     /// </summary>
     public long BaseVersion { get; private set; }
 
@@ -119,6 +124,29 @@ public abstract class CollectionStore : IDisposable
 
     /// <summary>Whether the changes after <paramref name="version"/> are known: it is not older than the last feed.</summary>
     public bool HasChangesSince(long version) => version >= BaseVersion && version <= Version;
+
+    /// <summary>Whether the store holds a delete marker of <paramref name="version"/> or older (stores that keep none: false).</summary>
+    public virtual bool HasMarkersUpTo(long version) => false;
+
+    /// <summary>
+    /// Drops the delete markers of <paramref name="floor"/> or older (at most <see cref="Version"/>) and makes it the
+    /// <see cref="BaseVersion"/>: the changes since an older version are no longer known, a node that far behind needs a
+    /// full copy. Not a change: the version stays. A store that keeps its own files saves the new base version; if that
+    /// fails it throws and nothing changed. Returns the number of markers dropped.
+    /// </summary>
+    public int PurgeMarkers(long floor)
+    {
+        floor = Math.Min(floor, Version);
+        if (floor <= BaseVersion)
+        {
+            return 0;
+        }
+
+        var dropped = PurgeCore(floor);
+        BaseVersion = floor;
+        OnChanged();
+        return dropped;
+    }
 
     /// <summary>The item stored under <paramref name="key"/>, with its version; null if absent or deleted.</summary>
     public DataEntry? Get(string key) => GetEntry(key) is { IsDeleted: false } entry ? entry : null;
@@ -239,8 +267,8 @@ public abstract class CollectionStore : IDisposable
     }
 
     /// <summary>
-    /// Replaces the whole content with a full copy taken from another node at <paramref name="version"/>, whose last
-    /// feed made <paramref name="baseVersion"/>.
+    /// Replaces the whole content with a full copy taken from another node at <paramref name="version"/>, whose
+    /// changes are known since <paramref name="baseVersion"/> (markers at or below it are not kept).
     /// </summary>
     public void Load(IReadOnlyList<DataEntry> entries, long version, long baseVersion)
     {
@@ -251,7 +279,10 @@ public abstract class CollectionStore : IDisposable
         ClearCore();
         foreach (var entry in entries)
         {
-            SetCore(entry);
+            if (!entry.IsDeleted || entry.Version > baseVersion)
+            {
+                SetCore(entry);
+            }
         }
 
         Save(version, baseVersion);
@@ -322,6 +353,12 @@ public abstract class CollectionStore : IDisposable
     protected virtual void Save(long version, long baseVersion)
     {
     }
+
+    /// <summary>
+    /// Drops the delete markers of <paramref name="floor"/> or older (<see cref="PurgeMarkers"/>); a store that keeps its
+    /// own files saves <paramref name="floor"/> as its base version first. Returns how many it dropped.
+    /// </summary>
+    protected virtual int PurgeCore(long floor) => 0;
 
     /// <summary>Reloads the saved content (<see cref="Restore"/>); returns its version and base version.</summary>
     protected virtual (long Version, long BaseVersion) RestoreCore() => (0, 0);
@@ -396,7 +433,7 @@ public abstract class CollectionFeed : IDisposable
 
 /// <summary>
 /// Test store: the entries in memory, in a dictionary indexed by key. Items without a key are refused.
-/// <see cref="ChangesSince"/> scans every entry. Delete markers are kept until the next feed.
+/// <see cref="ChangesSince"/> scans every entry. Delete markers are kept until the next feed or purge.
 /// </summary>
 public sealed class MemoryCollectionStore : CollectionStore
 {
@@ -414,6 +451,19 @@ public sealed class MemoryCollectionStore : CollectionStore
     public override DataEntry? GetEntry(string key) => entries.GetValueOrDefault(key);
 
     public override bool CanPut(DataItem item) => item?.Key is not null;
+
+    public override bool HasMarkersUpTo(long version) => entries.Values.Any(e => e.IsDeleted && e.Version <= version);
+
+    protected override int PurgeCore(long floor)
+    {
+        var old = entries.Values.Where(e => e.IsDeleted && e.Version <= floor).Select(e => e.Key).ToList();
+        foreach (var key in old)
+        {
+            entries.Remove(key);
+        }
+
+        return old.Count;
+    }
 
     protected override void SetCore(DataEntry entry)
     {

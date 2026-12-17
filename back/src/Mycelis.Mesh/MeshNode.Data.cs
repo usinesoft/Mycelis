@@ -70,6 +70,12 @@ public sealed partial class MeshNode
 
         /// <summary>1 if another sync was asked for during the current one: it runs again when that one ends.</summary>
         public int SyncAgain;
+
+        /// <summary>The store's version at times (timestamp, version), oldest first, for the marker purge (under <see cref="Sync"/>).</summary>
+        public Queue<(long Timestamp, long Version)> VersionSamples { get; } = new();
+
+        /// <summary>When the last sample was taken.</summary>
+        public long LastSample { get; set; }
     }
 
     /// <summary>The data version of <paramref name="collection"/> on this node, or null if it has no such collection.</summary>
@@ -89,6 +95,10 @@ public sealed partial class MeshNode
     /// <summary>This node's copy of the item stored under <paramref name="key"/>, with its version, or null.</summary>
     public DataEntry? GetEntry(string collection, string key) =>
         stores.TryGetValue(collection, out var state) ? Read(state, s => s.Get(key)) : null;
+
+    /// <summary>What this node stores under <paramref name="key"/>, delete marker included (tests).</summary>
+    internal DataEntry? GetStoredEntry(string collection, string key) =>
+        stores.TryGetValue(collection, out var state) ? Read(state, s => s.GetEntry(key)) : null;
 
     /// <summary>
     /// This node's copy of every item of <paramref name="collection"/>, with their versions, or null if it has no such
@@ -1436,6 +1446,71 @@ public sealed partial class MeshNode
             if (timeProvider.GetElapsedTime(Volatile.Read(ref session.LastUsed)) > options.SyncSessionTimeout)
             {
                 syncSessions.TryRemove(id, out _);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Drops the delete markers older than <see cref="MeshOptions.MarkerRetention"/> (at every heartbeat cycle). Each
+    /// node samples the version of each of its collections about every sixteenth of the retention, and purges its own
+    /// markers up to the version it had a retention ago: a node away for less still catches up with the changes, one
+    /// away longer gets a full copy. The purge is saved before it is made, like a change, and is not one (no new version).
+    /// </summary>
+    private void PurgeOldMarkers()
+    {
+        var retention = options.MarkerRetention;
+        if (retention == Timeout.InfiniteTimeSpan || retention < TimeSpan.Zero)
+        {
+            return;
+        }
+
+        var now = timeProvider.GetTimestamp();
+        foreach (var state in stores.Values)
+        {
+            lock (state.Sync)
+            {
+                var store = state.Store;
+                var samples = state.VersionSamples;
+                if (state.Removed)
+                {
+                    continue;
+                }
+
+                if (samples.Count > 0 && store.Version < samples.Last().Version)
+                {
+                    // The content was replaced by an older one (a full copy from a new master): its history starts again.
+                    samples.Clear();
+                }
+
+                if (samples.Count == 0 || timeProvider.GetElapsedTime(state.LastSample, now) >= retention / 16)
+                {
+                    samples.Enqueue((now, store.Version));
+                    state.LastSample = now;
+                }
+
+                var floor = -1L;
+                while (samples.Count > 0 && timeProvider.GetElapsedTime(samples.Peek().Timestamp, now) >= retention)
+                {
+                    floor = samples.Dequeue().Version;
+                }
+
+                if (floor <= store.BaseVersion || !store.HasMarkersUpTo(floor))
+                {
+                    continue;
+                }
+
+                var dropped = 0;
+                if (TryChange(
+                    state,
+                    store.Version,
+                    floor,
+                    state.Lineage,
+                    () => [.. store.Entries.Where(e => !e.IsDeleted || e.Version > floor)],
+                    [],
+                    () => dropped = store.PurgeMarkers(floor)))
+                {
+                    logger.LogDebug("{Collection}: dropped {Count} delete markers up to v{Floor}", state.Name, dropped, floor);
+                }
             }
         }
     }

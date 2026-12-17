@@ -180,9 +180,12 @@ public class MeshPersistenceTests(bool log)
 
     private string Extension => log ? ".log" : ".json";
 
-    private async Task<TestMesh> StartAsync(int count, CancellationToken cancellationToken, params string[] collections)
+    private Task<TestMesh> StartAsync(int count, CancellationToken cancellationToken, params string[] collections) =>
+        StartAsync(count, null, cancellationToken, collections);
+
+    private async Task<TestMesh> StartAsync(int count, TimeSpan? markerRetention, CancellationToken cancellationToken, params string[] collections)
     {
-        var mesh = TestMesh.Create(count, TempDirectory.Create(), storageFactory: Open);
+        var mesh = TestMesh.Create(count, TempDirectory.Create(), storageFactory: Open, markerRetention: markerRetention);
         mesh.StartAll();
         await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
         await mesh.WaitUntilAllActiveAsync(cancellationToken);
@@ -200,6 +203,56 @@ public class MeshPersistenceTests(bool log)
 
     private static string CollectionsDirectory(TestMesh mesh, MeshNode node) =>
         Path.Combine(mesh.StorageRoot!, node.Self.Port.ToString(CultureInfo.InvariantCulture), "collections");
+
+    [Test]
+    public async Task Old_delete_markers_are_dropped_for_good_and_a_node_back_later_gets_a_full_copy(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartAsync(3, TimeSpan.FromMilliseconds(800), cancellationToken, "orders");
+        var master = mesh.Nodes.Single(n => n.Self == mesh[0].Metadata.MasterOf("orders"));
+        var away = Enumerable.Range(1, 2).Last(i => mesh[i] != master);
+        var other = Enumerable.Range(0, 3).Single(i => i != away && mesh[i] != master);
+        await master.PutManyAsync("orders", [Item("a", "1"), Item("b", "1"), Item("c", "1")], cancellationToken);
+        await WaitForDataAsync(mesh, "orders", 1, cancellationToken);
+
+        // One node misses the delete; the others drop its marker once it is older than the retention.
+        await mesh.StopAsync(away);
+        Assert.That((await master.DeleteAsync("orders", "a", cancellationToken)).Status, Is.EqualTo(DataChangeStatus.Done));
+        Assert.That((await master.PutAsync("orders", Item("d", "1"), cancellationToken)).Status, Is.EqualTo(DataChangeStatus.Done));
+        Assert.That(master.GetStoredEntry("orders", "a")!.IsDeleted, Is.True, "a marker at first");
+        var others = new[] { master, mesh[other] };
+        await TestMesh.WaitUntilAsync(
+            () => others.All(n => n.GetDataVersion("orders") == 3 && n.GetStoredEntry("orders", "a") is null && n.GetStore("orders")!.BaseVersion >= 2),
+            cancellationToken);
+
+        // Behind the purge: a full copy (b, c, d), not the changes since v1 (a's marker, d).
+        mesh.StartAgain(away);
+        await WaitForDataAsync(mesh, "orders", 3, cancellationToken);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(mesh[away].EntriesSynced, Is.EqualTo(3));
+            Assert.That(mesh[away].GetStoredEntry("orders", "a"), Is.Null);
+            Assert.That(mesh[away].GetItem("orders", "d"), Is.EqualTo(Item("d", "1")));
+            Assert.That(mesh[away].GetStore("orders")!.BaseVersion, Is.GreaterThanOrEqualTo(2));
+        }
+
+        // Away for less than the retention: only the changes.
+        mesh[away].Deactivate();
+        await TestMesh.WaitForStateAsync(master, mesh[away].Self, NodeState.Disabled, cancellationToken);
+        await master.PutAsync("orders", Item("e", "1"), cancellationToken);
+        var synced = mesh[away].EntriesSynced;
+        mesh[away].Activate();
+        await WaitForDataAsync(mesh, "orders", 4, cancellationToken);
+        Assert.That(mesh[away].EntriesSynced - synced, Is.EqualTo(1));
+
+        // The purge was saved: a restarted node does not bring the marker back.
+        await mesh.RestartAsync(other);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(mesh[other].GetStoredEntry("orders", "a"), Is.Null);
+            Assert.That(mesh[other].GetStore("orders")!.BaseVersion, Is.GreaterThanOrEqualTo(2));
+            Assert.That(mesh[other].GetItem("orders", "b"), Is.EqualTo(Item("b", "1")));
+        }
+    }
 
     [Test]
     public async Task A_restarted_replica_reloads_its_data_and_catches_up_only_what_it_missed(CancellationToken cancellationToken)
