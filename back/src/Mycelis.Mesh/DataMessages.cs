@@ -39,6 +39,13 @@ public enum DataChangeStatus : byte
 
     /// <summary>The product refused the change (<see cref="MeshProduct.ValidateChange"/>); <see cref="DataChangeResult.Message"/> says why. Nothing changed.</summary>
     Rejected = 9,
+
+    /// <summary>
+    /// A page of a streamed feed (<see cref="DataChangeKind.FeedPage"/>) the master can not take: it holds no such feed
+    /// any more (expired, master changed, or a page missing or sent twice). The feed was dropped and nothing changed:
+    /// feed again from the start.
+    /// </summary>
+    Interrupted = 10,
 }
 
 /// <summary>What a data change does to a collection's content.</summary>
@@ -49,7 +56,29 @@ public enum DataChangeKind : byte
 
     /// <summary>A whole new content (puts only), replacing the current one.</summary>
     Feed = 1,
+
+    /// <summary>
+    /// One page of a feed too large for one frame (puts only, <see cref="DataChange.Stream"/> says which): the master
+    /// builds the new content page by page, holding the collection's changes until the last page, and switches it in then.
+    /// </summary>
+    FeedPage = 2,
 }
+
+/// <summary>What a page of a streamed feed asks for.</summary>
+public enum FeedStep : byte
+{
+    /// <summary>More items; other pages follow.</summary>
+    Items = 0,
+
+    /// <summary>The last items: the content is complete (a client's last page makes the master switch it in).</summary>
+    Last = 1,
+
+    /// <summary>Master to replica, after the last page: switch the complete content in (no items).</summary>
+    Commit = 2,
+}
+
+/// <summary>Which streamed feed a page belongs to (an id its sender chose), its number (from 0), and its step.</summary>
+public readonly record struct FeedStream(ulong Id, int Page, FeedStep Step);
 
 /// <summary>A data change as sent to a master and replicated: its kind and its operations.</summary>
 public sealed record DataChange(DataChangeKind Kind, IReadOnlyList<DataOperation> Operations)
@@ -57,6 +86,13 @@ public sealed record DataChange(DataChangeKind Kind, IReadOnlyList<DataOperation
     public static DataChange Apply(IReadOnlyList<DataOperation> operations) => new(DataChangeKind.Apply, operations);
 
     public static DataChange Feed(IReadOnlyList<DataItem> items) => new(DataChangeKind.Feed, [.. items.Select(DataOperation.Put)]);
+
+    /// <summary>A page of a streamed feed (<see cref="DataChangeKind.FeedPage"/>).</summary>
+    public static DataChange FeedPage(FeedStream stream, IReadOnlyList<DataItem> items) =>
+        new(DataChangeKind.FeedPage, [.. items.Select(DataOperation.Put)]) { Stream = stream };
+
+    /// <summary>For a <see cref="DataChangeKind.FeedPage"/>: the feed and page.</summary>
+    public FeedStream Stream { get; init; }
 
     /// <summary>The items of a feed.</summary>
     public IReadOnlyList<DataItem> Items => [.. Operations.Select(o => o.Item!)];
@@ -139,7 +175,8 @@ internal sealed record SnapshotPage(
 /// </list>
 /// Frames:
 /// <list type="bullet">
-/// <item>change request, client to node: name, operations; response: status (1 byte), version (int64), master (0 or address);</item>
+/// <item>change: kind (1 byte), for a feed page its stream (id (uint64), page (int32), step (1 byte)), operations;</item>
+/// <item>change request, client to node: name, change; response: status (1 byte), version (int64), master (0 or address);</item>
 /// <item>change forward, node to master: request id (uint32), name, operations; ack: id, status, version;</item>
 /// <item>replicate, master to peers: id, name, version, operations (one change); replicate ack: id, applied (1 byte);</item>
 /// <item>query request, client to node: query (1 byte), name, [key]; response: status, version, master, entries;</item>
@@ -269,7 +306,16 @@ internal static class DataMessages
                 ? Key(message is { Length: > MaxMessageChars } ? message[..MaxMessageChars] : message ?? string.Empty)
                 : this;
 
-        public Writer Change(DataChange change) => Byte((byte)change.Kind).Operations(change.Operations);
+        public Writer Change(DataChange change)
+        {
+            Byte((byte)change.Kind);
+            if (change.Kind == DataChangeKind.FeedPage)
+            {
+                Int64((long)change.Stream.Id).Int32(change.Stream.Page).Byte((byte)change.Stream.Step);
+            }
+
+            return Operations(change.Operations);
+        }
 
         public Writer Entries(IReadOnlyList<DataEntry> entries)
         {
@@ -381,6 +427,9 @@ internal static class DataMessages
         Build(w => w.Id(id).Id(session).Int32(total).Name(collection).Byte((byte)kind).Int64(version).Int64(baseVersion).Lineage(lineage).Entries(entries));
 
     /// <summary>The bytes <paramref name="entry"/> takes in a list of entries.</summary>
+    /// <summary>Bytes of a put of <paramref name="item"/> in a change's operations.</summary>
+    public static long PutSize(DataItem item) => EntrySize(new DataEntry(item.Key ?? string.Empty, 0, item)) - sizeof(long);
+
     public static long EntrySize(DataEntry entry)
     {
         long size = 1 + sizeof(long);
@@ -608,13 +657,28 @@ internal static class DataMessages
         public bool Change([NotNullWhen(true)] out DataChange? change)
         {
             change = null;
-            if (!Byte(out var kind) || kind > (byte)DataChangeKind.Feed || !Operations(out var operations)
-                || (kind == (byte)DataChangeKind.Feed && operations.Any(o => o.IsDelete)))
+            if (!Byte(out var kind) || kind > (byte)DataChangeKind.FeedPage)
             {
                 return false;
             }
 
-            change = new DataChange((DataChangeKind)kind, operations);
+            FeedStream stream = default;
+            if (kind == (byte)DataChangeKind.FeedPage)
+            {
+                if (!Int64(out var id) || !Int32(out var page) || page < 0 || !Byte(out var step) || step > (byte)FeedStep.Commit)
+                {
+                    return false;
+                }
+
+                stream = new FeedStream((ulong)id, page, (FeedStep)step);
+            }
+
+            if (!Operations(out var operations) || (kind != (byte)DataChangeKind.Apply && operations.Any(o => o.IsDelete)))
+            {
+                return false;
+            }
+
+            change = new DataChange((DataChangeKind)kind, operations) { Stream = stream };
             return true;
         }
 
@@ -678,7 +742,7 @@ internal static class DataMessages
         public bool Status(out DataChangeStatus status)
         {
             status = default;
-            if (!Byte(out var value) || value > (byte)DataChangeStatus.Rejected)
+            if (!Byte(out var value) || value > (byte)DataChangeStatus.Interrupted)
             {
                 return false;
             }

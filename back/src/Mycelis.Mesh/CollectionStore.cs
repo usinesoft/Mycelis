@@ -228,20 +228,49 @@ public abstract class CollectionStore : IDisposable
             throw new ArgumentException($"A feed must make a version after {Version}, not {version}.", nameof(version));
         }
 
-        return CreateFeed(version);
+        return CreateFeed(version, version);
+    }
+
+    /// <summary>
+    /// Starts a full copy taken from another node at <paramref name="version"/>, whose changes are known since
+    /// <paramref name="baseVersion"/>: like <see cref="Load"/>, but built aside entry by entry
+    /// (<see cref="CollectionFeed.AddEntry"/>, delete markers included) while the current content stays as it is, and
+    /// switched in by <see cref="CollectionFeed.Commit"/>. The version may be any, lower than the current one included (a
+    /// node whose data took another path).
+    /// </summary>
+    public CollectionFeed BeginLoad(long version, long baseVersion)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(version);
+        ArgumentOutOfRangeException.ThrowIfNegative(baseVersion);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(baseVersion, version);
+        var load = CreateFeed(version, baseVersion);
+        load.IsLoad = true;
+        return load;
+    }
+
+    /// <summary>
+    /// A copy of the entries, delete markers included: every one (<paramref name="since"/> null), or those changed after
+    /// <paramref name="since"/> (as <see cref="ChangesSince"/>). It is taken now, under the node's lock, and read later,
+    /// from any thread, while the store goes on changing: dispose it once read. By default the entries are gathered in
+    /// a list at once; a store whose content is immutable by version may read them lazily from a snapshot instead.
+    /// </summary>
+    public virtual CollectionCopy OpenCopy(long? since)
+    {
+        var entries = since is { } version ? ChangesSince(version) : Entries;
+        return new CollectionCopy(() => entries.Count, entries);
     }
 
     /// <summary>Called by <see cref="CollectionFeed.Commit"/>: switches to the feed's content.</summary>
     internal void Switch(CollectionFeed feed)
     {
-        if (feed.Version <= Version)
+        if (!feed.IsLoad && feed.Version <= Version)
         {
             throw new InvalidOperationException($"The store moved to version {Version} while version {feed.Version} was fed.");
         }
 
         SwitchCore(feed);
         Version = feed.Version;
-        BaseVersion = feed.Version;
+        BaseVersion = feed.BaseVersion;
         OnChanged();
     }
 
@@ -335,8 +364,11 @@ public abstract class CollectionStore : IDisposable
     /// <summary>Removes every entry.</summary>
     protected abstract void ClearCore();
 
-    /// <summary>A builder for a new content at <paramref name="version"/>, apart from the current one.</summary>
-    protected abstract CollectionFeed CreateFeed(long version);
+    /// <summary>
+    /// A builder for a new content at <paramref name="version"/>, apart from the current one, whose changes are known
+    /// since <paramref name="baseVersion"/> (a feed: its own version; a full copy: the copy's base version).
+    /// </summary>
+    protected abstract CollectionFeed CreateFeed(long version, long baseVersion);
 
     /// <summary>
     /// Makes the content built by <paramref name="feed"/> the store's content, in one step. A store that keeps its own
@@ -370,28 +402,40 @@ public abstract class CollectionStore : IDisposable
 }
 
 /// <summary>
-/// A new content for a <see cref="CollectionStore"/>, built apart from the current one (<see cref="Add"/>), then
-/// switched in by <see cref="Commit"/>. Disposing a feed that was not committed drops it: the store is unchanged.
+/// A new content for a <see cref="CollectionStore"/>, built apart from the current one (<see cref="Add"/>, or
+/// <see cref="AddEntry"/> for a full copy), finished (<see cref="Complete"/>, outside the node's lock: it may take long),
+/// then switched in by <see cref="Commit"/>. Disposing a feed that was not committed drops it: the store is unchanged.
+/// A feed is used by one thread at a time.
 /// </summary>
 public abstract class CollectionFeed : IDisposable
 {
     private readonly CollectionStore store;
+    private bool completed;
     private bool done;
 
-    protected CollectionFeed(CollectionStore store, long version)
+    protected CollectionFeed(CollectionStore store, long version, long baseVersion)
     {
         this.store = store;
         Version = version;
+        BaseVersion = baseVersion;
     }
 
-    /// <summary>The version the content becomes: every item gets it.</summary>
+    /// <summary>The version the content becomes: every item of a feed gets it.</summary>
     public long Version { get; }
 
-    /// <summary>Items added so far.</summary>
+    /// <summary>The store's <see cref="CollectionStore.BaseVersion"/> once switched: the feed's version, or the copy's base.</summary>
+    public long BaseVersion { get; }
+
+    /// <summary>Whether this is a full copy (<see cref="CollectionStore.BeginLoad"/>) rather than a feed.</summary>
+    public bool IsLoad { get; internal set; }
+
+    /// <summary>Items added so far (delete markers not included).</summary>
     public abstract int Count { get; }
 
-    /// <summary>Adds an item to the new content (a key added again replaces the item).</summary>
-    /// <exception cref="ArgumentException">The store can not hold the item.</exception>
+    /// <summary>Adds an item to the new content, with the feed's version.</summary>
+    /// <exception cref="ArgumentException">
+    /// The store can not hold the item, or its key was added already (here, or when the feed is completed).
+    /// </exception>
     public void Add(DataItem item)
     {
         ArgumentNullException.ThrowIfNull(item);
@@ -404,15 +448,56 @@ public abstract class CollectionFeed : IDisposable
         AddCore(new DataEntry(item.Key!, Version, item));
     }
 
+    /// <summary>
+    /// Adds an entry of a full copy, with its own version: an item, or a delete marker (left out at or below
+    /// <see cref="BaseVersion"/>).
+    /// </summary>
+    /// <exception cref="ArgumentException">The store can not hold the item, or its key was added already.</exception>
+    public void AddEntry(DataEntry entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        ObjectDisposedException.ThrowIf(done, this);
+        if (entry.Item is { } item && !store.CanPut(item))
+        {
+            throw new ArgumentException("The store can not hold this item.", nameof(entry));
+        }
+
+        if (!entry.IsDeleted || entry.Version > BaseVersion)
+        {
+            AddCore(entry);
+        }
+    }
+
+    /// <summary>
+    /// Finishes building (once every entry is added): the work that does not change the store, done outside the node's
+    /// lock. <see cref="Commit"/> does it if not done yet. If it throws, the feed can only be disposed.
+    /// </summary>
+    /// <exception cref="ArgumentException">A key was added twice.</exception>
+    public void Complete()
+    {
+        ObjectDisposedException.ThrowIf(done, this);
+        if (!completed)
+        {
+            CompleteCore();
+            completed = true;
+        }
+    }
+
     /// <summary>Makes the new content the store's content, at <see cref="Version"/>.</summary>
     public void Commit()
     {
-        ObjectDisposedException.ThrowIf(done, this);
+        Complete();
         store.Switch(this);
         done = true;
     }
 
+    /// <summary>Stores an entry (an item, or for a full copy a delete marker) in the new content.</summary>
     protected abstract void AddCore(DataEntry entry);
+
+    /// <summary>Finishes building (<see cref="Complete"/>).</summary>
+    protected virtual void CompleteCore()
+    {
+    }
 
     /// <summary>Releases what the feed built, if it was not committed.</summary>
     protected virtual void Abort()
@@ -428,6 +513,41 @@ public abstract class CollectionFeed : IDisposable
         }
 
         GC.SuppressFinalize(this);
+    }
+}
+
+/// <summary>
+/// The entries a node sends to catch another one up (<see cref="CollectionStore.OpenCopy"/>): read once, in order, by one
+/// thread at a time, possibly long after it was taken; dispose it once read (it may hold a snapshot of the store).
+/// </summary>
+public sealed class CollectionCopy : IDisposable
+{
+    private readonly Func<int> count;
+    private readonly IDisposable? owner;
+    private int? counted;
+
+    /// <param name="count">The number of entries, computed when first asked.</param>
+    /// <param name="entries">The entries, enumerated once.</param>
+    /// <param name="owner">What the copy reads from, released by <see cref="Dispose"/>.</param>
+    public CollectionCopy(Func<int> count, IEnumerable<DataEntry> entries, IDisposable? owner = null)
+    {
+        ArgumentNullException.ThrowIfNull(count);
+        ArgumentNullException.ThrowIfNull(entries);
+        this.count = count;
+        this.owner = owner;
+        Entries = entries.GetEnumerator();
+    }
+
+    /// <summary>The number of entries.</summary>
+    public int Count => counted ??= count();
+
+    /// <summary>The entries, read once.</summary>
+    public IEnumerator<DataEntry> Entries { get; }
+
+    public void Dispose()
+    {
+        Entries.Dispose();
+        owner?.Dispose();
     }
 }
 
@@ -478,20 +598,31 @@ public sealed class MemoryCollectionStore : CollectionStore
         count = 0;
     }
 
-    protected override CollectionFeed CreateFeed(long version) => new Feed(this, version);
+    protected override CollectionFeed CreateFeed(long version, long baseVersion) => new Feed(this, version, baseVersion);
 
     protected override void SwitchCore(CollectionFeed feed)
     {
-        entries = ((Feed)feed).Built;
-        count = entries.Count;
+        var built = (Feed)feed;
+        entries = built.Built;
+        count = built.Count;
     }
 
-    private sealed class Feed(MemoryCollectionStore store, long version) : CollectionFeed(store, version)
+    private sealed class Feed(MemoryCollectionStore store, long version, long baseVersion) : CollectionFeed(store, version, baseVersion)
     {
+        private int items;
+
         public Dictionary<string, DataEntry> Built { get; } = new(StringComparer.Ordinal);
 
-        public override int Count => Built.Count;
+        public override int Count => items;
 
-        protected override void AddCore(DataEntry entry) => Built[entry.Key] = entry;
+        protected override void AddCore(DataEntry entry)
+        {
+            if (!Built.TryAdd(entry.Key, entry))
+            {
+                throw new ArgumentException($"The key '{entry.Key}' is fed twice.", nameof(entry));
+            }
+
+            items += entry.IsDeleted ? 0 : 1;
+        }
     }
 }

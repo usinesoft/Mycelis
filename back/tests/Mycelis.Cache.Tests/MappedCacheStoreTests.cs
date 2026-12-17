@@ -233,6 +233,65 @@ public class MappedCacheStoreTests
         Assert.Throws<InvalidDataException>(other.Restore);
     }
 
+    [Test]
+    public void A_full_copy_is_built_aside_and_dropped_if_not_committed()
+    {
+        using (var store = Open())
+        {
+            store.Apply([Put(1, 1, "one"), Put(2, 2, "two")], 1);
+            using (var load = store.BeginLoad(9, 5))
+            {
+                load.AddEntry(new DataEntry("3", 7, Put(3, 3, "three").Item));
+                load.Complete();
+                Assert.That(Directory.Exists(GenerationOf(2)), Is.True, "written aside");
+            }
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(Directory.Exists(GenerationOf(2)), Is.False, "dropped");
+                Assert.That((store.Version, store.Count), Is.EqualTo((1L, 2)));
+            }
+
+            using (var load = store.BeginLoad(9, 5))
+            {
+                load.AddEntry(new DataEntry("3", 7, Put(3, 3, "three").Item));
+                load.AddEntry(new DataEntry("4", 6, null));
+                load.AddEntry(new DataEntry("5", 4, null));
+                load.Complete();
+                Assert.That(store.Count, Is.EqualTo(2), "complete, not switched in yet");
+                load.Commit();
+            }
+        }
+
+        using var restored = Restore();
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((restored.Version, restored.BaseVersion), Is.EqualTo((9L, 5L)));
+            Assert.That(restored.Items.Select(e => (e.Key, e.Version)), Is.EqualTo(new[] { ("3", 7L) }));
+            Assert.That(restored.GetEntry("4"), Is.EqualTo(new DataEntry("4", 6, null)), "a marker above the base version");
+            Assert.That(restored.GetEntry("5"), Is.Null, "a marker at or below it is left out");
+        }
+    }
+
+    [Test]
+    public void A_feed_with_a_key_twice_fails_when_completed_and_changes_nothing()
+    {
+        using var store = Open();
+        store.Apply([Put(1, 1, "one")], 1);
+        using (var feed = store.BeginFeed(2))
+        {
+            feed.Add(Put(5, 1, "a").Item!);
+            feed.Add(Put(5, 2, "b").Item!);
+            Assert.That(feed.Complete, Throws.ArgumentException);
+        }
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((store.Version, store.Count), Is.EqualTo((1L, 1)));
+            Assert.That(Directory.GetDirectories(FolderOf()), Is.EqualTo(new[] { GenerationOf(1) }));
+        }
+    }
+
     private CacheStore Open(string name = "c", int segmentSize = 4096) => new(2, new CacheFiles(root, name, flushToDisk: false, segmentSize));
 
     private CacheStore Restore(string name = "c", int segmentSize = 4096)

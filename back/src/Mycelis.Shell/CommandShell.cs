@@ -491,6 +491,7 @@ public sealed class CommandShell
         DataChangeStatus.NotMaster => $"{master?.ToString() ?? "That node"} is not the master of '{collection}' (any more); try again.",
         DataChangeStatus.Unreachable => $"The master {master} of '{collection}' did not answer.",
         DataChangeStatus.TooLarge => $"Too large for one message (MaxMessageSize).",
+        DataChangeStatus.Interrupted => $"The master {master} dropped the streamed feed of '{collection}'; nothing was changed: feed again.",
         DataChangeStatus.NotReplicated => $"The master {master} applied the change to '{collection}', but no other node confirmed it: it is lost if the master fails now.",
         _ => $"Unexpected status {status}.",
     };

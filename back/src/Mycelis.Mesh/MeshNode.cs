@@ -659,6 +659,8 @@ public sealed partial class MeshNode : IAsyncDisposable
         }
 
         await Task.WhenAll(clients.Values).ConfigureAwait(false);
+        EndSyncSessions();
+        EndFeeds();
         foreach (var state in stores.Values)
         {
             lock (state.Sync)
@@ -1310,6 +1312,7 @@ public sealed partial class MeshNode : IAsyncDisposable
                 }
 
                 ExpireSyncSessions();
+                ExpireFeeds();
                 PurgeOldMarkers();
             }
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false));

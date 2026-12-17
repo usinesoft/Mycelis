@@ -49,6 +49,9 @@ public sealed class CacheStore : CollectionStore
     // Delete markers by key 0 (the mesh keeps them for nodes that catch up); dropped by a feed.
     private Dictionary<long, long> markers = [];
     private Generation current;
+
+    // The last generation number given to a builder (generations are built aside, a feed while a change goes on).
+    private int lastNumber;
     private bool rebuild;
     private bool removed;
     private bool disposed;
@@ -131,6 +134,19 @@ public sealed class CacheStore : CollectionStore
 
             lease.Dispose();
         }
+    }
+
+    /// <summary>
+    /// A copy read lazily from a snapshot (a read lease held until the copy is disposed): items in document order, then
+    /// the delete markers, copied now. While it is held, replaced index nodes are not reused and compacted segments not
+    /// freed: dispose it as soon as it is read.
+    /// </summary>
+    public override CollectionCopy OpenCopy(long? since)
+    {
+        var read = Read();
+        var marks = Markers(since ?? 0).ToList();
+        return new CollectionCopy(
+            () => (since is null ? read.Count : CountSince(read, since.Value)) + marks.Count, Copy(read, since, marks), new Lease(read));
     }
 
     public override IReadOnlyList<DataEntry> ChangesSince(long version)
@@ -271,6 +287,7 @@ public sealed class CacheStore : CollectionStore
 
         var locations = new List<DocLocation>();
         var deletedAt = new Dictionary<long, long>();
+        lastNumber = Math.Max(lastNumber, number);
         var log = MappedValueLog.Open(
             files.GenerationPath(number),
             KeyCount,
@@ -360,13 +377,14 @@ public sealed class CacheStore : CollectionStore
         return old.Count;
     }
 
-    protected override CollectionFeed CreateFeed(long version) => new Feed(this, version);
+    protected override CollectionFeed CreateFeed(long version, long baseVersion) => new Feed(this, version, baseVersion);
 
     protected override void SwitchCore(CollectionFeed feed)
     {
         ThrowIfUnusable();
         Release();
-        Install(Build(((Feed)feed).Built, [], feed.Version, feed.Version), []);
+        var (generation, deleted) = ((Feed)feed).Builder.Finish();
+        Install(generation, deleted);
     }
 
     protected override void Dispose(bool disposing)
@@ -407,77 +425,14 @@ public sealed class CacheStore : CollectionStore
     /// </summary>
     private Generation Build(IEnumerable<DataEntry> entries, IReadOnlyList<KeyValuePair<long, long>> deleted, long version, long baseVersion)
     {
-        ValueLog values;
-        var number = 0;
-        string? folder = null;
-        if (files is null)
+        using var builder = new Builder(this, version, baseVersion);
+        foreach (var entry in entries.Concat(deleted.Select(m => new DataEntry(KeyOf(m.Key), m.Value, null))))
         {
-            values = new MemoryValueLog(memorySegmentSize);
-        }
-        else
-        {
-            if (files.Directory is null)
-            {
-                files.CreateFresh();
-            }
-
-            number = current.Number + 1;
-            folder = files.GenerationPath(number);
-            CacheFiles.TryDeleteFolder(folder);
-            values = MappedValueLog.Create(folder, KeyCount, files.SegmentSize, files.FlushToDisk);
+            builder.Add(entry);
         }
 
-        try
-        {
-            var keys = new List<long[]>();
-            var locations = new List<DocLocation>();
-            var chunk = new List<DataEntry>(BuildChunk);
-            foreach (var entry in entries.Concat(deleted.Select(m => new DataEntry(KeyOf(m.Key), m.Value, null))))
-            {
-                chunk.Add(entry);
-                if (chunk.Count == BuildChunk)
-                {
-                    WriteChunk();
-                }
-            }
-
-            // One write per chunk; the generation is complete only once current names it.
-            WriteChunk(final: true);
-            files?.WriteCurrent(number);
-            var index = new IndexedCollection(KeyCount);
-            index.Feed(Columns([.. keys]), [.. locations], keepVersions: true);
-            return new Generation(index, values, number, locations);
-
-            void WriteChunk(bool final = false)
-            {
-                if (chunk.Count == 0 && !final)
-                {
-                    return;
-                }
-
-                var written = values.Write(version, baseVersion, chunk);
-                for (var i = 0; i < chunk.Count; i++)
-                {
-                    if (chunk[i].Item is { } item)
-                    {
-                        keys.Add(item.Indexes);
-                        locations.Add(written[i]);
-                    }
-                }
-
-                chunk.Clear();
-            }
-        }
-        catch
-        {
-            values.Dispose();
-            if (folder is not null)
-            {
-                CacheFiles.TryDeleteFolder(folder);
-            }
-
-            throw;
-        }
+        builder.Complete();
+        return builder.Finish().Generation;
     }
 
     /// <summary>Switches to <paramref name="generation"/>; the old one is released once no reader holds it.</summary>
@@ -657,19 +612,35 @@ public sealed class CacheStore : CollectionStore
         }
     }
 
-    private long[][] Columns(long[][] rows)
+    private static int CountSince(CacheRead read, long since)
     {
-        var columns = new long[KeyCount][];
-        for (var k = 0; k < KeyCount; k++)
+        var docs = read.View.Docs;
+        var count = 0;
+        for (var doc = 0; doc < docs.Count; doc++)
         {
-            columns[k] = new long[rows.Length];
-            for (var i = 0; i < rows.Length; i++)
+            var location = docs.GetLocation(doc);
+            count += !location.IsRemoved && location.Version > since ? 1 : 0;
+        }
+
+        return count;
+    }
+
+    private IEnumerable<DataEntry> Copy(CacheRead read, long? since, List<DataEntry> marks)
+    {
+        var docs = read.View.Docs;
+        for (var doc = 0; doc < docs.Count; doc++)
+        {
+            var location = docs.GetLocation(doc);
+            if (!location.IsRemoved && (since is null || location.Version > since))
             {
-                columns[k][i] = rows[i][k];
+                yield return ToEntry(read, doc);
             }
         }
 
-        return columns;
+        foreach (var mark in marks)
+        {
+            yield return mark;
+        }
     }
 
     private IEnumerable<DataEntry> Markers(long after) =>
@@ -788,14 +759,163 @@ public sealed class CacheStore : CollectionStore
         }
     }
 
-    private sealed class Feed(CacheStore store, long version) : CollectionFeed(store, version)
+    /// <summary>A feed or a full copy: a new generation built aside (<see cref="Builder"/>).</summary>
+    private sealed class Feed(CacheStore store, long version, long baseVersion) : CollectionFeed(store, version, baseVersion)
     {
-        public List<DataEntry> Built { get; } = [];
+        public Builder Builder { get; } = new(store, version, baseVersion);
 
-        public override int Count => Built.Count;
+        public override int Count => Builder.Count;
 
-        // CanFeed already refused duplicate keys.
-        protected override void AddCore(DataEntry entry) => Built.Add(entry);
+        protected override void AddCore(DataEntry entry) => Builder.Add(entry);
+
+        protected override void CompleteCore() => Builder.Complete();
+
+        protected override void Abort() => Builder.Dispose();
+    }
+
+    /// <summary>
+    /// Builds a generation aside, entry by entry, without touching the store: values written to a new log (with files, a
+    /// new generation folder) in blocks of <see cref="BuildChunk"/> entries, keys gathered in columns, the index built at
+    /// <see cref="Complete"/> (a key 0 added twice throws there). <see cref="Finish"/> makes it current on disk; a builder
+    /// disposed before that deletes what it wrote.
+    /// </summary>
+    private sealed class Builder(CacheStore store, long version, long baseVersion) : IDisposable
+    {
+        private readonly List<long>[] keys = [.. Enumerable.Range(0, store.KeyCount).Select(_ => new List<long>())];
+        private readonly List<DocLocation> locations = [];
+        private readonly List<DataEntry> chunk = [];
+        private readonly List<KeyValuePair<long, long>> deleted = [];
+        private ValueLog? values;
+        private string? folder;
+        private int number;
+        private IndexedCollection? index;
+        private bool finished;
+
+        /// <summary>Items added (delete markers not included).</summary>
+        public int Count { get; private set; }
+
+        public void Add(DataEntry entry)
+        {
+            ObjectDisposedException.ThrowIf(finished, this);
+            TryParseKey(entry.Key, out var primaryKey);
+            if (entry.IsDeleted)
+            {
+                deleted.Add(KeyValuePair.Create(primaryKey, entry.Version));
+            }
+            else
+            {
+                Count++;
+            }
+
+            chunk.Add(entry);
+            if (chunk.Count == BuildChunk)
+            {
+                Write();
+            }
+        }
+
+        public void Complete()
+        {
+            ObjectDisposedException.ThrowIf(finished, this);
+            if (index is not null)
+            {
+                return;
+            }
+
+            // The last block (empty if need be: it carries the version and base version).
+            Write();
+            var columns = new long[keys.Length][];
+            for (var k = 0; k < keys.Length; k++)
+            {
+                columns[k] = [.. keys[k]];
+                keys[k].Clear();
+                keys[k].TrimExcess();
+            }
+
+            var built = new IndexedCollection(store.KeyCount);
+            built.Feed(columns, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(locations), keepVersions: true);
+            index = built;
+        }
+
+        /// <summary>Makes the generation current on disk (once complete) and hands it over, with its delete markers.</summary>
+        public (Generation Generation, List<KeyValuePair<long, long>> Deleted) Finish()
+        {
+            Complete();
+            store.files?.WriteCurrent(number);
+            finished = true;
+            return (new Generation(index!, values!, number, locations), deleted);
+        }
+
+        public void Dispose()
+        {
+            if (finished)
+            {
+                return;
+            }
+
+            finished = true;
+            values?.Dispose();
+            if (folder is not null)
+            {
+                CacheFiles.TryDeleteFolder(folder);
+            }
+        }
+
+        private void Write()
+        {
+            values ??= Open();
+            var written = values.Write(version, baseVersion, chunk);
+            for (var i = 0; i < chunk.Count; i++)
+            {
+                if (chunk[i].Item is { } item)
+                {
+                    for (var k = 0; k < keys.Length; k++)
+                    {
+                        keys[k].Add(item.Indexes[k]);
+                    }
+
+                    locations.Add(written[i]);
+                }
+            }
+
+            chunk.Clear();
+        }
+
+        private ValueLog Open()
+        {
+            if (store.files is not { } files)
+            {
+                return new MemoryValueLog(store.memorySegmentSize);
+            }
+
+            lock (files)
+            {
+                if (files.Directory is null)
+                {
+                    files.CreateFresh();
+                }
+
+                number = Interlocked.Increment(ref store.lastNumber);
+            }
+
+            folder = files.GenerationPath(number);
+            CacheFiles.TryDeleteFolder(folder);
+            return MappedValueLog.Create(folder, store.KeyCount, files.SegmentSize, files.FlushToDisk);
+        }
+    }
+
+    /// <summary>A read lease released once, whatever the number of disposals.</summary>
+    private sealed class Lease(CacheRead read) : IDisposable
+    {
+        private int disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) == 0)
+            {
+                read.Dispose();
+            }
+        }
     }
 }
 

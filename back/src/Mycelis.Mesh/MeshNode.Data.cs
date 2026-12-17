@@ -71,6 +71,12 @@ public sealed partial class MeshNode
         /// <summary>1 if another sync was asked for during the current one: it runs again when that one ends.</summary>
         public int SyncAgain;
 
+        /// <summary>The streamed feed this node runs as master (it holds <see cref="Writes"/>), or null.</summary>
+        public MasterFeed? MasterFeed;
+
+        /// <summary>The streamed feed this node receives from the master, or null.</summary>
+        public ReplicaFeed? ReplicaFeed;
+
         /// <summary>The store's version at times (timestamp, version), oldest first, for the marker purge (under <see cref="Sync"/>).</summary>
         public Queue<(long Timestamp, long Version)> VersionSamples { get; } = new();
 
@@ -237,6 +243,11 @@ public sealed partial class MeshNode
         if (!stores.TryGetValue(collection, out var state))
         {
             return new DataChangeResult(DataChangeStatus.UnknownCollection, 0, Metadata.MasterOf(collection));
+        }
+
+        if (change.Kind == DataChangeKind.FeedPage)
+        {
+            return await FeedPageAsMasterAsync(state, collection, change, cancellationToken).ConfigureAwait(false);
         }
 
         await EnsureReadyAsync(state, collection, cancellationToken).ConfigureAwait(false);
@@ -832,6 +843,12 @@ public sealed partial class MeshNode
             return;
         }
 
+        if (change.Kind == DataChangeKind.FeedPage)
+        {
+            OnFeedPage(connection, id, collection, version, [.. lineage], change);
+            return;
+        }
+
         var applied = false;
         var saveFailed = false;
         if (IsActive && Metadata.MasterOf(collection) == connection.Remote && stores.TryGetValue(collection, out var state))
@@ -1185,16 +1202,9 @@ public sealed partial class MeshNode
         // A paged answer whose session expired between two pages starts again, a few times at most.
         for (var attempt = 0; attempt < 3; attempt++)
         {
-            var (local, lineage) = ReadVersionAndLineage(state);
-            var answer = await ReadSyncAnswerAsync(collection, local, lineage, connection).ConfigureAwait(false);
-            if (answer is null)
+            if (await StreamSyncAsync(state, collection, connection, takeOver).ConfigureAwait(false) is { } synced)
             {
-                return false;
-            }
-
-            if (answer.Kind != SnapshotKind.Expired)
-            {
-                return ApplySyncAnswer(state, collection, connection, answer, takeOver);
+                return synced;
             }
 
             logger.LogInformation("{Collection}: the paged copy from {Remote} expired; starting again", collection, connection.Remote);
@@ -1204,69 +1214,126 @@ public sealed partial class MeshNode
     }
 
     /// <summary>
-    /// Every page of the peer's sync answer, gathered in one <see cref="SnapshotPage"/>; its kind is Expired if the
-    /// peer dropped the answer between two pages. Null if the peer did not answer, or answered TooLarge or garbage.
+    /// Pulls the peer's sync answer page by page and applies it as it comes, so it is never held whole in memory: the
+    /// changes are stored page by page (the version moves at the last one), a full copy is built aside
+    /// (<see cref="CollectionStore.BeginLoad"/>) and switched in once complete, so an interrupted copy changes nothing.
+    /// Returns whether this node now holds the peer's version, or null if the peer dropped the answer between two pages.
     /// </summary>
-    private async Task<SnapshotPage?> ReadSyncAnswerAsync(string collection, long local, LineageSegment[] lineage, PeerConnection connection)
+    private async Task<bool?> StreamSyncAsync(CollectionState state, string collection, PeerConnection connection, bool takeOver)
     {
-        List<DataEntry>? entries = null;
+        var (local, lineage) = ReadVersionAndLineage(state);
         SnapshotPage? first = null;
+        CollectionFeed? load = null;
+        List<DataEntry>? gathered = null;
         uint session = 0;
-        do
+        var received = 0;
+        try
         {
-            var offset = entries?.Count ?? 0;
-            var answer = await RequestFromPeerAsync(
-                connection, MessageKind.DataSyncRequest, id => DataMessages.SerializeSyncRequest(id, collection, local, lineage, session, offset), lifetime.Token)
-                .ConfigureAwait(false);
-            if (answer is null)
+            do
             {
-                return null;
+                var offset = received;
+                var answer = await RequestFromPeerAsync(
+                    connection, MessageKind.DataSyncRequest, id => DataMessages.SerializeSyncRequest(id, collection, local, lineage, session, offset), lifetime.Token)
+                    .ConfigureAwait(false);
+                if (answer is null)
+                {
+                    return false;
+                }
+
+                if (!DataMessages.TryParseSnapshotPage(answer, out var page) || page.Collection != collection
+                    || (first is not null && page.Kind is not SnapshotKind.Expired
+                        && (page.Kind != first.Kind || page.Version != first.Version || page.Total != first.Total || page.Entries.Count == 0))
+                    || offset + (long)page.Entries.Count > page.Total)
+                {
+                    logger.LogWarning("Ignored invalid copy of {Collection} from {Remote}", collection, connection.Remote);
+                    return false;
+                }
+
+                Interlocked.Add(ref entriesSynced, page.Entries.Count);
+                if (page.Kind == SnapshotKind.TooLarge)
+                {
+                    logger.LogError("{Collection}: an entry to catch up from {Remote} exceeds MaxMessageSize", collection, connection.Remote);
+                    return false;
+                }
+
+                if (page.Kind == SnapshotKind.Expired)
+                {
+                    return null;
+                }
+
+                if (first is null)
+                {
+                    first = page;
+                    if (page.Kind == SnapshotKind.Full)
+                    {
+                        lock (state.Sync)
+                        {
+                            load = state.Store.BeginLoad(page.Version, page.BaseVersion);
+                        }
+
+                        // The node's storage saves whole copies of a store that does not save itself.
+                        gathered = storage is not null && !state.Store.PersistsItself ? [] : null;
+                    }
+                }
+
+                received += page.Entries.Count;
+                session = page.Session;
+                if (received < first.Total && session == 0)
+                {
+                    logger.LogWarning("Ignored incomplete copy of {Collection} from {Remote}", collection, connection.Remote);
+                    return false;
+                }
+
+                var last = received >= first.Total;
+                if (load is not null)
+                {
+                    foreach (var entry in page.Entries)
+                    {
+                        load.AddEntry(entry);
+                    }
+
+                    gathered?.AddRange(page.Entries);
+                }
+                else if (!CatchUpPage(state, collection, connection, first, page.Entries, last, takeOver))
+                {
+                    return false;
+                }
+            }
+            while (received < first.Total);
+
+            if (load is null)
+            {
+                return true;
             }
 
-            if (!DataMessages.TryParseSnapshotPage(answer, out var page) || page.Collection != collection
-                || (first is not null && page.Kind is not SnapshotKind.Expired
-                    && (page.Kind != first.Kind || page.Version != first.Version || page.Total != first.Total || page.Entries.Count == 0))
-                || offset + (long)page.Entries.Count > page.Total)
-            {
-                logger.LogWarning("Ignored invalid copy of {Collection} from {Remote}", collection, connection.Remote);
-                return null;
-            }
-
-            Interlocked.Add(ref entriesSynced, page.Entries.Count);
-            if (page.Kind == SnapshotKind.TooLarge)
-            {
-                logger.LogError("{Collection}: an entry to catch up from {Remote} exceeds MaxMessageSize", collection, connection.Remote);
-                return null;
-            }
-
-            if (page.Kind == SnapshotKind.Expired)
-            {
-                return page;
-            }
-
-            if (first is null)
-            {
-                first = page;
-                entries = new List<DataEntry>(Math.Min(page.Total, 1 << 20));
-            }
-
-            entries!.AddRange(page.Entries);
-            session = page.Session;
-            if (entries.Count < first.Total && session == 0)
-            {
-                logger.LogWarning("Ignored incomplete copy of {Collection} from {Remote}", collection, connection.Remote);
-                return null;
-            }
+            load.Complete();
+            return CommitLoad(state, collection, connection, first, load, gathered, takeOver);
         }
-        while (entries.Count < first.Total);
-
-        return first with { Entries = entries, Session = 0 };
+        catch (ArgumentException e)
+        {
+            logger.LogWarning(e, "Ignored invalid copy of {Collection} from {Remote}", collection, connection.Remote);
+            return false;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            logger.LogError(e, "{Collection}: could not store the copy from {Remote}", collection, connection.Remote);
+            return false;
+        }
+        finally
+        {
+            load?.Dispose();
+        }
     }
 
-    /// <summary>Applies a complete sync answer. Returns whether this node now holds the peer's version.</summary>
-    private bool ApplySyncAnswer(CollectionState state, string collection, PeerConnection connection, SnapshotPage answer, bool takeOver)
+    /// <summary>
+    /// Stores a page of changes: the version stays until the last page, which moves it to the peer's and adopts its
+    /// lineage. Returns false (stop) if the data is no longer a prefix of the peer's or the page could not be saved; for
+    /// the last page, whether this node now holds the peer's version.
+    /// </summary>
+    private bool CatchUpPage(
+        CollectionState state, string collection, PeerConnection connection, SnapshotPage answer, IReadOnlyList<DataEntry> entries, bool last, bool takeOver)
     {
-        var (kind, version, baseVersion, theirs, entries) = (answer.Kind, answer.Version, answer.BaseVersion, answer.Lineage, answer.Entries);
+        var (version, theirs) = (answer.Version, answer.Lineage);
         lock (state.Sync)
         {
             if (!takeOver && Metadata.MasterOf(collection) == Self)
@@ -1274,26 +1341,52 @@ public sealed partial class MeshNode
                 return false;
             }
 
-            if (kind == SnapshotKind.Changes && version >= state.Store.Version && IsPrefix(state.Lineage, state.Store.Version, theirs, version))
+            var current = state.Store.Version;
+            if (version >= current && IsPrefix(state.Lineage, current, theirs, version))
             {
+                var (to, lineage) = last ? (version, [.. theirs]) : (current, state.Lineage);
                 if (!TryChange(
-                    state, version, state.Store.BaseVersion, [.. theirs], () => Merged(state.Store, entries, keepNewer: true), entries, () => state.Store.CatchUp(entries, version)))
+                    state, to, state.Store.BaseVersion, lineage, () => Merged(state.Store, entries, keepNewer: true), entries, () => state.Store.CatchUp(entries, to)))
                 {
                     return false;
                 }
 
-                state.Lineage = [.. theirs];
-                logger.LogInformation("{Collection}: caught up to v{Version} with {Count} entries from {Remote}", collection, version, entries.Count, connection.Remote);
+                if (last)
+                {
+                    state.Lineage = lineage;
+                    logger.LogInformation("{Collection}: caught up to v{Version} with {Count} entries from {Remote}", collection, version, answer.Total, connection.Remote);
+                }
             }
-            else if (kind == SnapshotKind.Full && (version > state.Store.Version || !state.Lineage.SequenceEqual(theirs)))
+            else if (!last)
             {
-                if (!TryChange(state, version, baseVersion, [.. theirs], () => entries, null, () => state.Store.Load(entries, version, baseVersion)))
+                return false;
+            }
+
+            return !last || state.Store.Version >= version;
+        }
+    }
+
+    /// <summary>Switches to a complete full copy, if still wanted. Returns whether this node now holds the peer's version.</summary>
+    private bool CommitLoad(
+        CollectionState state, string collection, PeerConnection connection, SnapshotPage answer, CollectionFeed load, List<DataEntry>? gathered, bool takeOver)
+    {
+        var (version, theirs) = (answer.Version, answer.Lineage);
+        lock (state.Sync)
+        {
+            if (!takeOver && Metadata.MasterOf(collection) == Self)
+            {
+                return false;
+            }
+
+            if (version > state.Store.Version || !state.Lineage.SequenceEqual(theirs))
+            {
+                if (!TryChange(state, version, answer.BaseVersion, [.. theirs], () => gathered ?? [], null, load.Commit))
                 {
                     return false;
                 }
 
                 state.Lineage = [.. theirs];
-                logger.LogInformation("{Collection}: loaded v{Version} ({Count} entries) from {Remote}", collection, version, entries.Count, connection.Remote);
+                logger.LogInformation("{Collection}: loaded v{Version} ({Count} entries) from {Remote}", collection, version, answer.Total, connection.Remote);
             }
 
             return state.Store.Version >= version;
@@ -1310,9 +1403,11 @@ public sealed partial class MeshNode
 
     /// <summary>
     /// A sync answer kept between its pages: what the requester lacked when it first asked, at one version, so every
-    /// page comes from the same state whatever changes meanwhile.
+    /// page comes from the same state whatever changes meanwhile. Its entries are read lazily from the store's copy
+    /// (<see cref="CollectionStore.OpenCopy"/>), one page at a time; disposing the session releases the copy.
     /// </summary>
-    private sealed class SyncSession(NodeAddress requester, string collection, SnapshotKind kind, long version, long baseVersion, LineageSegment[] lineage, IReadOnlyList<DataEntry> entries)
+    private sealed class SyncSession(
+        NodeAddress requester, string collection, SnapshotKind kind, long version, long baseVersion, LineageSegment[] lineage, CollectionCopy copy) : IDisposable
     {
         public NodeAddress Requester { get; } = requester;
 
@@ -1326,10 +1421,33 @@ public sealed partial class MeshNode
 
         public LineageSegment[] Lineage { get; } = lineage;
 
-        public IReadOnlyList<DataEntry> Entries { get; } = entries;
+        public CollectionCopy Copy { get; } = copy;
+
+        /// <summary>Serializes the reads of <see cref="Copy"/> and its disposal.</summary>
+        public Lock Gate { get; } = new();
+
+        /// <summary>Entries sent so far (under <see cref="Gate"/>).</summary>
+        public int Sent { get; set; }
+
+        /// <summary>The entry read that did not fit in the last page (under <see cref="Gate"/>).</summary>
+        public DataEntry? Next { get; set; }
+
+        public bool Disposed { get; private set; }
 
         /// <summary>When the requester last asked for a page (<see cref="TimeProvider.GetTimestamp"/>).</summary>
         public long LastUsed;
+
+        public void Dispose()
+        {
+            lock (Gate)
+            {
+                if (!Disposed)
+                {
+                    Disposed = true;
+                    Copy.Dispose();
+                }
+            }
+        }
     }
 
     private readonly ConcurrentDictionary<uint, SyncSession> syncSessions = new();
@@ -1340,8 +1458,9 @@ public sealed partial class MeshNode
 
     /// <summary>
     /// Answers a sync request with a page of the changes the requester lacks, or of a full copy. The first request
-    /// captures the answer; when it takes more than one page, it is kept in a session the next requests name, until
-    /// its last page is sent or it is not used for <see cref="MeshOptions.SyncSessionTimeout"/>.
+    /// takes a copy of the store (<see cref="CollectionStore.OpenCopy"/>); when the answer takes more than one page, it
+    /// is kept in a session the next requests name, each asking for the entries that follow the last page, until its last
+    /// page is sent or it is not used for <see cref="MeshOptions.SyncSessionTimeout"/>.
     /// </summary>
     private void OnDataSyncRequest(PeerConnection connection, ReadOnlySpan<byte> body)
     {
@@ -1365,32 +1484,35 @@ public sealed partial class MeshNode
                 var changes = IsPrefix(lineage, version, state.Lineage, current) && state.Store.HasChangesSince(version);
                 session = new SyncSession(
                     connection.Remote, collection, changes ? SnapshotKind.Changes : SnapshotKind.Full, current, state.Store.BaseVersion, state.Lineage,
-                    changes ? state.Store.ChangesSince(version) : state.Store.Entries);
+                    state.Store.OpenCopy(changes ? version : null));
             }
         }
         else if (!syncSessions.TryGetValue(sessionId, out session) || session.Requester != connection.Remote || session.Collection != collection)
         {
-            _ = SendQuietlyAsync(connection, MessageKind.DataSnapshot, DataMessages.SerializeSnapshotPage(id, 0, 0, collection, SnapshotKind.Expired, 0, 0, [], []));
+            SendExpired(connection, id, collection);
             return;
         }
 
-        if (offset > session.Entries.Count)
+        var page = NextPage(session, sessionId, offset, out var last);
+        if (page is null)
         {
+            // A request out of order, or a session expired meanwhile: the requester starts again.
+            End(session, sessionId);
+            SendExpired(connection, id, collection);
             return;
         }
 
-        var end = PageEnd(session, offset);
-        if (end < 0)
+        if (page.Count == 1 && SnapshotPageSize(session, page) + 1L > options.MaxMessageSize)
         {
-            syncSessions.TryRemove(sessionId, out _);
+            End(session, sessionId);
             _ = SendQuietlyAsync(connection, MessageKind.DataSnapshot, DataMessages.SerializeSnapshotPage(
-                id, 0, session.Entries.Count, collection, SnapshotKind.TooLarge, session.Version, session.BaseVersion, session.Lineage, []));
+                id, 0, session.Copy.Count, collection, SnapshotKind.TooLarge, session.Version, session.BaseVersion, session.Lineage, []));
             return;
         }
 
-        if (end == session.Entries.Count)
+        if (last)
         {
-            syncSessions.TryRemove(sessionId, out _);
+            End(session, sessionId);
             sessionId = 0;
         }
         else
@@ -1408,35 +1530,79 @@ public sealed partial class MeshNode
             Volatile.Write(ref session.LastUsed, timeProvider.GetTimestamp());
         }
 
-        var entries = offset == 0 && end == session.Entries.Count ? session.Entries : session.Entries.Skip(offset).Take(end - offset).ToList();
         _ = SendQuietlyAsync(connection, MessageKind.DataSnapshot, DataMessages.SerializeSnapshotPage(
-            id, sessionId, session.Entries.Count, collection, session.Kind, session.Version, session.BaseVersion, session.Lineage, entries));
+            id, sessionId, session.Copy.Count, collection, session.Kind, session.Version, session.BaseVersion, session.Lineage, page));
+    }
+
+    private void SendExpired(PeerConnection connection, uint id, string collection) =>
+        _ = SendQuietlyAsync(connection, MessageKind.DataSnapshot, DataMessages.SerializeSnapshotPage(id, 0, 0, collection, SnapshotKind.Expired, 0, 0, [], []));
+
+    private void End(SyncSession session, uint sessionId)
+    {
+        if (sessionId != 0)
+        {
+            syncSessions.TryRemove(sessionId, out _);
+        }
+
+        session.Dispose();
     }
 
     /// <summary>
-    /// The end (exclusive) of the page of <paramref name="session"/> that starts at entry <paramref name="offset"/>: as
-    /// many entries as fit in <see cref="MeshOptions.SyncPageSize"/>, at least one; -1 when that one alone is over
-    /// <see cref="MeshOptions.MaxMessageSize"/>.
+    /// The page of <paramref name="session"/> that starts at entry <paramref name="offset"/>, which must follow the last
+    /// page sent: as many entries as fit in <see cref="MeshOptions.SyncPageSize"/>, at least one (unless there are none).
+    /// Null if <paramref name="offset"/> is not where the last page ended, or the session was dropped.
     /// </summary>
-    private int PageEnd(SyncSession session, int offset)
+    private List<DataEntry>? NextPage(SyncSession session, uint sessionId, int offset, out bool last)
     {
+        last = false;
         var limit = Math.Min(options.SyncPageSize, options.MaxMessageSize - 1L);
-        long size = DataMessages.SerializeSnapshotPage(0, 0, 0, session.Collection, session.Kind, session.Version, session.BaseVersion, session.Lineage, []).Length;
-        var end = offset;
-        while (end < session.Entries.Count)
+        lock (session.Gate)
         {
-            var next = size + DataMessages.EntrySize(session.Entries[end]);
-            if (next > limit && end > offset)
+            if (session.Disposed || offset != session.Sent || (sessionId != 0 && !syncSessions.ContainsKey(sessionId)))
             {
-                break;
+                return null;
             }
 
-            size = next;
-            end++;
-        }
+            var total = session.Copy.Count;
+            var size = SnapshotPageSize(session, []);
+            List<DataEntry> page = [];
+            while (session.Sent + page.Count < total)
+            {
+                DataEntry entry;
+                if (session.Next is { } next)
+                {
+                    entry = next;
+                    session.Next = null;
+                }
+                else if (session.Copy.Entries.MoveNext())
+                {
+                    entry = session.Copy.Entries.Current;
+                }
+                else
+                {
+                    break; // Fewer than counted: the requester sees an incomplete copy and drops it.
+                }
 
-        return size + 1L > options.MaxMessageSize ? -1 : end;
+                var entrySize = DataMessages.EntrySize(entry);
+                if (size + entrySize > limit && page.Count > 0)
+                {
+                    session.Next = entry;
+                    break;
+                }
+
+                size += entrySize;
+                page.Add(entry);
+            }
+
+            session.Sent += page.Count;
+            last = session.Sent >= total || page.Count == 0;
+            return page;
+        }
     }
+
+    private static long SnapshotPageSize(SyncSession session, IReadOnlyList<DataEntry> entries) =>
+        DataMessages.SerializeSnapshotPage(0, 0, 0, session.Collection, session.Kind, session.Version, session.BaseVersion, session.Lineage, [])
+            .Length + entries.Sum(DataMessages.EntrySize);
 
     /// <summary>Drops the paged sync answers not used for <see cref="MeshOptions.SyncSessionTimeout"/> (at every heartbeat cycle).</summary>
     private void ExpireSyncSessions()
@@ -1445,8 +1611,17 @@ public sealed partial class MeshNode
         {
             if (timeProvider.GetElapsedTime(Volatile.Read(ref session.LastUsed)) > options.SyncSessionTimeout)
             {
-                syncSessions.TryRemove(id, out _);
+                End(session, id);
             }
+        }
+    }
+
+    /// <summary>Releases the paged sync answers (when the node stops).</summary>
+    private void EndSyncSessions()
+    {
+        foreach (var (id, session) in syncSessions)
+        {
+            End(session, id);
         }
     }
 
@@ -1622,21 +1797,21 @@ public sealed partial class MeshNode
                 var master = current.MasterOf(name)!;
                 if (!stores.TryGetValue(name, out var state))
                 {
-                    // Added by this very metadata step: the collection is new and empty at version 0 everywhere, so the
-                    // master is ready and the replicas follow it at once. Otherwise it may already hold data: catch up.
-                    var isNew = oneStep && added.Contains(name);
+                    // Added by this very metadata step: the collection is new and empty at version 0 everywhere, so its
+                    // master is ready at once. Not for a node that knew no metadata before (a node started without its
+                    // files adopts its peers' metadata in one step too, while the collection may hold data). Otherwise it
+                    // may already hold data: the master takes it over. A replica always asks its master (the step may
+                    // reach it late, after the first changes): nothing to send for a new collection.
+                    var isNew = oneStep && previous.Version > 0 && added.Contains(name);
                     state = new CollectionState(name, storeFactory(name, current.SettingsOf(name)), isNew ? [new LineageSegment(master, 1)] : []) { Ready = isNew && master == Self };
                     stores[name] = state;
-                    if (!isNew)
+                    if (master != Self)
                     {
-                        if (master == Self)
-                        {
-                            toTakeOver.Add(name);
-                        }
-                        else
-                        {
-                            toSync.Add((name, master));
-                        }
+                        toSync.Add((name, master));
+                    }
+                    else if (!isNew)
+                    {
+                        toTakeOver.Add(name);
                     }
                 }
                 else if (master == Self && (previous.MasterOf(name) != Self || !oneStep))

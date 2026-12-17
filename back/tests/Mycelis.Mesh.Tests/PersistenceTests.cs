@@ -205,6 +205,24 @@ public class MeshPersistenceTests(bool log)
         Path.Combine(mesh.StorageRoot!, node.Self.Port.ToString(CultureInfo.InvariantCulture), "collections");
 
     [Test]
+    public async Task A_replica_started_without_its_files_gets_the_data_back_at_once(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartAsync(3, cancellationToken, "orders");
+        var master = mesh.Nodes.Single(n => n.Self == mesh[0].Metadata.MasterOf("orders"));
+        var rank = Enumerable.Range(1, 2).Last(i => mesh[i] != master);
+        await master.PutManyAsync("orders", [Item("a", "1"), Item("b", "1")], cancellationToken);
+        await WaitForDataAsync(mesh, "orders", 1, cancellationToken);
+
+        await mesh.StopAsync(rank);
+        Directory.Delete(Path.GetDirectoryName(CollectionsDirectory(mesh, mesh[rank]))!, recursive: true);
+        mesh.StartAgain(rank);
+
+        // No change follows: it adopts the metadata (in one step, from nothing) and must still ask for the data.
+        await WaitForDataAsync(mesh, "orders", 1, cancellationToken);
+        Assert.That(mesh[rank].GetItem("orders", "b"), Is.EqualTo(Item("b", "1")));
+    }
+
+    [Test]
     public async Task Old_delete_markers_are_dropped_for_good_and_a_node_back_later_gets_a_full_copy(CancellationToken cancellationToken)
     {
         await using var mesh = await StartAsync(3, TimeSpan.FromMilliseconds(800), cancellationToken, "orders");
@@ -334,7 +352,9 @@ public class MeshPersistenceTests(bool log)
     [Test]
     public async Task A_change_the_master_can_not_save_is_not_made(CancellationToken cancellationToken)
     {
-        await using var mesh = await StartAsync(3, cancellationToken, "orders");
+        // "orders" is added to a live mesh: new and empty, with no file until its first change (the first collection of
+        // a new mesh is taken over by its master, which saves its lineage at once).
+        await using var mesh = await StartAsync(3, cancellationToken, "first", "orders");
         var master = mesh.Nodes.Single(n => n.Self == mesh[0].Metadata.MasterOf("orders"));
         // A directory where the master's file goes makes its save fail.
         var blocker = Path.Combine(CollectionsDirectory(mesh, master), JsonFileMeshStorage.FileNameOf("orders") + Extension);

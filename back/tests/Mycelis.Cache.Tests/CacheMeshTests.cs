@@ -280,6 +280,89 @@ public class CacheMeshTests
         }
     }
 
+    [Test, CancelAfter(60_000)]
+    public async Task A_streamed_feed_and_a_paged_full_copy_build_mapped_generations_aside(CancellationToken cancellationToken)
+    {
+        var inventory = new StaticNodeInventory([.. FreePorts(3).Select(p => new NodeAddress(IPAddress.Loopback, p))]);
+        var root = Directory.CreateTempSubdirectory("mycelis-cache-feed-").FullName;
+        string FolderOf(NodeAddress node) => Path.Combine(root, node.Port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        var options = new MeshOptions
+        {
+            ConnectRetryInterval = Options.ConnectRetryInterval,
+            ConnectTimeout = Options.ConnectTimeout,
+            HeartbeatInterval = Options.HeartbeatInterval,
+            MissedHeartbeatsBeforeDisabled = Options.MissedHeartbeatsBeforeDisabled,
+            ForwardTimeout = Options.ForwardTimeout,
+            MaxMessageSize = 256 * 1024,
+            SyncPageSize = 32 * 1024,
+        };
+        MeshNode[] nodes = [.. inventory.Nodes.Order().Select(a =>
+        {
+            var product = new CacheProduct(2, Path.Combine(FolderOf(a), "cache"), flushToDisk: false) { SegmentSize = 1 << 16 };
+            return new MeshNode(a, inventory, options, storeFactory: product.CreateStore, storage: new LogFileMeshStorage(FolderOf(a), flushToDisk: false), product: product);
+        })];
+        static IEnumerable<CacheItem> Items(int count, string text) =>
+            Enumerable.Range(0, count).Select(i => new CacheItem([i, i % 10], Encoding.UTF8.GetBytes($"{text} {i} " + new string('x', 200))));
+        try
+        {
+            foreach (var node in nodes)
+            {
+                node.Start();
+            }
+
+            await using var mesh = new MeshClient(
+                inventory.Nodes, new MeshClientOptions { HealthCheckInterval = TimeSpan.Zero, MaxMessageSize = options.MaxMessageSize, FeedPageSize = 32 * 1024 });
+            var cache = new CacheClient(mesh);
+            while (!await TryEnsureAsync(cache, "orders", cancellationToken))
+            {
+                await Task.Delay(50, cancellationToken);
+            }
+
+            var first = await cache.FeedAsync("orders", Items(3000, "first"), cancellationToken);
+            var master = nodes.Single(n => n.Metadata.MasterOf("orders") == n.Self);
+            var replica = nodes.Last(n => n != master);
+            while (nodes.Any(n => n.GetDataVersion("orders") != first))
+            {
+                await Task.Delay(20, cancellationToken);
+            }
+
+            Assert.That(nodes.Select(n => ((CacheStore)n.GetStore("orders")!).Count), Is.All.EqualTo(3000), "about 700 KB: streamed");
+
+            // A replica away during the next feed gets it as a full copy, in pages, built aside.
+            replica.Deactivate();
+            while (master.GetState(replica.Self) != NodeState.Disabled)
+            {
+                await Task.Delay(20, cancellationToken);
+            }
+
+            var second = await cache.FeedAsync("orders", Items(2000, "second"), cancellationToken);
+            await cache.DeleteAsync("orders", 5, cancellationToken);
+            replica.Activate();
+            while (nodes.Any(n => n.GetDataVersion("orders") != second + 1))
+            {
+                await Task.Delay(20, cancellationToken);
+            }
+
+            var store = (CacheStore)replica.GetStore("orders")!;
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(store.Count, Is.EqualTo(1999));
+                Assert.That(Encoding.UTF8.GetString(store.Get("1999")!.Item!.Value), Does.StartWith("second 1999 "));
+                Assert.That(store.GetEntry("5"), Is.EqualTo(new DataEntry("5", second + 1, null)));
+                Assert.That(store.Get("2500"), Is.Null);
+            }
+        }
+        finally
+        {
+            foreach (var node in nodes)
+            {
+                await node.DisposeAsync();
+            }
+
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     private static async Task<bool> TryEnsureAsync(CacheClient cache, string collection, CancellationToken cancellationToken)
     {
         try

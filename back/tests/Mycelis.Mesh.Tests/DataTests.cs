@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 
 namespace Mycelis.Mesh.Tests;
@@ -23,6 +24,33 @@ public class MemoryCollectionStoreTests
             Assert.That(store.Get("a"), Is.EqualTo(new DataEntry("a", 3, Item("a", "3"))));
             Assert.That(store.Get("b")!.Item!.Indexes, Is.EqualTo(new long[] { 7, 8 }));
             Assert.That(store.Get("c"), Is.Null);
+        }
+    }
+
+    [Test]
+    public void A_full_copy_built_aside_replaces_the_content_only_when_committed()
+    {
+        var store = new MemoryCollectionStore();
+        store.Apply([DataOperation.Put(Item("a", "1"))], 1);
+        using (var dropped = store.BeginLoad(5, 3))
+        {
+            dropped.AddEntry(new DataEntry("b", 4, Item("b", "2")));
+        }
+
+        Assert.That((store.Version, store.Items.Select(e => e.Key)), Is.EqualTo((1L, new[] { "a" })));
+        using (var load = store.BeginLoad(5, 3))
+        {
+            load.AddEntry(new DataEntry("b", 4, Item("b", "2")));
+            load.AddEntry(new DataEntry("c", 5, null));
+            load.AddEntry(new DataEntry("d", 2, null));
+            Assert.That(() => load.AddEntry(new DataEntry("b", 5, Item("b", "3"))), Throws.ArgumentException, "a key twice");
+            load.Commit();
+        }
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((store.Version, store.BaseVersion, store.Count), Is.EqualTo((5L, 3L, 1)));
+            Assert.That(store.Entries, Is.EquivalentTo(new[] { new DataEntry("b", 4, Item("b", "2")), new DataEntry("c", 5, null) }), "the marker at or below the base left out");
         }
     }
 
@@ -683,6 +711,91 @@ public class MeshDataReplicationTests
             Assert.That(replica.GetEntry("orders", "old"), Is.Null);
             Assert.That(replica.DataStatus.Single().Count, Is.EqualTo(1500));
             Assert.That(master.SyncSessionCount, Is.Zero);
+        }
+    }
+
+    private static MeshClient FeedClient(TestMesh mesh) =>
+        new([mesh[0].Self], new MeshClientOptions { FeedPageSize = 64 * 1024, MaxMessageSize = TestMesh.Options.MaxMessageSize, HealthCheckInterval = TimeSpan.Zero });
+
+    [Test]
+    public async Task A_feed_larger_than_a_frame_is_streamed_in_pages_and_replicated(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartWithCollectionAsync(3, "orders", cancellationToken);
+        var master = mesh.Nodes.Single(n => n.Self == mesh[0].Metadata.MasterOf("orders"));
+        await master.PutAsync("orders", Item("old", "gone"), cancellationToken);
+        await using var client = FeedClient(mesh);
+        var items = LargeItems("f", 1500);
+        var frames = master.FramesSent(MessageKind.DataReplicate);
+
+        var result = await client.FeedStreamAsync("orders", items, cancellationToken);
+        await WaitForDataAsync(mesh, "orders", 2, cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((result.Status, result.Version), Is.EqualTo((DataChangeStatus.Done, 2L)), "1.5 MB: over MaxMessageSize");
+            Assert.That(master.FramesSent(MessageKind.DataReplicate) - frames, Is.GreaterThanOrEqualTo(2 * (1 + (1500 * 1000 / (64 * 1024)))), "every page and the commit to both replicas");
+            foreach (var node in mesh.Nodes)
+            {
+                Assert.That(node.DataStatus.Single().Count, Is.EqualTo(1500), node.Self.ToString());
+                Assert.That(node.GetEntry("orders", "old"), Is.Null, node.Self.ToString());
+                Assert.That(node.GetEntry("orders", "f1499"), Is.EqualTo(new DataEntry("f1499", 2, items[^1])), node.Self.ToString());
+            }
+        }
+
+        // The collection's changes go on after it.
+        Assert.That((await client.PutAsync("orders", Item("after", "x"), cancellationToken)).Version, Is.EqualTo(3));
+    }
+
+    [Test]
+    public async Task A_streamed_feed_with_a_key_twice_changes_nothing(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartWithCollectionAsync(3, "orders", cancellationToken);
+        await mesh[0].PutAsync("orders", Item("old", "kept"), cancellationToken);
+        await using var client = FeedClient(mesh);
+
+        var result = await client.FeedStreamAsync("orders", [.. LargeItems("f", 300), .. LargeItems("f", 1)], cancellationToken);
+        var after = await client.PutAsync("orders", Item("after", "x"), cancellationToken);
+        await WaitForDataAsync(mesh, "orders", 2, cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(result.Status, Is.EqualTo(DataChangeStatus.InvalidItem), "f0 fed twice, in the last page");
+            Assert.That((after.Status, after.Version), Is.EqualTo((DataChangeStatus.Done, 2L)), "no version made by the feed");
+            Assert.That(mesh.Nodes.Select(n => n.DataStatus.Single().Count), Is.All.EqualTo(2));
+            Assert.That(mesh.Nodes.Select(n => n.GetItem("orders", "old")), Is.All.EqualTo(Item("old", "kept")));
+        }
+    }
+
+    [Test]
+    public async Task A_streamed_feed_its_sender_abandons_expires_and_changes_go_on(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartWithCollectionAsync(3, "orders", cancellationToken);
+        await mesh[0].PutAsync("orders", Item("old", "kept"), cancellationToken);
+        await using var client = FeedClient(mesh);
+
+        static IEnumerable<DataItem> Broken()
+        {
+            foreach (var item in LargeItems("f", 300))
+            {
+                yield return item;
+            }
+
+            throw new InvalidOperationException("The source failed.");
+        }
+
+        Assert.That(async () => await client.FeedStreamAsync("orders", Broken(), cancellationToken), Throws.InstanceOf<InvalidOperationException>());
+
+        // Held by the feed until it expires (FeedSessionTimeout), then applied.
+        var started = Stopwatch.GetTimestamp();
+        var after = await client.PutAsync("orders", Item("after", "x"), cancellationToken);
+        await WaitForDataAsync(mesh, "orders", 2, cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((after.Status, after.Version), Is.EqualTo((DataChangeStatus.Done, 2L)));
+            Assert.That(Stopwatch.GetElapsedTime(started), Is.GreaterThan(TestMesh.Options.FeedSessionTimeout / 2));
+            Assert.That(mesh.Nodes.Select(n => n.DataStatus.Single().Count), Is.All.EqualTo(2));
+            Assert.That(mesh.Nodes.Select(n => n.GetEntry("orders", "f0")), Is.All.Null);
         }
     }
 

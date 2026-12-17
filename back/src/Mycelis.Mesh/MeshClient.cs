@@ -16,6 +16,18 @@ public sealed class MeshClientOptions
     public uint MaxMessageSize { get; set; } = 16 * 1024 * 1024;
 
     /// <summary>
+    /// Largest page of a streamed feed, in bytes (at most <see cref="MaxMessageSize"/> less 64 KiB): a feed that does
+    /// not fit in one page goes in pages of about this size, one request each.
+    /// </summary>
+    public int FeedPageSize { get; set; } = 4 * 1024 * 1024;
+
+    /// <summary>
+    /// Time allowed for the master to take one page of a streamed feed, instead of <see cref="RequestTimeout"/>: the last
+    /// page builds the new content's indexes on every node, which takes seconds for millions of items.
+    /// </summary>
+    public TimeSpan FeedTimeout { get; set; } = TimeSpan.FromMinutes(2);
+
+    /// <summary>
     /// Most connections open to one node. That many requests to the node run at once; more wait for a connection to
     /// come back.
     /// </summary>
@@ -128,6 +140,18 @@ public interface IMeshClient
     /// <exception cref="ArgumentException">The collection name is not valid, or the request is over <see cref="MeshClientOptions.MaxMessageSize"/>.</exception>
     /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
     Task<DataChangeResult> FeedAsync(string collection, IReadOnlyList<DataItem> items, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// <see cref="FeedAsync"/> from a sequence of any size, read once: a feed that does not fit in one frame is
+    /// <b>streamed</b>, in pages of <see cref="MeshClientOptions.FeedPageSize"/> (the master holds the collection's other
+    /// changes from the first page to the last, and switches the new content in at the last). A streamed feed has no
+    /// Unchanged check; Interrupted means the master dropped it (nothing changed: feed again). By default (an
+    /// <see cref="IMeshClient"/> that does not stream) the items are gathered and sent as one feed.
+    /// </summary>
+    /// <exception cref="ArgumentException">The collection name is not valid, or one item alone is over <see cref="MeshClientOptions.MaxMessageSize"/>.</exception>
+    /// <exception cref="MeshClientException">No node is available or a request failed.</exception>
+    Task<DataChangeResult> FeedStreamAsync(string collection, IEnumerable<DataItem> items, CancellationToken cancellationToken = default) =>
+        FeedAsync(collection, [.. items], cancellationToken);
 
     /// <summary>The item stored under <paramref name="key"/>, read on the collection's master (the request is routed there).</summary>
     /// <exception cref="ArgumentException">The collection name is not valid.</exception>
@@ -397,13 +421,79 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
             : SendChangeAsync(collection, DataChange.Apply(operations), cancellationToken);
     }
 
+    /// <summary>
+    /// Replaces the content of the collection (see <see cref="IMeshClient.FeedAsync"/>); a feed that does not fit in one
+    /// frame is streamed (<see cref="FeedStreamAsync"/>).
+    /// </summary>
     public Task<DataChangeResult> FeedAsync(string collection, IReadOnlyList<DataItem> items, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(items);
-        return SendChangeAsync(collection, DataChange.Feed(items), cancellationToken);
+        return FeedStreamAsync(collection, items, cancellationToken);
     }
 
-    private async Task<DataChangeResult> SendChangeAsync(string collection, DataChange change, CancellationToken cancellationToken)
+    public async Task<DataChangeResult> FeedStreamAsync(string collection, IEnumerable<DataItem> items, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        var name = ValidCollection(collection);
+        var pageSize = Math.Max(1L, Math.Min(options.FeedPageSize, options.MaxMessageSize - (64L * 1024)));
+        using var source = items.GetEnumerator();
+        DataItem? next = null;
+        var page = TakePage(source, ref next, pageSize);
+        if (next is null)
+        {
+            return await SendChangeAsync(name, DataChange.Feed(page), cancellationToken).ConfigureAwait(false);
+        }
+
+        // Any id the master does not hold already: its feeds are told apart by this id only.
+        var id = (ulong)Random.Shared.NextInt64(1, long.MaxValue);
+        for (var number = 0; ; number++)
+        {
+            var last = next is null;
+            var change = DataChange.FeedPage(new FeedStream(id, number, last ? FeedStep.Last : FeedStep.Items), page);
+            var result = await SendChangeAsync(name, change, cancellationToken, options.FeedTimeout).ConfigureAwait(false);
+            if (last || result.Status != DataChangeStatus.Done)
+            {
+                return result;
+            }
+
+            page = TakePage(source, ref next, pageSize);
+        }
+    }
+
+    /// <summary>
+    /// The next items up to about <paramref name="limit"/> bytes (at least one): <paramref name="next"/> (read ahead) first,
+    /// then from <paramref name="source"/>; leaves in <paramref name="next"/> the first item that did not fit, or null
+    /// when <paramref name="source"/> is exhausted.
+    /// </summary>
+    private static List<DataItem> TakePage(IEnumerator<DataItem> source, ref DataItem? next, long limit)
+    {
+        List<DataItem> page = [];
+        long size = 0;
+        if (next is not null)
+        {
+            page.Add(next);
+            size += DataMessages.PutSize(next);
+            next = null;
+        }
+
+        while (source.MoveNext())
+        {
+            var item = source.Current ?? throw new ArgumentException("A feed can not hold a null item.", nameof(source));
+            var itemSize = DataMessages.PutSize(item);
+            if (page.Count > 0 && size + itemSize > limit)
+            {
+                next = item;
+                break;
+            }
+
+            page.Add(item);
+            size += itemSize;
+        }
+
+        return page;
+    }
+
+    private async Task<DataChangeResult> SendChangeAsync(string collection, DataChange change, CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
         var name = ValidCollection(collection);
         var request = DataMessages.SerializeChange(name, change);
@@ -412,7 +502,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
             throw new ArgumentException($"The request ({request.Length} bytes) exceeds the {options.MaxMessageSize}-byte message limit.", nameof(change));
         }
 
-        return await SendDataAsync(name, MessageKind.DataPutRequest, request, MessageKind.DataPutResponse, ParseChange, r => (r.Status, r.Master), cancellationToken)
+        return await SendDataAsync(name, MessageKind.DataPutRequest, request, MessageKind.DataPutResponse, ParseChange, r => (r.Status, r.Master), cancellationToken, timeout)
             .ConfigureAwait(false);
     }
 
@@ -508,13 +598,14 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
     /// </summary>
     private async Task<T> SendDataAsync<T>(
         string collection, MessageKind request, byte[] body, MessageKind expected,
-        Func<NodeAddress, byte[], T> parse, Func<T, (DataChangeStatus Status, NodeAddress? Master)> outcome, CancellationToken cancellationToken)
+        Func<NodeAddress, byte[], T> parse, Func<T, (DataChangeStatus Status, NodeAddress? Master)> outcome, CancellationToken cancellationToken,
+        TimeSpan? timeout = null)
     {
         if (masters.TryGetValue(collection, out var master) && PoolFor(master) is { IsDown: false, IsActive: not false })
         {
             try
             {
-                var (node, response) = await SendAsync([master], request, body, expected, cancellationToken).ConfigureAwait(false);
+                var (node, response) = await SendAsync([master], request, body, expected, cancellationToken, timeout).ConfigureAwait(false);
                 var direct = parse(node, response);
                 if (outcome(direct).Status != DataChangeStatus.NotMaster)
                 {
@@ -530,7 +621,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
             masters.TryRemove(new KeyValuePair<string, NodeAddress>(collection, master));
         }
 
-        var (via, routed) = await SendHomeAsync(request, body, expected, cancellationToken).ConfigureAwait(false);
+        var (via, routed) = await SendHomeAsync(request, body, expected, cancellationToken, timeout).ConfigureAwait(false);
         var result = parse(via, routed);
         LearnMaster(collection, outcome(result));
         return result;
@@ -557,11 +648,11 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
 
     /// <summary>A mesh request: sent to the home node or the next usable one, which becomes the home node.</summary>
     private async Task<(NodeAddress Node, byte[] Response)> SendHomeAsync(
-        MessageKind request, ReadOnlyMemory<byte> body, MessageKind expected, CancellationToken cancellationToken)
+        MessageKind request, ReadOnlyMemory<byte> body, MessageKind expected, CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
         // With a location, learn where the nodes are before the first request, so it goes to the closest one.
         await LocateAsync(cancellationToken).ConfigureAwait(false);
-        var (node, response) = await SendAsync(HomeOrder(), request, body, expected, cancellationToken).ConfigureAwait(false);
+        var (node, response) = await SendAsync(HomeOrder(), request, body, expected, cancellationToken, timeout).ConfigureAwait(false);
         home = node;
         return (node, response);
     }
@@ -570,8 +661,10 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
     /// Sends the request to the first node of <paramref name="order"/> that answers, each at most once: first the nodes
     /// not marked down, then the down ones, which are tried again (at most once per health check interval).
     /// </summary>
+    /// <param name="timeout">Time allowed for the answer, instead of <see cref="MeshClientOptions.RequestTimeout"/>.</param>
     private async Task<(NodeAddress Node, byte[] Response)> SendAsync(
-        IReadOnlyList<NodeAddress> order, MessageKind request, ReadOnlyMemory<byte> body, MessageKind expected, CancellationToken cancellationToken)
+        IReadOnlyList<NodeAddress> order, MessageKind request, ReadOnlyMemory<byte> body, MessageKind expected, CancellationToken cancellationToken,
+        TimeSpan? timeout = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) == 1, this);
         StartWatchdog();
@@ -582,7 +675,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
             var (pool, connection) = acquired;
             try
             {
-                var response = await connection.ExchangeAsync(request, body, expected, options, cancellationToken).ConfigureAwait(false);
+                var response = await connection.ExchangeAsync(request, body, expected, options, cancellationToken, timeout).ConfigureAwait(false);
                 pool.Return(connection);
                 return (pool.Node, response);
             }

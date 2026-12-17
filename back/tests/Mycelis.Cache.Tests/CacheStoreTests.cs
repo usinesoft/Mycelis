@@ -25,6 +25,36 @@ public class CacheStoreTests
     }
 
     [Test]
+    public void A_copy_reads_the_state_it_was_taken_at()
+    {
+        var store = new CacheStore(2);
+        store.Apply([Put(1, 10, "a"), Put(2, 10, "b")], 1);
+        store.Apply([DataOperation.Delete("2")], 2);
+        using var full = store.OpenCopy(null);
+        using var changes = store.OpenCopy(1);
+        store.Apply([Put(1, 20, "a2"), Put(3, 20, "c"), DataOperation.Delete("1")], 3);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(full.Count, Is.EqualTo(2));
+            Assert.That(Read(full), Is.EqualTo(new[] { new DataEntry("1", 1, Item(1, 10, "a")), new DataEntry("2", 2, null) }));
+            Assert.That(changes.Count, Is.EqualTo(1));
+            Assert.That(Read(changes), Is.EqualTo(new[] { new DataEntry("2", 2, null) }));
+        }
+
+        static List<DataEntry> Read(CollectionCopy copy)
+        {
+            List<DataEntry> entries = [];
+            while (copy.Entries.MoveNext())
+            {
+                entries.Add(copy.Entries.Current);
+            }
+
+            return entries;
+        }
+    }
+
+    [Test]
     public void Only_items_whose_key_is_key_0_in_canonical_form_are_accepted()
     {
         var store = new CacheStore(2);

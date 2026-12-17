@@ -46,6 +46,14 @@ public sealed class MeshOptions
     public TimeSpan SyncSessionTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
+    /// A streamed feed (<see cref="DataChangeKind.FeedPage"/>) holds its collection's changes from its first page to
+    /// its last: the master drops it (and lets the changes go on) when its sender sends no page for this long. It is also
+    /// how long the master waits for a replica to take a page (the last one builds the indexes); a replica that takes
+    /// longer leaves the feed and catches up afterwards.
+    /// </summary>
+    public TimeSpan FeedSessionTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
     /// How long a node keeps the delete markers of its collections: each node drops, about every sixteenth of it, the
     /// markers up to the version the collection had this long ago (<see cref="CollectionStore.PurgeMarkers"/>). A node
     /// that comes back after more than this (behind that version) catches up with a full copy instead of the changes.

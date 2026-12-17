@@ -74,6 +74,18 @@ public sealed class CacheClient(IMeshClient client, bool readFromReplicas = fals
         return Checked(result, collection);
     }
 
+    /// <summary>
+    /// Replaces the whole content with <paramref name="items"/> (distinct keys 0), read once: streamed in pages when
+    /// it does not fit in one frame (<see cref="IMeshClient.FeedStreamAsync"/>), switched in at once on every node.
+    /// Returns the new version.
+    /// </summary>
+    public async Task<long> FeedAsync(string collection, IEnumerable<CacheItem> items, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        var result = await client.FeedStreamAsync(collection, items.Select(ToDataItem), cancellationToken).ConfigureAwait(false);
+        return Checked(result, collection);
+    }
+
     public async Task<long> DeleteAsync(string collection, long key, CancellationToken cancellationToken = default) =>
         Checked(await client.DeleteAsync(collection, CacheStore.KeyOf(key), cancellationToken).ConfigureAwait(false), collection);
 

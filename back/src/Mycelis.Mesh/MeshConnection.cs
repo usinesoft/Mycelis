@@ -48,12 +48,13 @@ internal sealed class MeshConnection : IDisposable
     /// <see cref="MeshClientOptions.RequestTimeout"/>. After any exception the stream may hold part of a frame: the
     /// connection must not be reused.
     /// </summary>
+    /// <param name="wait">Time allowed for the answer, instead of <see cref="MeshClientOptions.RequestTimeout"/>.</param>
     /// <exception cref="TimeoutException">No answer within the request timeout.</exception>
     public async Task<byte[]> ExchangeAsync(
-        MessageKind request, ReadOnlyMemory<byte> body, MessageKind expected, MeshClientOptions options, CancellationToken cancellationToken)
+        MessageKind request, ReadOnlyMemory<byte> body, MessageKind expected, MeshClientOptions options, CancellationToken cancellationToken, TimeSpan? wait = null)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(options.RequestTimeout);
+        timeout.CancelAfter(wait ?? options.RequestTimeout);
         try
         {
             await MessageFraming.WriteAsync(stream, request, body, timeout.Token).ConfigureAwait(false);
@@ -70,7 +71,7 @@ internal sealed class MeshConnection : IDisposable
         }
         catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new TimeoutException($"{Node} did not answer within {options.RequestTimeout.TotalSeconds:0.###} s.", ex);
+            throw new TimeoutException($"{Node} did not answer within {(wait ?? options.RequestTimeout).TotalSeconds:0.###} s.", ex);
         }
     }
 
