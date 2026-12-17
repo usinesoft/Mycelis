@@ -130,10 +130,10 @@ internal sealed record NodeStatusResponse(
 }
 
 /// <summary>
-/// A collection as one node has it: its master (from the node's metadata), and the version and item count of the
-/// node's copy of its data (null when the node has no store for it yet).
+/// A collection as one node has it: its master and settings (from the node's metadata), and the version and item count
+/// of the node's copy of its data (null when the node has no store for it yet).
 /// </summary>
-internal sealed record CollectionResponse(string Name, string? Master, long? DataVersion, int? ItemCount)
+internal sealed record CollectionResponse(string Name, string? Master, long? DataVersion, int? ItemCount, string? Settings)
 {
     public static CollectionResponse[] From(MeshMetadata metadata, IReadOnlyList<CollectionDataStatus> data)
     {
@@ -141,7 +141,7 @@ internal sealed record CollectionResponse(string Name, string? Master, long? Dat
         return [.. metadata.Collections.Select(name =>
         {
             var status = byName.GetValueOrDefault(name);
-            return new CollectionResponse(name, metadata.MasterOf(name)?.ToString(), status?.Version, status?.Count);
+            return new CollectionResponse(name, metadata.MasterOf(name)?.ToString(), status?.Version, status?.Count, metadata.SettingsOf(name));
         })];
     }
 }

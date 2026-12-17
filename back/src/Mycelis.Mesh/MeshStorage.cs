@@ -97,7 +97,7 @@ public sealed class JsonFileMeshStorage : MeshStorage
         }
 
         var file = Deserialize(content, Json.MetadataFile, metadataPath);
-        List<(string, NodeAddress)> collections = [];
+        List<(string, NodeAddress, string?)> collections = [];
         foreach (var collection in file.Collections ?? [])
         {
             if (collection?.Name is null || !NodeAddress.TryParse(collection.Master, out var master))
@@ -105,7 +105,7 @@ public sealed class JsonFileMeshStorage : MeshStorage
                 throw Invalid(metadataPath);
             }
 
-            collections.Add((collection.Name, master));
+            collections.Add((collection.Name, master, collection.Settings));
         }
 
         return file.Format == Format && MeshMetadata.TryCreate(file.Version, collections) is { } metadata
@@ -117,7 +117,7 @@ public sealed class JsonFileMeshStorage : MeshStorage
     {
         ArgumentNullException.ThrowIfNull(metadata);
         var file = new MetadataFile(
-            Format, metadata.Version, [.. metadata.Collections.Select(name => new MetadataCollection(name, metadata.MasterOf(name)!.ToString()))]);
+            Format, metadata.Version, [.. metadata.Collections.Select(name => new MetadataCollection(name, metadata.MasterOf(name)!.ToString(), metadata.SettingsOf(name)))]);
         TransactionalFile.Write(metadataPath, JsonSerializer.SerializeToUtf8Bytes(file, Json.MetadataFile));
     }
 
@@ -238,7 +238,7 @@ public sealed class JsonFileMeshStorage : MeshStorage
 
 internal sealed record MetadataFile(int Format, long Version, List<MetadataCollection>? Collections);
 
-internal sealed record MetadataCollection(string? Name, string? Master);
+internal sealed record MetadataCollection(string? Name, string? Master, string? Settings = null);
 
 internal sealed record CollectionFile(
     int Format, string? Name, long Version, long BaseVersion, List<LineageEntry>? Lineage, List<EntryRecord>? Entries);

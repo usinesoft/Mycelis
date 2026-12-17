@@ -11,6 +11,7 @@ namespace Mycelis.Mesh;
 /// <item><see cref="HandleRequestAsync"/> answers the product's own requests (<see cref="MeshClient.RequestAsync"/>),
 /// routed to the master of their collection like data reads.</item>
 /// </list>
+/// <see cref="PrepareSettings"/> runs on the controller instead, when a collection is added.
 /// The node is given to both so they can read local data: <see cref="MeshNode.GetItems"/>,
 /// <see cref="MeshNode.GetEntry"/>, <see cref="MeshNode.GetDataVersion"/>. These read this node's copy: the latest
 /// for the collection concerned, possibly behind the masters for other collections.
@@ -23,6 +24,16 @@ public abstract class MeshProduct
     /// <see cref="DataChangeStatus.Rejected"/> and the reason). Must not change data or wait on the mesh.
     /// </summary>
     public virtual string? ValidateChange(MeshNode node, string collection, DataChange change) => null;
+
+    /// <summary>
+    /// Checks the settings a new collection is added with (<see cref="CollectionChange.Settings"/>, null when none were
+    /// given) and returns them as they are to be kept: complete, with this node's defaults filled in, so that every node
+    /// creates the collection's store from the same settings whatever its own configuration. Runs on the controller,
+    /// before the change is proposed. Throw <see cref="ArgumentException"/> or <see cref="FormatException"/> to refuse
+    /// them: the caller gets <see cref="CollectionChangeStatus.InvalidSettings"/> and the exception's message. The
+    /// default keeps them as given.
+    /// </summary>
+    public virtual string? PrepareSettings(MeshNode node, string collection, string? settings) => settings;
 
     /// <summary>
     /// Answers a product request on the master of <see cref="ProductRequest.Collection"/>. An exception becomes

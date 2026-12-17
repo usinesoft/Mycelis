@@ -100,7 +100,7 @@ public class JsonFileMeshStorageTests
     public void Metadata_and_collections_are_read_back_as_saved()
     {
         var storage = new JsonFileMeshStorage(directory);
-        var metadata = MeshMetadata.TryCreate(7, [("Orders", A), ("orders", B)])!;
+        var metadata = MeshMetadata.TryCreate(7, [("Orders", A, "{\"keys\":2}"), ("orders", B, null)])!;
         StoredCollection upper = new("Orders", 5, 3, [new LineageSegment(A, 1), new LineageSegment(B, 4)],
             [new DataEntry("a", 3, Item("a", "1", 4, -2)), new DataEntry("gone", 5, null)]);
         StoredCollection lower = new("orders", 0, 0, [], []);
@@ -121,6 +121,7 @@ public class JsonFileMeshStorageTests
             Assert.That(nothing.Item2, Is.Empty);
             Assert.That((loadedMetadata.Version, loadedMetadata.Collections, loadedMetadata.MasterOf("Orders"), loadedMetadata.MasterOf("orders")),
                 Is.EqualTo((7L, (IReadOnlyList<string>)["Orders", "orders"], A, B)));
+            Assert.That((loadedMetadata.SettingsOf("Orders"), loadedMetadata.SettingsOf("orders")), Is.EqualTo(("{\"keys\":2}", (string?)null)));
             Assert.That(loaded.Keys, Is.EquivalentTo(new[] { "Orders", "orders" }), "names that differ only by case get distinct files");
             Assert.That((loaded["Orders"].Version, loaded["Orders"].BaseVersion), Is.EqualTo((5L, 3L)));
             Assert.That(loaded["Orders"].Lineage, Is.EqualTo(upper.Lineage));

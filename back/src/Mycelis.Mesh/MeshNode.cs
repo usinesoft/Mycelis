@@ -78,7 +78,7 @@ public sealed partial class MeshNode : IAsyncDisposable
         MeshOptions options,
         ILogger<MeshNode>? logger = null,
         TimeProvider? timeProvider = null,
-        Func<string, CollectionStore>? storeFactory = null,
+        Func<string, string?, CollectionStore>? storeFactory = null,
         MeshStorage? storage = null,
         MeshProduct? product = null)
     {
@@ -93,7 +93,7 @@ public sealed partial class MeshNode : IAsyncDisposable
         this.options = options;
         this.logger = logger ?? NullLogger<MeshNode>.Instance;
         this.timeProvider = timeProvider ?? TimeProvider.System;
-        this.storeFactory = storeFactory ?? (_ => new MemoryCollectionStore());
+        this.storeFactory = storeFactory ?? ((_, _) => new MemoryCollectionStore());
         this.storage = storage;
         this.product = product;
         Location = new NodeLocation(options.Datacenter, options.Rack);
@@ -275,8 +275,8 @@ public sealed partial class MeshNode : IAsyncDisposable
                 connection, MessageKind.CollectionChangeForward, id => CollectionChangeMessages.SerializeForward(id, change), cancellationToken)
                 .ConfigureAwait(false);
 
-        return ack is not null && CollectionChangeMessages.TryParseAckBody(ack, out var status, out var version)
-            ? new CollectionChangeResult(status, version, controller)
+        return ack is not null && CollectionChangeMessages.TryParseAckBody(ack, out var status, out var version, out var message)
+            ? new CollectionChangeResult(status, version, controller, message)
             : new CollectionChangeResult(CollectionChangeStatus.Unreachable, Metadata.Version, controller);
     }
 
@@ -293,6 +293,22 @@ public sealed partial class MeshNode : IAsyncDisposable
             if (Role != NodeRole.Controller || !IsActive)
             {
                 return new CollectionChangeResult(CollectionChangeStatus.NotController, Metadata.Version, null);
+            }
+
+            if (change.Operation == CollectionOperation.Add && product is not null)
+            {
+                // The product completes the settings here, once: every node then creates the store from the same ones.
+                string? settings;
+                try
+                {
+                    settings = product.PrepareSettings(this, change.Name.Trim(), change.Settings);
+                }
+                catch (Exception ex) when (ex is ArgumentException or FormatException)
+                {
+                    return new CollectionChangeResult(CollectionChangeStatus.InvalidSettings, Metadata.Version, Self, ex.Message);
+                }
+
+                change = change with { Settings = settings };
             }
 
             var current = Metadata;
@@ -1228,7 +1244,7 @@ public sealed partial class MeshNode : IAsyncDisposable
         try
         {
             var result = await ApplyCollectionChangeAsync(change, lifetime.Token).ConfigureAwait(false);
-            await SendQuietlyAsync(connection, MessageKind.CollectionChangeAck, CollectionChangeMessages.SerializeAck(id, result.Status, result.MetadataVersion))
+            await SendQuietlyAsync(connection, MessageKind.CollectionChangeAck, CollectionChangeMessages.SerializeAck(id, result.Status, result.MetadataVersion, result.Message))
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException)

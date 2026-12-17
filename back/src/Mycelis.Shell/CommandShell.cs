@@ -47,9 +47,11 @@ public sealed class CommandShell
             Arguments = "<rank>",
         });
         Register(new Command("collections", "List the collections (metadata held by the connected node).", CollectionsAsync));
-        Register(new Command("add", "Add a collection. Quote names with spaces: add \"my orders\".", (a, ct) => ChangeAsync(CollectionOperation.Add, a, ct))
+        Register(new Command(
+            "add", "Add a collection, with the product's settings if given. Quote names with spaces: add \"my orders\" '{\"keys\": 2}'.",
+            (a, ct) => ChangeAsync(CollectionOperation.Add, a, ct))
         {
-            Arguments = "<name>",
+            Arguments = "<name> [<settings>]",
         });
         Register(new Command("remove", "Remove a collection.", (a, ct) => ChangeAsync(CollectionOperation.Remove, a, ct))
         {
@@ -258,7 +260,8 @@ public sealed class CommandShell
         var width = metadata.Collections.Select(n => n.Length).DefaultIfEmpty(0).Max();
         foreach (var name in metadata.Collections)
         {
-            await output.WriteLineAsync($"  {name.PadRight(width)}  master {metadata.MasterOf(name)}");
+            var settings = metadata.SettingsOf(name);
+            await output.WriteLineAsync($"  {name.PadRight(width)}  master {metadata.MasterOf(name)}{(settings is null ? "" : "  " + settings)}");
         }
 
         return true;
@@ -268,13 +271,19 @@ public sealed class CommandShell
     {
         var verb = operation.ToString().ToLowerInvariant();
         var expected = operation == CollectionOperation.Rename ? 2 : 1;
-        if (arguments.Length != expected)
+        var settings = operation == CollectionOperation.Add && arguments.Length == 2 ? arguments[1] : null;
+        if (arguments.Length != expected && settings is null)
         {
-            await output.WriteLineAsync(operation == CollectionOperation.Rename ? "Usage: rename <name> <new-name>" : $"Usage: {verb} <name>");
+            await output.WriteLineAsync(operation switch
+            {
+                CollectionOperation.Rename => "Usage: rename <name> <new-name>",
+                CollectionOperation.Add => "Usage: add <name> [<settings>]",
+                _ => $"Usage: {verb} <name>",
+            });
             return true;
         }
 
-        var invalid = arguments.FirstOrDefault(a => MeshMetadata.NormalizeName(a) is null);
+        var invalid = arguments.Take(expected).FirstOrDefault(a => MeshMetadata.NormalizeName(a) is null);
         if (invalid is not null)
         {
             await output.WriteLineAsync($"'{invalid}' is not a valid collection name.");
@@ -284,7 +293,7 @@ public sealed class CommandShell
         var name = MeshMetadata.NormalizeName(arguments[0])!;
         var newName = expected == 2 ? MeshMetadata.NormalizeName(arguments[1]) : null;
         var before = client.ConnectedNode;
-        var result = await client.ChangeCollectionAsync(new CollectionChange(operation, name, newName), cancellationToken);
+        var result = await client.ChangeCollectionAsync(new CollectionChange(operation, name, newName, settings), cancellationToken);
         if (before is not null && client.ConnectedNode is { } now && now != before)
         {
             await output.WriteLineAsync(SwitchNote(before, now));
@@ -295,8 +304,9 @@ public sealed class CommandShell
         if (result.Status == CollectionChangeStatus.Done && operation == CollectionOperation.Add)
         {
             // The controller pushed the new metadata before answering, so the connected node has it.
-            var assigned = (await client.GetMetadataAsync(cancellationToken)).MasterOf(name);
-            master = assigned is null ? "" : $", master {assigned}";
+            var metadata = await client.GetMetadataAsync(cancellationToken);
+            var assigned = metadata.MasterOf(name);
+            master = (assigned is null ? "" : $", master {assigned}") + (metadata.SettingsOf(name) is { } kept ? $", settings {kept}" : "");
         }
 
         await output.WriteLineAsync(result.Status switch
@@ -315,6 +325,7 @@ public sealed class CommandShell
             CollectionChangeStatus.NotController => $"{result.Controller?.ToString() ?? "That node"} is no longer the controller; try again.",
             CollectionChangeStatus.NoQuorum => $"The controller {result.Controller} could not reach a majority of the nodes; nothing was changed.",
             CollectionChangeStatus.StorageFailed => "The controller could not save the metadata to disk; nothing was changed.",
+            CollectionChangeStatus.InvalidSettings => $"The controller refused the settings: {result.Message ?? "too long"}",
             _ => $"Unexpected status {result.Status}.",
         });
         return true;

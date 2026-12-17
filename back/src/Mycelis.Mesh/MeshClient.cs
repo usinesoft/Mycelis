@@ -323,6 +323,10 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
         var newName = change.Operation == CollectionOperation.Rename
             ? MeshMetadata.NormalizeName(change.NewName) ?? throw new ArgumentException($"'{change.NewName}' is not a valid collection name.", nameof(change))
             : null;
+        if (!MeshMetadata.IsValidSettings(change.Settings))
+        {
+            throw new ArgumentException($"Collection settings are limited to {MeshMetadata.MaxSettingsBytes} UTF-8 bytes.", nameof(change));
+        }
 
         var request = CollectionChangeMessages.SerializeRequest(change with { Name = name, NewName = newName });
         var (node, result) = await SendChangeAsync(request, cancellationToken).ConfigureAwait(false);

@@ -24,7 +24,8 @@ namespace Mycelis.Mesh;
 /// </summary>
 public sealed partial class MeshNode
 {
-    private readonly Func<string, CollectionStore> storeFactory;
+    // Creates the store of a collection from its name and settings (MeshMetadata.SettingsOf).
+    private readonly Func<string, string?, CollectionStore> storeFactory;
     private readonly MeshStorage? storage;
     private readonly MeshProduct? product;
     private readonly ConcurrentDictionary<string, CollectionState> stores = new(StringComparer.Ordinal);
@@ -688,7 +689,7 @@ public sealed partial class MeshNode
         {
             foreach (var name in saved.Collections)
             {
-                var store = storeFactory(name);
+                var store = storeFactory(name, saved.SettingsOf(name));
                 LineageSegment[] lineage = [];
                 var found = collections.Remove(name, out var collection);
                 if (found)
@@ -715,7 +716,7 @@ public sealed partial class MeshNode
         foreach (var orphan in collections.Keys)
         {
             TryDeleteSaved(orphan);
-            RemoveStore(storeFactory(orphan), orphan);
+            RemoveStore(storeFactory(orphan, null), orphan); // Only to delete its files: its settings are gone with it.
         }
 
         Volatile.Write(ref metadata, saved);
@@ -1504,7 +1505,7 @@ public sealed partial class MeshNode
                     // Added by this very metadata step: the collection is new and empty at version 0 everywhere, so the
                     // master is ready and the replicas follow it at once. Otherwise it may already hold data: catch up.
                     var isNew = oneStep && added.Contains(name);
-                    state = new CollectionState(name, storeFactory(name), isNew ? [new LineageSegment(master, 1)] : []) { Ready = isNew && master == Self };
+                    state = new CollectionState(name, storeFactory(name, current.SettingsOf(name)), isNew ? [new LineageSegment(master, 1)] : []) { Ready = isNew && master == Self };
                     stores[name] = state;
                     if (!isNew)
                     {

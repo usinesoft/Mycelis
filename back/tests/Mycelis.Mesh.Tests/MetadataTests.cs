@@ -203,6 +203,27 @@ public class MeshMetadataTests
     }
 
     [Test]
+    public void Settings_are_kept_from_add_through_rename_rebalance_and_the_wire()
+    {
+        var metadata = MeshMetadata.Initial;
+        Assert.That(metadata.TryApply(CollectionChange.Add("a", "{\"keys\":4}"), [A], out var next), Is.EqualTo(CollectionChangeStatus.Done));
+        Assert.That(next!.TryApply(CollectionChange.Add("b"), [A], out next), Is.EqualTo(CollectionChangeStatus.Done));
+        Assert.That(next!.TryApply(CollectionChange.Rename("a", "c"), [A], out next), Is.EqualTo(CollectionChangeStatus.Done));
+        var rebalanced = next!.Rebalance(Nodes)!;
+        Assert.That(MeshMetadata.TryParse(rebalanced.Serialize(), out var parsed), Is.True);
+        Assert.That(rebalanced.TryApply(CollectionChange.Remove("c"), Nodes, out var removed), Is.EqualTo(CollectionChangeStatus.Done));
+        var tooLong = rebalanced.TryApply(CollectionChange.Add("d", new string('x', MeshMetadata.MaxSettingsBytes + 1)), Nodes, out var refused);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(rebalanced.MasterOf("b"), Is.Not.EqualTo(A), "the rebalance moved a master");
+            Assert.That((parsed!.SettingsOf("c"), parsed.SettingsOf("b"), parsed.SettingsOf("a")), Is.EqualTo(("{\"keys\":4}", (string?)null, (string?)null)));
+            Assert.That(removed!.SettingsOf("c"), Is.Null);
+            Assert.That((tooLong, refused), Is.EqualTo((CollectionChangeStatus.InvalidSettings, (MeshMetadata?)null)));
+        }
+    }
+
+    [Test]
     public void Malformed_metadata_is_rejected()
     {
         var bytes = With("a", "b").Serialize();
@@ -249,9 +270,35 @@ public class CollectionChangeMessagesTests
     public void Ack_body_parses_after_the_id()
     {
         var ack = CollectionChangeMessages.SerializeAck(9, CollectionChangeStatus.NotFound, 5);
+        var refused = CollectionChangeMessages.SerializeAck(9, CollectionChangeStatus.InvalidSettings, 5, "keys: 1 to 64");
 
-        Assert.That(CollectionChangeMessages.TryParseAckBody(ack.AsSpan(sizeof(uint)), out var status, out var version), Is.True);
-        Assert.That((status, version), Is.EqualTo((CollectionChangeStatus.NotFound, 5L)));
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(CollectionChangeMessages.TryParseAckBody(ack.AsSpan(sizeof(uint)), out var status, out var version, out var message), Is.True);
+            Assert.That((status, version, message), Is.EqualTo((CollectionChangeStatus.NotFound, 5L, (string?)null)));
+            Assert.That(CollectionChangeMessages.TryParseAckBody(refused.AsSpan(sizeof(uint)), out status, out version, out message), Is.True);
+            Assert.That((status, version, message), Is.EqualTo((CollectionChangeStatus.InvalidSettings, 5L, "keys: 1 to 64")));
+        }
+    }
+
+    [Test]
+    public void Settings_and_the_reason_they_are_refused_round_trip()
+    {
+        var add = CollectionChange.Add("orders", "{\"keys\": 2}");
+        var result = new CollectionChangeResult(CollectionChangeStatus.InvalidSettings, 3, NodeAddress.Parse("127.0.0.1:6100"), "Unknown cache setting");
+        var withoutController = new CollectionChangeResult(CollectionChangeStatus.InvalidSettings, 3, null, "dropped: no controller to put it after");
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(CollectionChangeMessages.TryParseRequest(CollectionChangeMessages.SerializeRequest(add), out var parsed), Is.True);
+            Assert.That(parsed, Is.EqualTo(add));
+            Assert.That(CollectionChangeMessages.TryParseResult(CollectionChangeMessages.SerializeResult(result), out var parsedResult), Is.True);
+            Assert.That(parsedResult, Is.EqualTo(result));
+            Assert.That(CollectionChangeMessages.TryParseResult(CollectionChangeMessages.SerializeResult(withoutController), out parsedResult), Is.True);
+            Assert.That(parsedResult, Is.EqualTo(withoutController with { Message = null }));
+            Assert.That(CollectionChangeMessages.TryParseResult([.. CollectionChangeMessages.SerializeResult(result with { Status = CollectionChangeStatus.Done }), 1], out _),
+                Is.False, "only a refusal carries a reason");
+        }
     }
 
     [Test]
@@ -401,6 +448,36 @@ public class MeshMetadataReplicationTests
         {
             Assert.That(result, Is.EqualTo(new CollectionChangeResult(CollectionChangeStatus.NoQuorum, 0, mesh[0].Self)));
             Assert.That(mesh.Nodes.Select(n => n.Metadata.Version), Is.All.Zero);
+        }
+    }
+
+    /// <summary>Completes settings with a default and refuses "bad", as a product would.</summary>
+    private sealed class SettingsProduct : MeshProduct
+    {
+        public override string? PrepareSettings(MeshNode node, string collection, string? settings) =>
+            settings == "bad" ? throw new FormatException("'bad' is not a setting.") : (settings ?? "default") + " via " + node.Self;
+    }
+
+    [Test]
+    public async Task The_controller_s_product_completes_or_refuses_the_settings_of_a_new_collection(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(3, product: new SettingsProduct());
+        mesh.StartAll();
+        await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
+        await using var client = new MeshClient([mesh[2].Self], ClientOptions);
+
+        var given = await client.ChangeCollectionAsync(CollectionChange.Add("orders", "mine"), cancellationToken);
+        var defaults = await client.ChangeCollectionAsync(CollectionChange.Add("users"), cancellationToken);
+        var refused = await client.ChangeCollectionAsync(CollectionChange.Add("bad", "bad"), cancellationToken);
+        await WaitForMetadataAsync(mesh, 2, cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((given.Status, defaults.Status), Is.EqualTo((CollectionChangeStatus.Done, CollectionChangeStatus.Done)));
+            Assert.That(refused, Is.EqualTo(new CollectionChangeResult(CollectionChangeStatus.InvalidSettings, 2, mesh[0].Self, "'bad' is not a setting.")));
+            Assert.That(mesh.Nodes.Select(n => n.Metadata.SettingsOf("orders")), Is.All.EqualTo($"mine via {mesh[0].Self}"), "prepared once, on the controller");
+            Assert.That(mesh.Nodes.Select(n => n.Metadata.SettingsOf("users")), Is.All.EqualTo($"default via {mesh[0].Self}"));
+            Assert.That((await client.GetMetadataAsync(cancellationToken)).SettingsOf("orders"), Is.EqualTo($"mine via {mesh[0].Self}"));
         }
     }
 

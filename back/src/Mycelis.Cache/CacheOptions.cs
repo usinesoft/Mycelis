@@ -5,7 +5,10 @@ public sealed class CacheOptions
 {
     public const string SectionName = "Cache";
 
-    /// <summary>Keys per item in every collection (key 0 unique).</summary>
+    /// <summary>
+    /// Keys per item (key 0 unique) of a collection added without settings. A collection's own settings
+    /// (<see cref="CacheSettings"/>) are kept in the metadata when it is added, so only the controller's value counts then.
+    /// </summary>
     public int Keys { get; set; } = 3;
 
     /// <summary>

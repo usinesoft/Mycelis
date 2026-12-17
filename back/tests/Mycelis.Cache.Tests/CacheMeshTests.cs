@@ -36,7 +36,7 @@ public class CacheMeshTests
 
             await using var mesh = new MeshClient(inventory.Nodes, new MeshClientOptions { HealthCheckInterval = TimeSpan.Zero });
             var cache = new CacheClient(mesh);
-            Assert.That(await cache.EnsureCollectionAsync("orders", cancellationToken), Is.True);
+            Assert.That(await cache.EnsureCollectionAsync("orders", cancellationToken: cancellationToken), Is.True);
             await cache.PutManyAsync("orders", [.. Enumerable.Range(1, 100).Select(i => new CacheItem([i, i % 10], Encoding.UTF8.GetBytes($"order {i}")))], cancellationToken);
             await cache.PutAsync("orders", [5, 42], Encoding.UTF8.GetBytes("moved"), cancellationToken);
             await cache.DeleteAsync("orders", 15, cancellationToken);
@@ -61,6 +61,65 @@ public class CacheMeshTests
                     Assert.That(((CacheStore)node.GetStore("orders")!).Count, Is.EqualTo(99), node.Self.ToString());
                     Assert.That(node.GetItem("orders", "5")?.Indexes, Is.EqualTo(new long[] { 5, 42 }), node.Self.ToString());
                 }
+            }
+        }
+        finally
+        {
+            foreach (var node in nodes)
+            {
+                await node.DisposeAsync();
+            }
+        }
+    }
+
+    [Test, CancelAfter(30_000)]
+    public async Task Each_collection_has_its_own_key_count_set_once_by_the_controller(CancellationToken cancellationToken)
+    {
+        var inventory = new StaticNodeInventory([.. FreePorts(3).Select(p => new NodeAddress(IPAddress.Loopback, p))]);
+        // Node 0 (the controller) defaults to 2 keys, the others to 5: only the controller's default is kept.
+        MeshNode[] nodes = [.. inventory.Nodes.Order().Select((a, rank) =>
+        {
+            var product = new CacheProduct(rank == 0 ? 2 : 5);
+            return new MeshNode(a, inventory, Options, storeFactory: product.CreateStore, product: product);
+        })];
+        try
+        {
+            foreach (var node in nodes)
+            {
+                node.Start();
+            }
+
+            while (!(nodes[0].Role == NodeRole.Controller && nodes.Skip(1).All(n => n.Role == NodeRole.Slave)))
+            {
+                await Task.Delay(20, cancellationToken);
+            }
+
+            await using var mesh = new MeshClient([nodes[2].Self], new MeshClientOptions { HealthCheckInterval = TimeSpan.Zero });
+            var cache = new CacheClient(mesh);
+            Assert.That(await cache.EnsureCollectionAsync("narrow", cancellationToken: cancellationToken), Is.True);
+            Assert.That(await cache.EnsureCollectionAsync("wide", keys: 4, cancellationToken: cancellationToken), Is.True);
+            Assert.That(await cache.EnsureCollectionAsync("wide", keys: 4, cancellationToken: cancellationToken), Is.False);
+            var otherCount = await Assert.ThrowsAsync<CacheException>(() => cache.EnsureCollectionAsync("wide", keys: 3, cancellationToken: cancellationToken));
+            var tooMany = await Assert.ThrowsAsync<CacheException>(() => cache.EnsureCollectionAsync("huge", keys: 65, cancellationToken: cancellationToken));
+            while (nodes.Any(n => n.GetStore("wide") is null || n.GetStore("narrow") is null))
+            {
+                await Task.Delay(20, cancellationToken);
+            }
+
+            await cache.PutAsync("narrow", [1, 10], "n"u8.ToArray(), cancellationToken);
+            await cache.PutAsync("wide", [1, 10, 20, 30], "w"u8.ToArray(), cancellationToken);
+            var wrongWidth = await Assert.ThrowsAsync<CacheException>(() => cache.PutAsync("wide", [2, 10], "x"u8.ToArray(), cancellationToken));
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(nodes.Select(n => ((CacheStore)n.GetStore("narrow")!).KeyCount), Is.All.EqualTo(2));
+                Assert.That(nodes.Select(n => ((CacheStore)n.GetStore("wide")!).KeyCount), Is.All.EqualTo(4));
+                Assert.That(nodes.Select(n => n.Metadata.SettingsOf("narrow")), Is.All.EqualTo("{\"keys\":2}"));
+                Assert.That((await cache.KeyCountAsync("wide", cancellationToken), await cache.KeyCountAsync("none", cancellationToken)), Is.EqualTo((4, (int?)null)));
+                Assert.That(otherCount!.Message, Does.Contain("4 keys"));
+                Assert.That(tooMany!.Message, Does.Contain("InvalidSettings").And.Contain("1 to 64"));
+                Assert.That(wrongWidth, Is.Not.Null);
+                Assert.That((await cache.QueryAsync("wide", 3, 30, 30, cancellationToken: cancellationToken)).Single().Key, Is.EqualTo(1));
             }
         }
         finally
@@ -173,7 +232,7 @@ public class CacheMeshTests
     {
         try
         {
-            await cache.EnsureCollectionAsync(collection, cancellationToken);
+            await cache.EnsureCollectionAsync(collection, cancellationToken: cancellationToken);
             return true;
         }
         catch (Exception e) when (e is CacheException or MeshClientException)

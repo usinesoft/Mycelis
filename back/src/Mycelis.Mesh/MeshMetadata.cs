@@ -5,8 +5,8 @@ using System.Text;
 namespace Mycelis.Mesh;
 
 /// <summary>
-/// Metadata shared by all nodes of the mesh: a version, the list of collections and the master of each collection (the
-/// node that manages the collection's data changes). Immutable: a change makes a new instance with the next version.
+/// Metadata shared by all nodes of the mesh: a version, the list of collections, the master of each collection (the
+/// node that manages the collection's data changes) and its settings (the product's, given when it was added). Immutable: a change makes a new instance with the next version.
 /// Only the controller changes it (<see cref="MeshNode.ExecuteCollectionChangeAsync"/>, and rebalancing the masters),
 /// and it is replicated to every node.
 /// </summary>
@@ -15,16 +15,21 @@ public sealed class MeshMetadata
     /// <summary>Largest collection name, in UTF-8 bytes.</summary>
     public const int MaxNameBytes = 256;
 
-    private readonly NodeAddress[] masters;
+    /// <summary>Largest collection settings, in UTF-8 bytes.</summary>
+    public const int MaxSettingsBytes = 4096;
 
-    private MeshMetadata(long version, string[] collections, NodeAddress[] masters)
+    private readonly NodeAddress[] masters;
+    private readonly string?[] settings;
+
+    private MeshMetadata(long version, string[] collections, NodeAddress[] masters, string?[] settings)
     {
         Version = version;
         Collections = collections;
         this.masters = masters;
+        this.settings = settings;
     }
 
-    public static MeshMetadata Initial { get; } = new(0, [], []);
+    public static MeshMetadata Initial { get; } = new(0, [], [], []);
 
     public long Version { get; }
 
@@ -54,6 +59,19 @@ public sealed class MeshMetadata
         var index = IndexOf(name);
         return index < 0 ? null : masters[index];
     }
+
+    /// <summary>
+    /// The settings collection <paramref name="name"/> was added with, as its product completed them, or null if it
+    /// has none or there is no such collection. They never change: a rename keeps them.
+    /// </summary>
+    public string? SettingsOf(string name)
+    {
+        var index = IndexOf(name);
+        return index < 0 ? null : settings[index];
+    }
+
+    /// <summary>Whether <paramref name="settings"/> can be stored: null, or at most <see cref="MaxSettingsBytes"/> UTF-8 bytes.</summary>
+    public static bool IsValidSettings(string? settings) => settings is null || Encoding.UTF8.GetByteCount(settings) <= MaxSettingsBytes;
 
     /// <summary>The collections <paramref name="node"/> is master of, in creation order.</summary>
     public IReadOnlyList<string> CollectionsOf(NodeAddress node) =>
@@ -116,7 +134,7 @@ public sealed class MeshMetadata
             changed = true;
         }
 
-        return changed ? new MeshMetadata(Version + 1, [.. Collections], next) : null;
+        return changed ? new MeshMetadata(Version + 1, [.. Collections], next, settings) : null;
     }
 
     private static Dictionary<NodeAddress, int> LoadOf(NodeAddress[] masters, IReadOnlyList<NodeAddress> nodes)
@@ -156,6 +174,7 @@ public sealed class MeshMetadata
 
         string[] next;
         NodeAddress[] nextMasters = masters;
+        string?[] nextSettings = settings;
         switch (change.Operation)
         {
             case CollectionOperation.Add:
@@ -169,8 +188,14 @@ public sealed class MeshMetadata
                     throw new ArgumentException("A new collection needs at least one node to be its master.", nameof(nodes));
                 }
 
+                if (!IsValidSettings(change.Settings))
+                {
+                    return CollectionChangeStatus.InvalidSettings;
+                }
+
                 next = [.. Collections, name];
                 nextMasters = [.. masters, LeastLoaded(LoadOf(masters, nodes), nodes)];
+                nextSettings = [.. settings, change.Settings];
                 break;
 
             case CollectionOperation.Remove:
@@ -182,6 +207,7 @@ public sealed class MeshMetadata
                 var removed = IndexOf(name);
                 next = [.. Collections.Where((_, i) => i != removed)];
                 nextMasters = [.. masters.Where((_, i) => i != removed)];
+                nextSettings = [.. settings.Where((_, i) => i != removed)];
                 break;
 
             case CollectionOperation.Rename:
@@ -208,13 +234,13 @@ public sealed class MeshMetadata
                 return CollectionChangeStatus.InvalidName;
         }
 
-        updated = new MeshMetadata(Version + 1, next, nextMasters);
+        updated = new MeshMetadata(Version + 1, next, nextMasters, nextSettings);
         return CollectionChangeStatus.Done;
     }
 
     /// <summary>
-    /// Layout (little-endian): version (int64), count (int32), then per collection its name (see <see cref="WriteName"/>)
-    /// and its master (address length, address bytes, port).
+    /// Layout (little-endian): version (int64), count (int32), then per collection its name (see <see cref="WriteName"/>),
+    /// its master (address length, address bytes, port) and its settings (0 for none, or 1, UTF-8 length (uint16), bytes).
     /// </summary>
     internal byte[] Serialize()
     {
@@ -228,6 +254,7 @@ public sealed class MeshMetadata
         {
             WriteName(stream, Collections[i]);
             stream.Write(address[..WireFormat.WriteAddress(address, masters[i])]);
+            WriteSettings(stream, settings[i]);
         }
 
         return stream.ToArray();
@@ -251,9 +278,11 @@ public sealed class MeshMetadata
 
         var names = new string[count];
         var masters = new NodeAddress[count];
+        var settings = new string?[count];
         for (var i = 0; i < count; i++)
         {
-            if (!TryReadName(ref rest, out var name) || NormalizeName(name) != name || !WireFormat.TryReadAddress(ref rest, out var master))
+            if (!TryReadName(ref rest, out var name) || NormalizeName(name) != name || !WireFormat.TryReadAddress(ref rest, out var master)
+                || !TryReadSettings(ref rest, out settings[i]))
             {
                 return false;
             }
@@ -267,24 +296,77 @@ public sealed class MeshMetadata
             return false;
         }
 
-        metadata = new MeshMetadata(version, names, masters);
+        metadata = new MeshMetadata(version, names, masters, settings);
         return true;
     }
 
     /// <summary>
     /// Metadata read back from storage: null if a name is invalid or appears twice, or the version is negative.
     /// </summary>
-    internal static MeshMetadata? TryCreate(long version, IReadOnlyList<(string Name, NodeAddress Master)> collections)
+    internal static MeshMetadata? TryCreate(long version, IReadOnlyList<(string Name, NodeAddress Master, string? Settings)> collections)
     {
         ArgumentNullException.ThrowIfNull(collections);
         if (version < 0
-            || collections.Any(c => c.Master is null || NormalizeName(c.Name) != c.Name)
+            || collections.Any(c => c.Master is null || NormalizeName(c.Name) != c.Name || !IsValidSettings(c.Settings))
             || collections.Select(c => c.Name).Distinct(StringComparer.Ordinal).Count() != collections.Count)
         {
             return null;
         }
 
-        return new MeshMetadata(version, [.. collections.Select(c => c.Name)], [.. collections.Select(c => c.Master)]);
+        return new MeshMetadata(
+            version, [.. collections.Select(c => c.Name)], [.. collections.Select(c => c.Master)], [.. collections.Select(c => c.Settings)]);
+    }
+
+    /// <summary>Settings on the wire: 0 for none, or 1, UTF-8 byte length (uint16), then the bytes.</summary>
+    internal static void WriteSettings(Stream stream, string? settings)
+    {
+        if (settings is null)
+        {
+            stream.WriteByte(0);
+            return;
+        }
+
+        var bytes = Encoding.UTF8.GetBytes(settings);
+        if (bytes.Length > MaxSettingsBytes)
+        {
+            throw new ArgumentException($"Collection settings are limited to {MaxSettingsBytes} UTF-8 bytes.", nameof(settings));
+        }
+
+        Span<byte> header = stackalloc byte[1 + sizeof(ushort)];
+        header[0] = 1;
+        BinaryPrimitives.WriteUInt16LittleEndian(header[1..], (ushort)bytes.Length);
+        stream.Write(header);
+        stream.Write(bytes);
+    }
+
+    internal static bool TryReadSettings(ref ReadOnlySpan<byte> source, out string? settings)
+    {
+        settings = null;
+        if (source.IsEmpty || source[0] > 1)
+        {
+            return false;
+        }
+
+        if (source[0] == 0)
+        {
+            source = source[1..];
+            return true;
+        }
+
+        if (source.Length < 1 + sizeof(ushort))
+        {
+            return false;
+        }
+
+        var length = BinaryPrimitives.ReadUInt16LittleEndian(source[1..]);
+        if (length > MaxSettingsBytes || source.Length < 1 + sizeof(ushort) + length)
+        {
+            return false;
+        }
+
+        settings = Encoding.UTF8.GetString(source.Slice(1 + sizeof(ushort), length));
+        source = source[(1 + sizeof(ushort) + length)..];
+        return true;
     }
 
     /// <summary>A name on the wire: UTF-8 byte length (uint16), then the bytes.</summary>

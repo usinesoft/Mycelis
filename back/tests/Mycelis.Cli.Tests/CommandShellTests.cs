@@ -356,13 +356,13 @@ public class CommandShellTests
     {
         var metadata = MeshMetadata.Initial;
         metadata.TryApply(CollectionChange.Add("orders"), [Node0, Node1], out metadata);
-        metadata!.TryApply(CollectionChange.Add("my users"), [Node0, Node1], out metadata);
+        metadata!.TryApply(CollectionChange.Add("my users", "{\"keys\":2}"), [Node0, Node1], out metadata);
         var (shell, output) = CreateShell(new FakeClient { ConnectedNode = Node1, Metadata = metadata! });
 
         await shell.ExecuteAsync("collections", CancellationToken.None);
 
         Assert.That(output.ToString().ReplaceLineEndings("\n"), Is.EqualTo(
-            "Metadata v2 on 127.0.0.1:6101: 2 collections\n  orders    master 127.0.0.1:6100\n  my users  master 127.0.0.1:6101\n"));
+            "Metadata v2 on 127.0.0.1:6101: 2 collections\n  orders    master 127.0.0.1:6100\n  my users  master 127.0.0.1:6101  {\"keys\":2}\n"));
     }
 
     [TestCase("add orders", CollectionOperation.Add, "orders", null, "Collection 'orders' added (metadata v3, controller 127.0.0.1:6100).")]
@@ -383,6 +383,21 @@ public class CommandShellTests
         }
     }
 
+    [Test]
+    public async Task Add_sends_the_settings_and_explains_a_refusal()
+    {
+        var client = new FakeClient { ChangeResult = new CollectionChangeResult(CollectionChangeStatus.InvalidSettings, 3, Node0, "\"keys\" is a whole number from 1 to 64.") };
+        var (shell, output) = CreateShell(client);
+
+        await shell.ExecuteAsync("add orders '{\"keys\": 99}'", CancellationToken.None);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(client.Changes, Is.EqualTo(new[] { CollectionChange.Add("orders", "{\"keys\": 99}") }));
+            Assert.That(output.ToString().TrimEnd(), Is.EqualTo("The controller refused the settings: \"keys\" is a whole number from 1 to 64."));
+        }
+    }
+
     [TestCase(CollectionChangeStatus.AlreadyExists, "A collection named 'b' already exists.")]
     [TestCase(CollectionChangeStatus.NotFound, "No collection named 'a'.")]
     [TestCase(CollectionChangeStatus.NoController, "127.0.0.1:6101 sees no controller")]
@@ -397,8 +412,9 @@ public class CommandShellTests
         Assert.That(output.ToString(), Does.StartWith(expected));
     }
 
-    [TestCase("add", "Usage: add <name>")]
-    [TestCase("add a b", "Usage: add <name>")]
+    [TestCase("add", "Usage: add <name> [<settings>]")]
+    [TestCase("add a b c", "Usage: add <name> [<settings>]")]
+    [TestCase("remove a b", "Usage: remove <name>")]
     [TestCase("rename a", "Usage: rename <name> <new-name>")]
     [TestCase("add \"  \"", "'  ' is not a valid collection name.")]
     [TestCase("add \"open", "Unbalanced quote.")]

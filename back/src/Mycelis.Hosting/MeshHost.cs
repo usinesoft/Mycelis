@@ -8,8 +8,11 @@ public sealed class MeshHostOptions
     /// <summary>The product's hooks, plugged into the node.</summary>
     public MeshProduct? Product { get; init; }
 
-    /// <summary>Creates the store of a collection; default <see cref="MemoryCollectionStore"/>.</summary>
-    public Func<string, CollectionStore>? StoreFactory { get; init; }
+    /// <summary>
+    /// Creates the store of a collection from its name and settings (<see cref="MeshMetadata.SettingsOf"/>, as the
+    /// product prepared them); default <see cref="MemoryCollectionStore"/>.
+    /// </summary>
+    public Func<string, string?, CollectionStore>? StoreFactory { get; init; }
 
     /// <summary>
     /// Creates the node's storage in its data directory (<c>Mesh:DataDirectory</c>, one folder per node); default
