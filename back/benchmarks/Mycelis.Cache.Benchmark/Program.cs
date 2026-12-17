@@ -1,7 +1,8 @@
-// The same workload against a Mycelis cache mesh or a Redis server.
+// The same workload against a Mycelis cache mesh, a Redis server or FrozenCache servers.
 //
 //   dotnet run -c Release --project benchmarks/Mycelis.Cache.Benchmark -- --target mycelis --endpoints 127.0.0.1:6300,127.0.0.1:6301,127.0.0.1:6302
 //   dotnet run -c Release --project benchmarks/Mycelis.Cache.Benchmark -- --target redis --endpoints myserver:6379   (password: REDIS_PASSWORD)
+//   dotnet run -c Release --project benchmarks/Mycelis.Cache.Benchmark -- --target frozencache --keys 2 --endpoints localhost:5123,localhost:5124,localhost:5125
 //
 //   --items N         items loaded (default 1000000); ids 0..N-1, customer = N/20 customers (skewed), day = 3650 days
 //   --value N         average value size in bytes (default 200, uniform from N/2 to 3N/2)
@@ -9,23 +10,30 @@
 //   --seconds N       duration of each run (default 10)
 //   --batch N         items per load batch (default 1000)
 //   --no-load         skip the load (the data is already there)
-//   --keys N          Mycelis: keys per item, 2 (id, customer) or 3 (id, customer, day; default); the collection is created with it
+//   --keys N          Mycelis and FrozenCache: keys per item, 2 (id, customer) or 3 (id, customer, day; default); the collection is created with it
 //   --replica-reads   Mycelis: gets and queries answered by every node from its copy (spread), not only by the master
 //
 // A Mycelis put is confirmed once the master applied it and a replica holds it; a Redis put once the server has it in
-// memory (no replication, no persistence wait).
+// memory (no replication, no persistence wait). FrozenCache is loaded by one feed of the whole data set, streamed to
+// every server in parallel (a new version, switched in once complete); it has no puts, so their runs are skipped.
 
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using Mycelis.Cache.Benchmark;
 using Mycelis.Mesh;
+
+// Windows 11 throttles processes without a visible window (EcoQoS: E-cores, low clocks), which cut every local
+// setup to ~90K gets/s here; the servers need the same (see results/).
+PowerThrottling.Disable();
 
 var options = Options.Parse(args);
 await using ITarget target = options.Target switch
 {
     "mycelis" => await MycelisTarget.ConnectAsync(await ResolveAsync(options.Endpoints), options.Concurrency, options.ReplicaReads, options.Keys),
     "redis" => await RedisTarget.ConnectAsync(options.Endpoints[0], Environment.GetEnvironmentVariable("REDIS_PASSWORD")),
-    _ => throw new ArgumentException("--target mycelis | redis"),
+    "frozencache" => await FrozenCacheTarget.ConnectAsync(options.Endpoints, options.Concurrency, options.Keys),
+    _ => throw new ArgumentException("--target mycelis | redis | frozencache"),
 };
 
 var data = new Data(options.Items, options.ValueSize);
@@ -35,7 +43,14 @@ Console.WriteLine($"- {options.Items:N0} items, values {options.ValueSize / 2}-{
 Console.WriteLine($"- client: {Environment.ProcessorCount} logical processors, .NET {Environment.Version}, endpoints {string.Join(", ", options.Endpoints)}");
 Console.WriteLine();
 
-if (options.Load)
+if (options.Load && target is IFeedTarget feeder)
+{
+    var clock = Stopwatch.StartNew();
+    await feeder.FeedAsync(Enumerable.Range(0, options.Items).Select(data.Item));
+    Console.WriteLine($"Feed: {options.Items:N0} items in {clock.Elapsed.TotalSeconds:0.0} s ({options.Items / clock.Elapsed.TotalSeconds:N0} items/s, one streamed feed to every server).");
+    Console.WriteLine();
+}
+else if (options.Load)
 {
     if (target is RedisTarget redis)
     {
@@ -73,6 +88,11 @@ Console.WriteLine("| operation | ops/s | items/op | p50 | p99 | p99.9 | max | er
 Console.WriteLine("|---|---:|---:|---:|---:|---:|---:|---:|");
 await RunAsync("get by id", async (random, _) => await target.GetAsync(random.NextInt64(options.Items)) >= 0 ? 1 : 0);
 await RunAsync("query by customer", (random, _) => target.QueryAsync(data.Customer(random.NextInt64(options.Items))));
+if (!target.SupportsPuts)
+{
+    return;
+}
+
 await RunAsync("put (replace value)", async (random, _) =>
 {
     var id = random.NextInt64(options.Items);
@@ -209,5 +229,34 @@ internal sealed record Options(string Target, string[] Endpoints, int Items, int
         }
 
         return options.Endpoints.Length == 0 ? throw new ArgumentException("--endpoints is needed") : options;
+    }
+}
+
+/// <summary>Opts this process out of Windows power throttling (EcoQoS), so it is not moved to efficiency cores.</summary>
+internal static partial class PowerThrottling
+{
+    public static void Disable()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            // ProcessPowerThrottling = 4; control execution speed (1) and timer resolution (4); state 0 = never throttle.
+            var state = new State { Version = 1, ControlMask = 5, StateMask = 0 };
+            _ = SetProcessInformation(GetCurrentProcess(), 4, ref state, (uint)Marshal.SizeOf<State>());
+        }
+    }
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetProcessInformation(nint process, int informationClass, ref State information, uint size);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial nint GetCurrentProcess();
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct State
+    {
+        public uint Version;
+        public uint ControlMask;
+        public uint StateMask;
     }
 }

@@ -1,14 +1,17 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- Load client for the cache experiment: the same workload against a Mycelis cache mesh or a Redis server. -->
+  <!-- Load client for the cache experiment: the same workload against a Mycelis cache mesh, a Redis server or
+       FrozenCache servers (its client must match the servers' version). -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <ServerGarbageCollection>true</ServerGarbageCollection>
     <TieredPGO>true</TieredPGO>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="StackExchange.Redis" />
+    <PackageReference Include="FrozenCache.Client" />
   </ItemGroup>
 
   <ItemGroup>

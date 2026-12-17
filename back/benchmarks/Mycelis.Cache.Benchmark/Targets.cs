@@ -1,4 +1,5 @@
 using System.Globalization;
+using CacheClient;
 using Mycelis.Cache;
 using Mycelis.Mesh;
 using StackExchange.Redis;
@@ -21,6 +22,63 @@ internal interface ITarget : IAsyncDisposable
 
     /// <summary>Replaces the value of an item, keys unchanged.</summary>
     Task PutAsync(long id, long customer, long day, byte[] value);
+
+    /// <summary>Whether <see cref="PutAsync"/> exists (else the put and mixed runs are skipped).</summary>
+    bool SupportsPuts => true;
+}
+
+/// <summary>A target loaded by one streamed feed of the whole data set rather than by batches.</summary>
+internal interface IFeedTarget : ITarget
+{
+    /// <summary>Replaces the whole content with <paramref name="items"/> (enumerated once, lazily).</summary>
+    Task FeedAsync(IEnumerable<(long Id, long Customer, long Day, byte[] Value)> items);
+}
+
+/// <summary>
+/// FrozenCache servers as independent replicas, through its <see cref="Aggregator"/>: a feed streams the whole data
+/// set to every replica in parallel and completes once each has indexed it; reads go round robin to the replicas on
+/// the latest version. Values are raw bytes (a pass-through serializer); no single-item writes.
+/// </summary>
+internal sealed class FrozenCacheTarget(Aggregator aggregator, int keys) : IFeedTarget
+{
+    private const string Collection = "bench";
+
+    /// <summary>The typed item the aggregator feeds: keys, and the value as is.</summary>
+    private sealed record Item(long Id, long Customer, long Day, byte[] Value);
+
+    public string Name => $"FrozenCache, {keys} keys";
+
+    public bool SupportsPuts => false;
+
+    public static async Task<FrozenCacheTarget> ConnectAsync(IEnumerable<string> endpoints, int connections, int keys)
+    {
+        var servers = endpoints.Select(e => e.Split(':') is [var host, var port]
+            ? (host, int.Parse(port, CultureInfo.InvariantCulture))
+            : throw new ArgumentException($"{e}: host:port expected")).ToArray();
+        var aggregator = new Aggregator(connections, servers);
+        string[] secondary = keys == 2 ? ["customer"] : ["customer", "day"];
+        await aggregator.DeclareCollection(Collection, "id", secondary).ConfigureAwait(false);
+        Func<Item, long>[] generators = keys == 2 ? [i => i.Id, i => i.Customer] : [i => i.Id, i => i.Customer, i => i.Day];
+        aggregator.RegisterTypedCollection(Collection, i => i.Value, bytes => new Item(0, 0, 0, bytes), generators);
+        return new FrozenCacheTarget(aggregator, keys);
+    }
+
+    public Task FeedAsync(IEnumerable<(long Id, long Customer, long Day, byte[] Value)> items) =>
+        aggregator.FeedCollection(Collection, items.Select(i => new Item(i.Id, i.Customer, i.Day, i.Value)));
+
+    public Task LoadAsync(IReadOnlyList<(long Id, long Customer, long Day, byte[] Value)> items) =>
+        throw new NotSupportedException("FrozenCache is loaded by a feed.");
+
+    public async Task<int> GetAsync(long id) =>
+        (await aggregator.QueryRawDataByPrimaryKey(Collection, id).ConfigureAwait(false)) is [var value, ..] ? value.Length : -1;
+
+    public async Task<int> QueryAsync(long customer) =>
+        (await aggregator.QueryBySecondaryKey<Item>(Collection, "customer", customer).ConfigureAwait(false)).Count;
+
+    public Task PutAsync(long id, long customer, long day, byte[] value) =>
+        throw new NotSupportedException("FrozenCache has no single-item writes.");
+
+    public async ValueTask DisposeAsync() => await aggregator.DisposeAsync().ConfigureAwait(false);
 }
 
 /// <summary>
