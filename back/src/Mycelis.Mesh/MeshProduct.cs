@@ -11,7 +11,8 @@ namespace Mycelis.Mesh;
 /// <item><see cref="HandleRequestAsync"/> answers the product's own requests (<see cref="MeshClient.RequestAsync"/>),
 /// routed to the master of their collection like data reads.</item>
 /// </list>
-/// <see cref="PrepareSettings"/> runs on the controller instead, when a collection is added.
+/// <see cref="PrepareSettings"/> runs on the controller instead, when a collection is added. A read the product allows
+/// on replicas (<see cref="CanServeFromReplica"/>) may run on any node holding the collection.
 /// The node is given to both so they can read local data: <see cref="MeshNode.GetItems"/>,
 /// <see cref="MeshNode.GetEntry"/>, <see cref="MeshNode.GetDataVersion"/>. These read this node's copy: the latest
 /// for the collection concerned, possibly behind the masters for other collections.
@@ -42,12 +43,48 @@ public abstract class MeshProduct
     /// </summary>
     public virtual Task<ProductReply> HandleRequestAsync(MeshNode node, ProductRequest request, CancellationToken cancellationToken) =>
         Task.FromResult(ProductReply.UnknownOperation);
+
+    /// <summary>
+    /// Whether <paramref name="operation"/> is a read that any node holding the collection may answer from its own copy
+    /// (<see cref="ReadFrom.Replica"/>): <see cref="HandleRequestAsync"/> then runs there, on data possibly behind the
+    /// master's, not Ready-checked. It must only read, and only this node's data. Default: none.
+    /// </summary>
+    public virtual bool CanServeFromReplica(string operation) => false;
 }
 
-/// <summary>A product's request: routed to the master of <paramref name="Collection"/>, which runs the operation.</summary>
+/// <summary>
+/// A product's request: routed to the master of <paramref name="Collection"/>, which runs the operation, or, for a
+/// read the product allows there (<see cref="MeshProduct.CanServeFromReplica"/>) and <see cref="ReadFrom"/>
+/// <see cref="Mesh.ReadFrom.Replica"/>, run by the node that receives it on its own copy.
+/// </summary>
 /// <param name="Operation">The product's name for what to do (not empty).</param>
 /// <param name="Body">The operation's arguments, in the product's own format.</param>
-public sealed record ProductRequest(string Collection, string Operation, byte[] Body);
+public sealed record ProductRequest(string Collection, string Operation, byte[] Body)
+{
+    /// <summary>Which copy may answer. Default: the master's.</summary>
+    public ReadFrom ReadFrom { get; init; } = ReadFrom.Master;
+
+    /// <summary>
+    /// With <see cref="Mesh.ReadFrom.Replica"/>: the oldest data version the answer may come from (such as the version of
+    /// the caller's last change, to read its own writes); a replica that is behind routes the request to the master.
+    /// 0: any.
+    /// </summary>
+    public long MinVersion { get; init; }
+}
+
+/// <summary>Which copy of a collection answers a product request.</summary>
+public enum ReadFrom : byte
+{
+    /// <summary>The master, once caught up: the latest data.</summary>
+    Master = 0,
+
+    /// <summary>
+    /// The node that receives the request, from its own copy, when the product allows the operation there; it may be
+    /// slightly behind the master (see <see cref="ProductRequest.MinVersion"/>). Otherwise the master. The client spreads
+    /// these over the closest nodes.
+    /// </summary>
+    Replica = 1,
+}
 
 /// <summary>Status of a product request.</summary>
 public enum ProductStatus : byte

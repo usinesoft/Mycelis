@@ -149,6 +149,20 @@ public interface IMeshClient
     /// <exception cref="ArgumentException">The collection name is not valid, the operation is empty, or the request is too large.</exception>
     /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
     Task<ProductResult> RequestAsync(string collection, string operation, byte[] body, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Sends a product request with its read preference: <see cref="ReadFrom.Master"/> as
+    /// <see cref="RequestAsync(string, string, byte[], CancellationToken)"/>; <see cref="ReadFrom.Replica"/> to one of
+    /// the closest usable nodes (spread over them), which answers from its own copy when it can. The default
+    /// implementation ignores the preference and asks the master.
+    /// </summary>
+    /// <exception cref="ArgumentException">The collection name is not valid, the operation is empty, or the request is too large.</exception>
+    /// <exception cref="MeshClientException">No node is available or the request failed.</exception>
+    Task<ProductResult> RequestAsync(ProductRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return RequestAsync(request.Collection, request.Operation, request.Body, cancellationToken);
+    }
 }
 
 /// <summary>
@@ -418,18 +432,55 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
             ParseQuery, r => (r.Status, r.Master), cancellationToken);
     }
 
-    public Task<ProductResult> RequestAsync(string collection, string operation, byte[] body, CancellationToken cancellationToken = default)
+    public Task<ProductResult> RequestAsync(string collection, string operation, byte[] body, CancellationToken cancellationToken = default) =>
+        RequestAsync(new ProductRequest(collection, operation, body), cancellationToken);
+
+    public async Task<ProductResult> RequestAsync(ProductRequest request, CancellationToken cancellationToken = default)
     {
-        ArgumentException.ThrowIfNullOrEmpty(operation);
-        ArgumentNullException.ThrowIfNull(body);
-        var request = DataMessages.SerializeProductRequest(new ProductRequest(ValidCollection(collection), operation, body));
-        if (request.Length + 1L > options.MaxMessageSize)
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentException.ThrowIfNullOrEmpty(request.Operation, nameof(request));
+        ArgumentNullException.ThrowIfNull(request.Body, nameof(request));
+        ArgumentOutOfRangeException.ThrowIfNegative(request.MinVersion, nameof(request));
+        var name = ValidCollection(request.Collection);
+        var body = DataMessages.SerializeProductRequest(request with { Collection = name });
+        if (body.Length + 1L > options.MaxMessageSize)
         {
-            throw new ArgumentException($"The request ({request.Length} bytes) exceeds the {options.MaxMessageSize}-byte message limit.", nameof(body));
+            throw new ArgumentException($"The request ({body.Length} bytes) exceeds the {options.MaxMessageSize}-byte message limit.", nameof(request));
         }
 
-        return SendDataAsync(MeshMetadata.NormalizeName(collection)!, MessageKind.ProductRequest, request, MessageKind.ProductResponse,
-            ParseProduct, r => (AsDataStatus(r.Status), r.Master), cancellationToken);
+        if (request.ReadFrom == ReadFrom.Master)
+        {
+            return await SendDataAsync(name, MessageKind.ProductRequest, body, MessageKind.ProductResponse,
+                ParseProduct, r => (AsDataStatus(r.Status), r.Master), cancellationToken).ConfigureAwait(false);
+        }
+
+        // From a replica: whichever node answers does it (or routes it to the master), so no learned master is used.
+        await LocateAsync(cancellationToken).ConfigureAwait(false);
+        var (node, response) = await SendAsync(ReplicaOrder(), MessageKind.ProductRequest, body, MessageKind.ProductResponse, cancellationToken)
+            .ConfigureAwait(false);
+        var result = ParseProduct(node, response);
+        LearnMaster(name, (AsDataStatus(result.Status), result.Master));
+        return result;
+    }
+
+    private int nextReplica;
+
+    /// <summary>
+    /// For reads from replicas: the usable nodes of the best closeness, starting at the next one in turn so that reads
+    /// spread over them, then every other node as <see cref="HomeOrder"/> has them.
+    /// </summary>
+    private NodeAddress[] ReplicaOrder()
+    {
+        var order = HomeOrder();
+        if (order.Length == 0 || IsUnusable(order[0]))
+        {
+            return order;
+        }
+
+        var best = Closeness(order[0]);
+        var nearest = order.TakeWhile(n => !IsUnusable(n) && Closeness(n) == best).Order().ToArray();
+        var start = (int)((uint)Interlocked.Increment(ref nextReplica) % (uint)nearest.Length);
+        return [.. nearest[start..], .. nearest[..start], .. order.Except(nearest)];
     }
 
     private static ProductResult ParseProduct(NodeAddress node, byte[] response) =>

@@ -897,6 +897,8 @@ public sealed partial class MeshNode
     /// <summary>
     /// Runs a product request (<see cref="MeshProduct.HandleRequestAsync"/>) on the master of its collection: here if
     /// this node is the master, otherwise by routing it there and waiting up to <see cref="MeshOptions.ForwardTimeout"/>.
+    /// A read from a replica (<see cref="ReadFrom.Replica"/>) runs here on this node's copy when it can
+    /// (<see cref="TryServeFromReplicaAsync"/>), else on the master likewise.
     /// </summary>
     public async Task<ProductResult> RequestAsync(ProductRequest request, CancellationToken cancellationToken = default)
     {
@@ -905,6 +907,12 @@ public sealed partial class MeshNode
         if (master is null)
         {
             return new ProductResult(ProductStatus.UnknownCollection, 0, null, []);
+        }
+
+        if (master != Self && request.ReadFrom == ReadFrom.Replica
+            && await TryServeFromReplicaAsync(request, cancellationToken).ConfigureAwait(false) is { } local)
+        {
+            return local with { Master = master };
         }
 
         if (master == Self)
@@ -922,6 +930,55 @@ public sealed partial class MeshNode
         return ack is not null && DataMessages.TryParseProductAckBody(ack, out var ackStatus, out var ackVersion, out var ackBody)
             ? new ProductResult(ackStatus, ackVersion, master, ackBody)
             : new ProductResult(ProductStatus.Unreachable, GetDataVersion(request.Collection) ?? 0, master, []);
+    }
+
+    private long replicaReads;
+
+    /// <summary>Product reads this node answered from its own copy as a replica (<see cref="ReadFrom.Replica"/>), since it started.</summary>
+    public long ReplicaReads => Interlocked.Read(ref replicaReads);
+
+    /// <summary>
+    /// Serves a read from this node's copy, as a replica, if the product allows the operation there, this node is
+    /// active (an inactive node gets no changes), its copy holds data (some master's lineage: not a store still
+    /// waiting for its first sync) and is at least <see cref="ProductRequest.MinVersion"/>. Null otherwise: the
+    /// request then goes to the master.
+    /// </summary>
+    private async Task<ProductResult?> TryServeFromReplicaAsync(ProductRequest request, CancellationToken cancellationToken)
+    {
+        if (product is null || !IsActive || !product.CanServeFromReplica(request.Operation)
+            || !stores.TryGetValue(request.Collection, out var state))
+        {
+            return null;
+        }
+
+        var (version, lineage) = ReadVersionAndLineage(state);
+        if (lineage.Length == 0 || version < request.MinVersion)
+        {
+            return null;
+        }
+
+        Interlocked.Increment(ref replicaReads);
+        var reply = await RunProductAsync(request, cancellationToken).ConfigureAwait(false);
+        return new ProductResult(reply.Status, version, null, reply.Body);
+    }
+
+    /// <summary>Runs the product's handler; an exception becomes Failed, an answer over one frame TooLarge.</summary>
+    private async Task<ProductReply> RunProductAsync(ProductRequest request, CancellationToken cancellationToken)
+    {
+        ProductReply reply;
+        try
+        {
+            reply = await product!.HandleRequestAsync(this, request, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            logger.LogError(e, "{Collection}: product operation {Operation} failed", request.Collection, request.Operation);
+            reply = ProductReply.Failed(e.Message);
+        }
+
+        // The forwarded answer is the biggest frame: kind + id + status + version + body, plus the master's address for a client.
+        var size = 1L + sizeof(uint) + 1 + sizeof(long) + WireFormat.MaxAddressSize + reply.Body.Length;
+        return size > options.MaxMessageSize ? new ProductReply(ProductStatus.TooLarge, []) : reply;
     }
 
     /// <summary>
@@ -947,20 +1004,8 @@ public sealed partial class MeshNode
             return (ProductStatus.UnknownOperation, version, []);
         }
 
-        ProductReply reply;
-        try
-        {
-            reply = await product.HandleRequestAsync(this, request, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            logger.LogError(e, "{Collection}: product operation {Operation} failed", request.Collection, request.Operation);
-            reply = ProductReply.Failed(e.Message);
-        }
-
-        // The forwarded answer is the biggest frame: kind + id + status + version + body, plus the master's address for a client.
-        var size = 1L + sizeof(uint) + 1 + sizeof(long) + WireFormat.MaxAddressSize + reply.Body.Length;
-        return size > options.MaxMessageSize ? (ProductStatus.TooLarge, version, []) : (reply.Status, version, reply.Body);
+        var reply = await RunProductAsync(request, cancellationToken).ConfigureAwait(false);
+        return (reply.Status, version, reply.Body);
     }
 
     private void OnForwardedProductRequest(PeerConnection connection, ReadOnlySpan<byte> body)

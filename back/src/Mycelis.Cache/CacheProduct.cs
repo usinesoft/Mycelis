@@ -6,8 +6,9 @@ namespace Mycelis.Cache;
 
 /// <summary>
 /// The cache product's hooks: every collection is a <see cref="CacheStore"/> (<see cref="CreateStore"/> is the node's
-/// store factory) with its own <see cref="CacheSettings"/> (key count), given when it is added, and the reads are product requests answered on the collection's master from a lock-free snapshot,
-/// so they never wait for a change. Changes are the mesh's own puts and deletes (<see cref="CacheClient"/>).
+/// store factory) with its own <see cref="CacheSettings"/> (key count), given when it is added, and the reads are product
+/// requests answered from a lock-free snapshot, so they never wait for a change: on the collection's master, or on any
+/// node's copy (<see cref="CanServeFromReplica"/>). Changes are the mesh's own puts and deletes (<see cref="CacheClient"/>).
 /// <list type="bullet">
 /// <item><c>get</c>: body = key 0 of each item wanted (int64 LE each); answer = for each, its value length (int32 LE,
 /// -1 if absent) and value.</item>
@@ -44,6 +45,9 @@ public sealed class CacheProduct(int keyCount = 3, string? directory = null, boo
     /// <summary>Completes the settings of a new collection with <see cref="Defaults"/>; refuses unknown or invalid ones.</summary>
     public override string? PrepareSettings(MeshNode node, string collection, string? settings) =>
         CacheSettings.Parse(settings, Defaults).ToJson();
+
+    /// <summary>Both reads run on any node's copy: they only read the local store, lock-free.</summary>
+    public override bool CanServeFromReplica(string operation) => operation is GetOperation or QueryOperation;
 
     public override Task<ProductReply> HandleRequestAsync(MeshNode node, ProductRequest request, CancellationToken cancellationToken)
     {

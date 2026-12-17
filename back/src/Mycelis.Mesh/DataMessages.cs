@@ -328,7 +328,7 @@ internal static class DataMessages
         Build(w => w.Id(id).Byte((byte)status).Int64(version).Message(status, message));
 
     public static byte[] SerializeProductRequest(ProductRequest request) =>
-        Build(w => w.Name(request.Collection).Key(request.Operation).Bytes(request.Body));
+        Build(w => w.Name(request.Collection).Key(request.Operation).Byte((byte)request.ReadFrom).Int64(request.MinVersion).Bytes(request.Body));
 
     public static byte[] SerializeProductForward(uint id, ProductRequest request) =>
         Build(w => w.Id(id).Bytes(SerializeProductRequest(request)));
@@ -731,12 +731,13 @@ internal static class DataMessages
     {
         var reader = new Reader(body);
         request = null;
-        if (!reader.Name(out var collection) || !reader.Key(out var operation) || operation.Length == 0)
+        if (!reader.Name(out var collection) || !reader.Key(out var operation) || operation.Length == 0
+            || !reader.Byte(out var readFrom) || readFrom > (byte)ReadFrom.Replica || !reader.Int64(out var minVersion) || minVersion < 0)
         {
             return false;
         }
 
-        request = new ProductRequest(collection, operation, reader.Rest());
+        request = new ProductRequest(collection, operation, reader.Rest()) { ReadFrom = (ReadFrom)readFrom, MinVersion = minVersion };
         return true;
     }
 

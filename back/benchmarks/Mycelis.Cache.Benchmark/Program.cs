@@ -9,6 +9,8 @@
 //   --seconds N       duration of each run (default 10)
 //   --batch N         items per load batch (default 1000)
 //   --no-load         skip the load (the data is already there)
+//   --keys N          Mycelis: keys per item, 2 (id, customer) or 3 (id, customer, day; default); the collection is created with it
+//   --replica-reads   Mycelis: gets and queries answered by every node from its copy (spread), not only by the master
 //
 // A Mycelis put is confirmed once the master applied it and a replica holds it; a Redis put once the server has it in
 // memory (no replication, no persistence wait).
@@ -21,7 +23,7 @@ using Mycelis.Mesh;
 var options = Options.Parse(args);
 await using ITarget target = options.Target switch
 {
-    "mycelis" => await MycelisTarget.ConnectAsync(await ResolveAsync(options.Endpoints), options.Concurrency),
+    "mycelis" => await MycelisTarget.ConnectAsync(await ResolveAsync(options.Endpoints), options.Concurrency, options.ReplicaReads, options.Keys),
     "redis" => await RedisTarget.ConnectAsync(options.Endpoints[0], Environment.GetEnvironmentVariable("REDIS_PASSWORD")),
     _ => throw new ArgumentException("--target mycelis | redis"),
 };
@@ -181,11 +183,11 @@ internal sealed class Data(int items, int valueSize)
     }
 }
 
-internal sealed record Options(string Target, string[] Endpoints, int Items, int ValueSize, int Concurrency, int Seconds, int Batch, bool Load)
+internal sealed record Options(string Target, string[] Endpoints, int Items, int ValueSize, int Concurrency, int Seconds, int Batch, bool Load, bool ReplicaReads, int Keys)
 {
     public static Options Parse(string[] args)
     {
-        var options = new Options(string.Empty, [], 1_000_000, 200, 64, 10, 1000, true);
+        var options = new Options(string.Empty, [], 1_000_000, 200, 64, 10, 1000, true, false, 3);
         for (var i = 0; i < args.Length; i++)
         {
             string Next() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"{args[i]} needs a value");
@@ -200,6 +202,8 @@ internal sealed record Options(string Target, string[] Endpoints, int Items, int
                 "--seconds" => options with { Seconds = Int() },
                 "--batch" => options with { Batch = Int() },
                 "--no-load" => options with { Load = false },
+                "--replica-reads" => options with { ReplicaReads = true },
+                "--keys" => options with { Keys = Int() is var keys and (2 or 3) ? keys : throw new ArgumentException("--keys is 2 or 3") },
                 _ => throw new ArgumentException($"Unknown option {args[i]}"),
             };
         }

@@ -23,35 +23,41 @@ internal interface ITarget : IAsyncDisposable
     Task PutAsync(long id, long customer, long day, byte[] value);
 }
 
-/// <summary>A Mycelis cache mesh: puts are mesh changes (master, then one replica confirms), reads go to the master.</summary>
+/// <summary>
+/// A Mycelis cache mesh: puts are mesh changes (master, then one replica confirms), reads go to the master, or with
+/// replica reads to every node in turn.
+/// </summary>
 internal sealed class MycelisTarget : ITarget
 {
     private const string Collection = "bench";
     private readonly MeshClient mesh;
     private readonly CacheClient cache;
 
-    private MycelisTarget(MeshClient mesh)
+    private readonly int keys;
+
+    private MycelisTarget(MeshClient mesh, bool replicaReads, int keys)
     {
         this.mesh = mesh;
-        cache = new CacheClient(mesh);
+        this.keys = keys;
+        cache = new CacheClient(mesh, replicaReads);
     }
 
-    public string Name => "Mycelis";
+    public string Name => $"Mycelis, {keys} keys{(cache.ReadFromReplicas ? ", replica reads" : "")}";
 
-    public static async Task<MycelisTarget> ConnectAsync(IEnumerable<string> endpoints, int connections)
+    public static async Task<MycelisTarget> ConnectAsync(IEnumerable<string> endpoints, int connections, bool replicaReads = false, int keys = 3)
     {
         var mesh = new MeshClient(
             [.. endpoints.Select(NodeAddress.Parse)],
             new MeshClientOptions { PoolSize = connections, RequestTimeout = TimeSpan.FromSeconds(30) });
         await mesh.ConnectAsync().ConfigureAwait(false);
-        var target = new MycelisTarget(mesh);
+        var target = new MycelisTarget(mesh, replicaReads, keys);
 
         // A mesh that just started may still be electing its controller.
         for (var attempt = 0; ; attempt++)
         {
             try
             {
-                await target.cache.EnsureCollectionAsync(Collection).ConfigureAwait(false);
+                await target.cache.EnsureCollectionAsync(Collection, keys).ConfigureAwait(false);
                 break;
             }
             catch (CacheException) when (attempt < 100)
@@ -76,13 +82,15 @@ internal sealed class MycelisTarget : ITarget
     }
 
     public Task LoadAsync(IReadOnlyList<(long Id, long Customer, long Day, byte[] Value)> items) =>
-        cache.PutManyAsync(Collection, [.. items.Select(i => new CacheItem([i.Id, i.Customer, i.Day], i.Value))]);
+        cache.PutManyAsync(Collection, [.. items.Select(i => new CacheItem(Keys(i.Id, i.Customer, i.Day), i.Value))]);
+
+    private long[] Keys(long id, long customer, long day) => keys == 2 ? [id, customer] : [id, customer, day];
 
     public async Task<int> GetAsync(long id) => (await cache.GetAsync(Collection, id).ConfigureAwait(false))?.Length ?? -1;
 
     public async Task<int> QueryAsync(long customer) => (await cache.QueryAsync(Collection, 1, customer, customer).ConfigureAwait(false)).Count;
 
-    public Task PutAsync(long id, long customer, long day, byte[] value) => cache.PutAsync(Collection, [id, customer, day], value);
+    public Task PutAsync(long id, long customer, long day, byte[] value) => cache.PutAsync(Collection, Keys(id, customer, day), value);
 
     public ValueTask DisposeAsync() => mesh.DisposeAsync();
 }

@@ -25,7 +25,11 @@ public class ProductMessageTests
                 Is.EqualTo((ProductStatus.Failed, 9L, master, "boom")));
             Assert.That(DataMessages.TryParseProductAckBody(ack.AsSpan(sizeof(uint)), out var status, out var version, out var body) ? (status, version, body) : default,
                 Is.EqualTo((ProductStatus.Done, 4L, new byte[] { 7 })));
+            Assert.That(DataMessages.TryParseProductRequest(DataMessages.SerializeProductRequest(request with { ReadFrom = ReadFrom.Replica, MinVersion = 12 }), out var replica)
+                ? (replica.ReadFrom, replica.MinVersion, replica.Body) : default,
+                Is.EqualTo((ReadFrom.Replica, 12L, new byte[] { 1, 2, 3 })));
             Assert.That(DataMessages.TryParseProductRequest(DataMessages.SerializeProductRequest(request with { Operation = "" }), out _), Is.False, "an operation is needed");
+            Assert.That(DataMessages.TryParseProductRequest(DataMessages.SerializeProductRequest(request with { MinVersion = -1 }), out _), Is.False, "a negative version");
             Assert.That(DataMessages.TryParseProductResult([99, 0, 0, 0, 0, 0, 0, 0, 0, 0], out _), Is.False, "unknown status");
         }
     }
@@ -41,6 +45,8 @@ public class MeshProductTests
     private sealed class TestProduct : MeshProduct
     {
         public ConcurrentBag<NodeAddress> ValidatedOn { get; } = [];
+
+        public override bool CanServeFromReplica(string operation) => operation == "count";
 
         public override string? ValidateChange(MeshNode node, string collection, DataChange change)
         {
@@ -158,6 +164,52 @@ public class MeshProductTests
             Assert.That(other.FramesSent(MessageKind.ProductForward), Is.EqualTo(forwardsBefore), "the second one went straight to the master");
             Assert.That((rejected.Status, rejected.Message), Is.EqualTo((DataChangeStatus.Rejected, "'k' is bad")));
             Assert.That(() => client.RequestAsync("orders", "", []), Throws.ArgumentException);
+        }
+    }
+
+    [Test]
+    public async Task Reads_from_replicas_spread_over_the_nodes_unless_behind_not_allowed_or_inactive(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartAsync(new TestProduct(), cancellationToken, "orders");
+        var master = mesh.Nodes.Single(n => n.Self == mesh[0].Metadata.MasterOf("orders"));
+        var replicas = mesh.Nodes.Where(n => n != master).ToArray();
+        await master.PutManyAsync("orders", [Item("a", "1"), Item("b", "2")], cancellationToken);
+        await TestMesh.WaitUntilAsync(() => mesh.Nodes.All(n => n.GetDataVersion("orders") == 1), cancellationToken);
+        await using var client = new MeshClient([.. mesh.Nodes.Select(n => n.Self)], new MeshClientOptions { HealthCheckInterval = TimeSpan.Zero });
+        var count = new ProductRequest("orders", "count", []) { ReadFrom = ReadFrom.Replica };
+
+        async Task<string[]> ServedByAsync(MeshClient via, ProductRequest request, int times)
+        {
+            var answers = new string[times];
+            for (var i = 0; i < times; i++)
+            {
+                var result = await via.RequestAsync(request, cancellationToken);
+                Assert.That((result.Status, result.Master), Is.EqualTo((ProductStatus.Done, master.Self)));
+                answers[i] = Encoding.UTF8.GetString(result.Body);
+            }
+
+            return answers;
+        }
+
+        var spread = await ServedByAsync(client, count, 30);
+        var replicaReads = replicas.Sum(r => r.ReplicaReads);
+        var behind = await ServedByAsync(client, count with { MinVersion = 2 }, 6);
+        var fromMaster = await ServedByAsync(client, new ProductRequest("orders", "count", []), 6);
+        await client.RequestAsync(new ProductRequest("orders", "lookup", Encoding.UTF8.GetBytes("orders/a")) { ReadFrom = ReadFrom.Replica }, cancellationToken);
+        var afterOthers = replicas.Sum(r => r.ReplicaReads);
+
+        replicas[0].Deactivate();
+        await using var toInactive = new MeshClient([replicas[0].Self], new MeshClientOptions { HealthCheckInterval = TimeSpan.Zero });
+        var inactive = await ServedByAsync(toInactive, count, 3);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(spread.Distinct().Order(), Is.EqualTo(mesh.Nodes.Select(n => $"{n.Self} 2").Order()), "every node answered from its copy");
+            Assert.That(replicaReads, Is.EqualTo(spread.Count(a => !a.StartsWith(master.Self.ToString(), StringComparison.Ordinal))));
+            Assert.That(behind, Is.All.EqualTo($"{master.Self} 2"), "version 2 is not there yet: the master answers");
+            Assert.That(fromMaster, Is.All.EqualTo($"{master.Self} 2"));
+            Assert.That(afterOthers, Is.EqualTo(replicaReads), "lookup is not allowed on replicas, and the rest asked for the master");
+            Assert.That(inactive, Is.All.EqualTo($"{master.Self} 2"), "an inactive node gets no changes: it routes to the master");
         }
     }
 }

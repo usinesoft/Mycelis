@@ -206,7 +206,10 @@ internal enum MessageKind : byte
     /// <summary>Replica to master: request id + 1 if it holds the replicated change, 0 if it refused it (it catches up).</summary>
     DataReplicateAck = 30,
 
-    /// <summary>Client to node: a <see cref="Mesh.ProductRequest"/> (collection, operation, body), handled by the collection's master.</summary>
+    /// <summary>
+    /// Client to node: a <see cref="Mesh.ProductRequest"/> (collection, operation, read preference, minimum version,
+    /// body), handled by the collection's master, or by this node for a read from a replica.
+    /// </summary>
     ProductRequest = 31,
 
     /// <summary>Node to client: the <see cref="ProductResult"/> (status, version, master, body).</summary>

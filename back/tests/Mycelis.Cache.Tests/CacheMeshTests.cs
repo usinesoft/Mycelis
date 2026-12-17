@@ -131,6 +131,58 @@ public class CacheMeshTests
         }
     }
 
+    [Test, CancelAfter(30_000)]
+    public async Task Reads_from_replicas_always_see_the_client_s_own_writes(CancellationToken cancellationToken)
+    {
+        var inventory = new StaticNodeInventory([.. FreePorts(3).Select(p => new NodeAddress(IPAddress.Loopback, p))]);
+        var product = new CacheProduct(2);
+        MeshNode[] nodes = [.. inventory.Nodes.Select(a => new MeshNode(a, inventory, Options, storeFactory: product.CreateStore, product: product))];
+        try
+        {
+            foreach (var node in nodes)
+            {
+                node.Start();
+            }
+
+            while (!(nodes[0].Role == NodeRole.Controller && nodes.Skip(1).All(n => n.Role == NodeRole.Slave)))
+            {
+                await Task.Delay(20, cancellationToken);
+            }
+
+            await using var mesh = new MeshClient(inventory.Nodes, new MeshClientOptions { HealthCheckInterval = TimeSpan.Zero });
+            var cache = new CacheClient(mesh, readFromReplicas: true);
+            await cache.EnsureCollectionAsync("orders", cancellationToken: cancellationToken);
+            for (var i = 0; i < 50; i++)
+            {
+                await cache.PutAsync("orders", [i % 5, i], Encoding.UTF8.GetBytes($"v{i}"), cancellationToken);
+                var value = await cache.GetAsync("orders", i % 5, cancellationToken);
+                var byCustomer = await cache.QueryAsync("orders", 1, i, i, cancellationToken: cancellationToken);
+                Assert.That((Encoding.UTF8.GetString(value!), byCustomer.Single().Key), Is.EqualTo(($"v{i}", (long)(i % 5))), $"write {i}");
+            }
+
+            var master = nodes.Single(n => n.Metadata.MasterOf("orders") == n.Self);
+            while (nodes.Any(n => n.GetDataVersion("orders") != master.GetDataVersion("orders")))
+            {
+                await Task.Delay(20, cancellationToken);
+            }
+
+            var before = nodes.Sum(n => n.ReplicaReads);
+            for (var i = 0; i < 30; i++)
+            {
+                Assert.That(Encoding.UTF8.GetString((await cache.GetAsync("orders", 4, cancellationToken))!), Is.EqualTo("v49"));
+            }
+
+            Assert.That(nodes.Sum(n => n.ReplicaReads) - before, Is.EqualTo(20), "two reads in three go to the two replicas once they caught up");
+        }
+        finally
+        {
+            foreach (var node in nodes)
+            {
+                await node.DisposeAsync();
+            }
+        }
+    }
+
     [Test, CancelAfter(60_000)]
     public async Task A_mesh_with_mapped_values_restarts_with_its_data(CancellationToken cancellationToken)
     {

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using Mycelis.Mesh;
 
 namespace Mycelis.Cache;
@@ -11,10 +12,22 @@ public sealed class CacheException(string message) : Exception(message);
 
 /// <summary>
 /// The cache's client, over any <see cref="IMeshClient"/>: puts and deletes are mesh changes (confirmed once a
-/// replica holds them), reads are <see cref="CacheProduct"/> requests answered by the collection's master.
+/// replica holds them), reads are <see cref="CacheProduct"/> requests answered by the collection's master, or with
+/// <paramref name="readFromReplicas"/> by the closest nodes from their own copies.
 /// </summary>
-public sealed class CacheClient(IMeshClient client)
+/// <param name="readFromReplicas">
+/// Spread reads over the closest nodes, each answering from its copy (<see cref="ReadFrom.Replica"/>): reads scale
+/// with the nodes, and may miss the latest changes of other clients, never this client's own: a read asks for at least
+/// the version of this client's last change to the collection, and a replica behind it routes the read to the master.
+/// </param>
+public sealed class CacheClient(IMeshClient client, bool readFromReplicas = false)
 {
+    // Per collection: the version of this client's last change, the oldest a read from a replica may see.
+    private readonly ConcurrentDictionary<string, long> written = new(StringComparer.Ordinal);
+
+    /// <summary>Whether reads go to the closest nodes' copies rather than to the master.</summary>
+    public bool ReadFromReplicas { get; } = readFromReplicas;
+
     /// <summary>
     /// Adds the collection with <paramref name="keys"/> keys per item (null: the servers' default); true if added,
     /// false if it existed. An existing collection with another key count throws <see cref="CacheException"/>.
@@ -128,14 +141,28 @@ public sealed class CacheClient(IMeshClient client)
         return new DataItem(CacheStore.KeyOf(item.Keys[0]), item.Keys, item.Value);
     }
 
-    private static long Checked(DataChangeResult result, string collection) =>
-        result.Status is DataChangeStatus.Done or DataChangeStatus.Unchanged
-            ? result.Version
-            : throw new CacheException($"Change to {collection} failed: {result.Status}.");
+    private static string KeyOf(string collection) => MeshMetadata.NormalizeName(collection) ?? collection;
+
+    private long Checked(DataChangeResult result, string collection)
+    {
+        if (result.Status is not (DataChangeStatus.Done or DataChangeStatus.Unchanged))
+        {
+            throw new CacheException($"Change to {collection} failed: {result.Status}.");
+        }
+
+        written.AddOrUpdate(KeyOf(collection), result.Version, (_, last) => Math.Max(last, result.Version));
+        return result.Version;
+    }
 
     private async Task<byte[]> RequestAsync(string collection, string operation, byte[] body, CancellationToken cancellationToken)
     {
-        var result = await client.RequestAsync(collection, operation, body, cancellationToken).ConfigureAwait(false);
+        var request = new ProductRequest(collection, operation, body);
+        if (ReadFromReplicas)
+        {
+            request = request with { ReadFrom = ReadFrom.Replica, MinVersion = written.GetValueOrDefault(KeyOf(collection)) };
+        }
+
+        var result = await client.RequestAsync(request, cancellationToken).ConfigureAwait(false);
         return result.Status == ProductStatus.Done
             ? result.Body
             : throw new CacheException($"{operation} on {collection} failed: {result.Status} {result.Error}".TrimEnd());
