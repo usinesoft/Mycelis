@@ -75,7 +75,10 @@ public class ProviderTests
         using var registration = ChangeToken.OnChange(configuration.GetReloadToken, () => Interlocked.Increment(ref fired));
 
         await config.SetAsync("common", "Environment", "\"production\"", cancellationToken);
-        while (configuration["Greeting"] != "Hello production")
+
+        // The provider installs the new values, then fires the token (on its timer thread): the value can be seen
+        // a moment before the token fires, so wait for both. A token that never fires ends in the test's timeout.
+        while (configuration["Greeting"] != "Hello production" || Volatile.Read(ref fired) == 0)
         {
             await Task.Delay(20, cancellationToken);
         }
