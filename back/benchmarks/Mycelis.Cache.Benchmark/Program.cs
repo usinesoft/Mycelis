@@ -15,6 +15,7 @@
 //   --replica-reads   gets and queries answered by every node from its copy (Mycelis: spread over the nodes; Redis: replicas preferred)
 //   --redis-wait N    Redis: WAIT N after every write (put, load batch): confirmed by N replicas, as Mycelis is by one (default 0)
 //   --redis-connections N   Redis with --redis-wait: connections for writes, since WAIT blocks its connection (default 16)
+//   --get-many N      ids per call in the "get many" run (default 100, 0 skips it): Mycelis GetManyAsync, Redis MGET, one request each
 //   --feed            Mycelis: load by one streamed feed of the whole data set (pages of 4 MiB, switched in at the end), not by batches
 //
 // A Mycelis put is confirmed once the master applied it and a replica holds it; a Redis put once the primary has it in
@@ -92,6 +93,20 @@ Console.WriteLine();
 Console.WriteLine("| operation | ops/s | items/op | p50 | p99 | p99.9 | max | errors |");
 Console.WriteLine("|---|---:|---:|---:|---:|---:|---:|---:|");
 await RunAsync("get by id", async (random, _) => await target.GetAsync(random.NextInt64(options.Items)) >= 0 ? 1 : 0);
+if (options.GetMany > 0)
+{
+    await RunAsync($"get many ({options.GetMany} ids)", (random, _) =>
+    {
+        var ids = new long[options.GetMany];
+        for (var i = 0; i < ids.Length; i++)
+        {
+            ids[i] = random.NextInt64(options.Items);
+        }
+
+        return target.GetManyAsync(ids);
+    });
+}
+
 await RunAsync("query by customer", (random, _) => target.QueryAsync(data.Customer(random.NextInt64(options.Items))));
 if (!target.SupportsPuts)
 {
@@ -210,11 +225,11 @@ internal sealed class Data(int items, int valueSize)
 
 internal sealed record Options(
     string Target, string[] Endpoints, int Items, int ValueSize, int Concurrency, int Seconds, int Batch, bool Load, bool ReplicaReads, int Keys, bool Feed,
-    int RedisWait, int RedisConnections)
+    int RedisWait, int RedisConnections, int GetMany)
 {
     public static Options Parse(string[] args)
     {
-        var options = new Options(string.Empty, [], 1_000_000, 200, 64, 10, 1000, true, false, 3, false, 0, 16);
+        var options = new Options(string.Empty, [], 1_000_000, 200, 64, 10, 1000, true, false, 3, false, 0, 16, 100);
         for (var i = 0; i < args.Length; i++)
         {
             string Next() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"{args[i]} needs a value");
@@ -232,6 +247,7 @@ internal sealed record Options(
                 "--replica-reads" => options with { ReplicaReads = true },
                 "--feed" => options with { Feed = true },
                 "--redis-wait" => options with { RedisWait = Int() },
+                "--get-many" => options with { GetMany = Int() },
                 "--redis-connections" => options with { RedisConnections = Int() },
                 "--keys" => options with { Keys = Int() is var keys and (2 or 3) ? keys : throw new ArgumentException("--keys is 2 or 3") },
                 _ => throw new ArgumentException($"Unknown option {args[i]}"),

@@ -17,6 +17,9 @@ internal interface ITarget : IAsyncDisposable
     /// <summary>The value's length, -1 if absent.</summary>
     Task<int> GetAsync(long id);
 
+    /// <summary>The number of the ids found, their values read in one request where the target can.</summary>
+    async Task<int> GetManyAsync(long[] ids) => (await Task.WhenAll(ids.Select(GetAsync)).ConfigureAwait(false)).Count(length => length >= 0);
+
     /// <summary>The number of items of the customer, values read.</summary>
     Task<int> QueryAsync(long customer);
 
@@ -150,6 +153,8 @@ internal sealed class MycelisTarget : IFeedTarget
 
     public async Task<int> GetAsync(long id) => (await cache.GetAsync(Collection, id).ConfigureAwait(false))?.Length ?? -1;
 
+    public async Task<int> GetManyAsync(long[] ids) => (await cache.GetManyAsync(Collection, ids).ConfigureAwait(false)).Count(value => value is not null);
+
     public async Task<int> QueryAsync(long customer) => (await cache.QueryAsync(Collection, 1, customer, customer).ConfigureAwait(false)).Count;
 
     public Task PutAsync(long id, long customer, long day, byte[] value) => cache.PutAsync(Collection, Keys(id, customer, day), value);
@@ -230,6 +235,9 @@ internal sealed class RedisTarget(ConnectionMultiplexer reads, ConnectionMultipl
 
     public async Task<int> GetAsync(long id) =>
         (await reads.GetDatabase().StringGetAsync(ObjectKey(id), readFlags).ConfigureAwait(false)) is { HasValue: true } v ? ((byte[])v!).Length : -1;
+
+    public async Task<int> GetManyAsync(long[] ids) =>
+        (await reads.GetDatabase().StringGetAsync([.. ids.Select(ObjectKey)], readFlags).ConfigureAwait(false)).Count(value => value.HasValue);
 
     public async Task<int> QueryAsync(long customer)
     {
