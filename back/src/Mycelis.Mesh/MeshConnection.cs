@@ -18,12 +18,22 @@ internal sealed class MeshConnection : IDisposable
     private readonly ConcurrentDictionary<uint, Waiter> waiters = new();
     private uint lastId;
     private int pending;
+    private readonly Timer sweeper;
     private volatile bool retired;
     private volatile Exception? failure;
 
-    private sealed class Waiter(MessageKind expected) : TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously)
+    /// <summary>How often the requests in flight are checked for their timeout: a timeout fires up to this much late.</summary>
+    internal static readonly TimeSpan SweepInterval = TimeSpan.FromMilliseconds(50);
+
+    /// <summary>A request in flight: completed by its answer, by the sweep at its deadline, or by its caller's cancellation.</summary>
+    private sealed class Waiter(MessageKind expected, TimeSpan timeout)
+        : TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously)
     {
         public MessageKind Expected => expected;
+
+        public TimeSpan Timeout => timeout;
+
+        public long Deadline { get; } = Environment.TickCount64 + (long)Math.Min(timeout.TotalMilliseconds, long.MaxValue / 2);
     }
 
     private MeshConnection(NodeAddress node, TcpClient client, object generation, MeshClientOptions options)
@@ -34,6 +44,7 @@ internal sealed class MeshConnection : IDisposable
         stream = client.GetStream();
         writer = new FrameWriter(stream, Fail);
         Generation = generation;
+        sweeper = new Timer(static state => ((MeshConnection)state!).Sweep(), this, SweepInterval, SweepInterval);
     }
 
     public NodeAddress Node { get; }
@@ -72,6 +83,7 @@ internal sealed class MeshConnection : IDisposable
     /// <summary>
     /// Sends one request and returns the body of its answer, which must be of the <paramref name="expected"/> kind.
     /// A timeout or a cancellation abandons this request only: a late answer is dropped, and the connection stays usable.
+    /// No timer per request: one sweep per connection (<see cref="SweepInterval"/>) fails the requests past their deadline.
     /// </summary>
     /// <exception cref="TimeoutException">No answer within <paramref name="timeout"/>.</exception>
     /// <exception cref="IOException">The connection failed (every request in flight on it fails).</exception>
@@ -79,7 +91,7 @@ internal sealed class MeshConnection : IDisposable
         MessageKind request, ReadOnlyMemory<byte> body, MessageKind expected, TimeSpan timeout, CancellationToken cancellationToken)
     {
         var id = Interlocked.Increment(ref lastId);
-        var waiter = new Waiter(expected);
+        var waiter = new Waiter(expected, timeout);
         waiters[id] = waiter;
         Interlocked.Increment(ref pending);
         try
@@ -91,11 +103,15 @@ internal sealed class MeshConnection : IDisposable
             }
 
             await writer.SendAsync(request, id, body).ConfigureAwait(false);
-            return await waiter.Task.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
-        }
-        catch (TimeoutException ex) when (!waiter.Task.IsCompleted)
-        {
-            throw new TimeoutException($"{Node} did not answer within {timeout.TotalSeconds:0.###} s.", ex);
+            if (!cancellationToken.CanBeCanceled)
+            {
+                return await waiter.Task.ConfigureAwait(false);
+            }
+
+            using (cancellationToken.UnsafeRegister(static (state, token) => ((Waiter)state!).TrySetCanceled(token), waiter))
+            {
+                return await waiter.Task.ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -114,6 +130,23 @@ internal sealed class MeshConnection : IDisposable
         if (Pending == 0)
         {
             Dispose();
+        }
+    }
+
+    private void Sweep()
+    {
+        if (Pending == 0)
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        foreach (var (_, waiter) in waiters)
+        {
+            if (waiter.Deadline <= now)
+            {
+                waiter.TrySetException(new TimeoutException($"{Node} did not answer within {waiter.Timeout.TotalSeconds:0.###} s."));
+            }
         }
     }
 
@@ -154,6 +187,7 @@ internal sealed class MeshConnection : IDisposable
     private void Fail(Exception ex)
     {
         failure ??= ex;
+        sweeper.Dispose();
         client.Dispose();
         foreach (var waiter in waiters.Values)
         {

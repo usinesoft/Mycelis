@@ -33,6 +33,9 @@ using Mycelis.Mesh;
 // setup to ~90K gets/s here; the servers need the same (see results/).
 PowerThrottling.Disable();
 
+// Linux: socket continuations on the polling thread, as the Mycelis servers do (DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=0 to compare).
+SocketTuning.EnableInlineCompletions();
+
 var options = Options.Parse(args);
 await using ITarget target = options.Target switch
 {

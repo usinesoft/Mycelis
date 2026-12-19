@@ -4,17 +4,14 @@ namespace Mycelis.Mesh;
 
 /// <summary>
 /// Reads size-prefixed frames through its own buffer: many small frames come in one system call, and
-/// <see cref="HasBuffered"/> tells whether more input is already here (a node then hands the request it just read to the
-/// thread pool and reads on; otherwise it runs it on the read loop, with no thread hop for a lone caller).
+/// <see cref="TryReadBuffered"/> takes the frames already here without reading, so a node runs the requests that came
+/// together as one batch.
 /// </summary>
 internal sealed class FrameReader(Stream stream, int bufferSize = 64 * 1024)
 {
     private readonly byte[] buffer = new byte[bufferSize];
     private int start;
     private int end;
-
-    /// <summary>Whether bytes of a next frame are already buffered.</summary>
-    public bool HasBuffered => end > start;
 
     /// <summary>The next frame's payload, or null at the end of the stream between frames.</summary>
     /// <exception cref="EndOfStreamException">The stream ended inside a frame.</exception>
@@ -44,6 +41,36 @@ internal sealed class FrameReader(Stream stream, int bufferSize = 64 * 1024)
         }
 
         return payload;
+    }
+
+    /// <summary>
+    /// The next frame's payload if it is wholly buffered (it is then consumed), without reading the stream: the requests
+    /// that came together are taken together.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The frame is larger than <paramref name="maxMessageSize"/>.</exception>
+    public bool TryReadBuffered(uint maxMessageSize, out byte[] frame)
+    {
+        frame = [];
+        if (end - start < MessageFraming.HeaderSize)
+        {
+            return false;
+        }
+
+        var size = BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(start));
+        if (size > maxMessageSize || size > Array.MaxLength)
+        {
+            throw new InvalidDataException($"Message size {size} exceeds the limit of {maxMessageSize} bytes.");
+        }
+
+        if (end - start - MessageFraming.HeaderSize < size)
+        {
+            return false;
+        }
+
+        start += MessageFraming.HeaderSize;
+        frame = buffer.AsSpan(start, (int)size).ToArray();
+        start += (int)size;
+        return true;
     }
 
     /// <summary>Makes at least <paramref name="count"/> bytes available; false at the end of the stream with none.</summary>

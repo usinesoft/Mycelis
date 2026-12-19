@@ -379,8 +379,23 @@ internal static class DataMessages
     public static byte[] SerializeProductForward(uint id, ProductRequest request) =>
         Build(w => w.Id(id).Bytes(SerializeProductRequest(request)));
 
-    public static byte[] SerializeProductResult(ProductResult result) =>
-        Build(w => w.Byte((byte)result.Status).Int64(result.Version).Address(result.Master).Bytes(result.Body));
+    public static byte[] SerializeProductResult(ProductResult result)
+    {
+        // Sized exactly: one per product answer, the hot path of a cache get.
+        Span<byte> address = stackalloc byte[WireFormat.MaxAddressSize];
+        var addressLength = result.Master is null ? 1 : WireFormat.WriteAddress(address, result.Master);
+        if (result.Master is null)
+        {
+            address[0] = 0;
+        }
+
+        var bytes = new byte[1 + sizeof(long) + addressLength + result.Body.Length];
+        bytes[0] = (byte)result.Status;
+        BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(1), result.Version);
+        address[..addressLength].CopyTo(bytes.AsSpan(1 + sizeof(long)));
+        result.Body.CopyTo(bytes.AsSpan(1 + sizeof(long) + addressLength));
+        return bytes;
+    }
 
     public static byte[] SerializeProductAck(uint id, ProductStatus status, long version, ReadOnlySpan<byte> body)
     {

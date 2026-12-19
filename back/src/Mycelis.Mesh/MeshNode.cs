@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -886,10 +887,14 @@ public sealed partial class MeshNode : IAsyncDisposable
     /// <summary>Requests in flight at once on one multiplexed client connection; the next one is read when one ends.</summary>
     private const int ClientRequestsInFlight = 256;
 
+    /// <summary>Time a client loop spends running the requests that came together before it hands the rest to the thread pool.</summary>
+    private static readonly TimeSpan InlineBatchTime = TimeSpan.FromMicroseconds(50);
+
     /// <summary>
-    /// Answers one client's requests until it disconnects. A multiplexed client's requests carry ids: each runs as soon
-    /// as it is read, on the thread pool when more input is already buffered, else on this loop until its first wait
-    /// (at most <see cref="ClientRequestsInFlight"/> at once), and answers go out
+    /// Answers one client's requests until it disconnects. A multiplexed client's requests carry ids: the requests that
+    /// came together run on this loop one after the other, each until its first wait (at most
+    /// <see cref="ClientRequestsInFlight"/> in flight), their answers held and written together; answers of requests
+    /// that waited go out
     /// as they are ready, those ready together in one write (<see cref="FrameWriter"/>). An older client's requests run
     /// one at a time.
     /// </summary>
@@ -902,7 +907,7 @@ public sealed partial class MeshNode : IAsyncDisposable
             var stream = client.GetStream();
             var input = new FrameReader(stream);
             var writer = multiplexed ? new FrameWriter(stream, _ => client.Dispose()) : null;
-            var inFlight = multiplexed ? new SemaphoreSlim(ClientRequestsInFlight) : null;
+            var inFlight = multiplexed ? new RequestGate(ClientRequestsInFlight) : null;
             var limit = options.MaxMessageSize + (multiplexed ? FrameWriter.IdSize : 0u);
             while (true)
             {
@@ -926,18 +931,45 @@ public sealed partial class MeshNode : IAsyncDisposable
                     continue;
                 }
 
-                if (frame.Length < 1 + FrameWriter.IdSize)
+                // This request and every one already buffered run here, each until its first wait (a get runs to the
+                // end); their answers are held and go out in one write. Once the batch took more than
+                // InlineBatchTime, the rest go to the thread pool: heavy requests run in parallel.
+                writer.Hold();
+                var started = Stopwatch.GetTimestamp();
+                try
                 {
-                    logger.LogWarning("Client {EndPoint} sent a frame without a request id", endPoint);
-                    break;
-                }
+                    do
+                    {
+                        if (frame.Length < 1 + FrameWriter.IdSize)
+                        {
+                            throw new InvalidDataException("A client frame without a request id.");
+                        }
 
-                // More requests already read: this one goes to the thread pool and the loop reads on. Otherwise it runs
-                // here until its first wait (a lone caller's request takes no thread hop).
-                await inFlight!.WaitAsync(lifetime.Token).ConfigureAwait(false);
-                _ = input.HasBuffered
-                    ? Task.Run(() => AnswerAsync(frame, writer, inFlight, client), CancellationToken.None)
-                    : AnswerAsync(frame, writer, inFlight, client);
+                        var entered = inFlight!.EnterAsync(lifetime.Token);
+                        if (!entered.IsCompleted)
+                        {
+                            // At the limit: send what is ready before waiting for a request to end.
+                            await writer.ReleaseAsync().ConfigureAwait(false);
+                            await entered.ConfigureAwait(false);
+                            writer.Hold();
+                        }
+
+                        if (Stopwatch.GetElapsedTime(started) < InlineBatchTime)
+                        {
+                            _ = AnswerAsync(frame, writer, inFlight, client);
+                        }
+                        else
+                        {
+                            var queued = frame;
+                            _ = Task.Run(() => AnswerAsync(queued, writer, inFlight, client), CancellationToken.None);
+                        }
+                    }
+                    while (input.TryReadBuffered(limit, out frame));
+                }
+                finally
+                {
+                    await writer.ReleaseAsync().ConfigureAwait(false);
+                }
             }
         }
         catch (Exception ex) when (IsConnectionError(ex))
@@ -953,7 +985,7 @@ public sealed partial class MeshNode : IAsyncDisposable
     }
 
     /// <summary>Runs one request of a multiplexed client and queues its answer, with the request's id.</summary>
-    private async Task AnswerAsync(byte[] frame, FrameWriter writer, SemaphoreSlim inFlight, TcpClient client)
+    private async Task AnswerAsync(byte[] frame, FrameWriter writer, RequestGate inFlight, TcpClient client)
     {
         try
         {
@@ -978,7 +1010,7 @@ public sealed partial class MeshNode : IAsyncDisposable
         }
         finally
         {
-            inFlight.Release();
+            inFlight.Exit();
         }
     }
 

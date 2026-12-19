@@ -634,8 +634,12 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
                 or DataChangeStatus.Rejected or DataChangeStatus.StorageFailed
             && outcome.Master is { } master)
         {
-            masters[collection] = master;
-            AddKnown([master]);
+            // Written only when it changes: every answer names the master, and callers would contend on the same key.
+            if (!masters.TryGetValue(collection, out var known) || known != master)
+            {
+                masters[collection] = master;
+                AddKnown([master]);
+            }
         }
         else if (outcome.Status is DataChangeStatus.UnknownCollection or DataChangeStatus.NotMaster)
         {

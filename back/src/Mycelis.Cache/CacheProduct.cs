@@ -73,7 +73,24 @@ public sealed class CacheProduct(int keyCount = 3, string? directory = null, boo
             return ProductReply.Failed("A get needs whole int64 keys.");
         }
 
-        var answer = new ArrayBufferWriter<byte>(body.Length);
+        using (var read = store.Read())
+        {
+            // One key (the usual get): one answer of the exact size.
+            if (body.Length == 8)
+            {
+                if (!read.TryGet(BinaryPrimitives.ReadInt64LittleEndian(body), out var one))
+                {
+                    return ProductReply.Done([0xFF, 0xFF, 0xFF, 0xFF]); // -1: absent
+                }
+
+                var single = new byte[sizeof(int) + one.Length];
+                BinaryPrimitives.WriteInt32LittleEndian(single, one.Length);
+                one.CopyTo(single.AsSpan(sizeof(int)));
+                return ProductReply.Done(single);
+            }
+        }
+
+        var answer = new ArrayBufferWriter<byte>(body.Length / 8 * 256);
         using (var read = store.Read())
         {
             for (var at = 0; at < body.Length; at += 8)

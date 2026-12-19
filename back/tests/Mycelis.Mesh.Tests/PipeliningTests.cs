@@ -112,3 +112,27 @@ public class PipeliningTests
         }
     }
 }
+
+public class RequestGateTests
+{
+    [Test]
+    public async Task The_reader_waits_at_the_limit_until_a_request_ends()
+    {
+        var gate = new RequestGate(2);
+        var first = gate.EnterAsync(CancellationToken.None);
+        var second = gate.EnterAsync(CancellationToken.None);
+        var third = gate.EnterAsync(CancellationToken.None).AsTask();
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((first.IsCompletedSuccessfully, second.IsCompletedSuccessfully), Is.EqualTo((true, true)));
+            Assert.That(third.IsCompleted, Is.False, "over the limit");
+        }
+
+        gate.Exit();
+        await third.WaitAsync(TimeSpan.FromSeconds(5));
+        gate.Exit();
+        gate.Exit();
+        Assert.That(gate.EnterAsync(CancellationToken.None).IsCompletedSuccessfully, Is.True, "places came back");
+    }
+}

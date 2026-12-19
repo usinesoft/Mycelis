@@ -25,6 +25,7 @@ internal sealed class FrameWriter(Stream stream, Action<Exception> onFailure)
     private readonly ConcurrentQueue<Frame> queue = new();
     private byte[] buffer = new byte[16 * 1024];
     private int writing;
+    private int held;
     private volatile Exception? failure;
 
     private readonly record struct Frame(MessageKind Kind, uint Id, ReadOnlyMemory<byte> Body);
@@ -42,8 +43,20 @@ internal sealed class FrameWriter(Stream stream, Action<Exception> onFailure)
         }
 
         queue.Enqueue(new Frame(kind, id, body));
-        return Interlocked.CompareExchange(ref writing, 1, 0) == 0 ? DrainAsync() : ValueTask.CompletedTask;
+        return Volatile.Read(ref held) == 0 && Interlocked.CompareExchange(ref writing, 1, 0) == 0 ? DrainAsync() : ValueTask.CompletedTask;
     }
+
+    /// <summary>
+    /// Holds the frames sent from now on in the queue until <see cref="ReleaseAsync"/>, which writes them together: a
+    /// node holds while it runs the requests that came together, so their answers go out in one write.
+    /// </summary>
+    public void Hold() => Interlocked.Increment(ref held);
+
+    /// <summary>Ends a <see cref="Hold"/> and writes what was queued meanwhile (unless a write is under way, which takes it).</summary>
+    public ValueTask ReleaseAsync() =>
+        Interlocked.Decrement(ref held) == 0 && !queue.IsEmpty && Interlocked.CompareExchange(ref writing, 1, 0) == 0
+            ? DrainAsync()
+            : ValueTask.CompletedTask;
 
     private async ValueTask DrainAsync()
     {
@@ -86,9 +99,9 @@ internal sealed class FrameWriter(Stream stream, Action<Exception> onFailure)
                 }
 
                 // Nothing left: let the next caller write, unless a frame came in after the queue was found empty
-                // and its caller saw this one still writing.
+                // and its caller saw this one still writing (a frame queued under a hold waits for the release).
                 Volatile.Write(ref writing, 0);
-                if (queue.IsEmpty || Interlocked.CompareExchange(ref writing, 1, 0) != 0)
+                if (queue.IsEmpty || Volatile.Read(ref held) > 0 || Interlocked.CompareExchange(ref writing, 1, 0) != 0)
                 {
                     return;
                 }

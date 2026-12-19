@@ -47,6 +47,10 @@ public static class MeshHost
     {
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(configure);
+
+        // Before any socket: on Linux, socket continuations run on the polling thread (no thread-pool hop per receive).
+        // DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=0 turns it off.
+        SocketTuning.EnableInlineCompletions();
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
         {
             Args = args,
