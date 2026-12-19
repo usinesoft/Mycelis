@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 
@@ -25,15 +26,68 @@ internal sealed class MeshConnection : IDisposable
     /// <summary>How often the requests in flight are checked for their timeout: a timeout fires up to this much late.</summary>
     internal static readonly TimeSpan SweepInterval = TimeSpan.FromMilliseconds(50);
 
-    /// <summary>A request in flight: completed by its answer, by the sweep at its deadline, or by its caller's cancellation.</summary>
-    private sealed class Waiter(MessageKind expected, TimeSpan timeout)
-        : TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously)
+    /// <summary>
+    /// Time the read loop spends resuming callers (<see cref="MeshClientOptions.InlineCompletions"/>) on one batch of
+    /// answers; the rest of the batch resume on the thread pool, so a slow caller does not hold the others' answers long.
+    /// </summary>
+    internal static readonly TimeSpan InlineBatchTime = TimeSpan.FromMicroseconds(50);
+
+    /// <summary>
+    /// A request in flight: completed by its answer, by the sweep at its deadline, by its caller's cancellation, or by
+    /// a failure of the connection. Its continuation runs on the thread that completes it (<see cref="TrySetResult"/>:
+    /// the read loop) or, through <see cref="Post"/>, on the thread pool (no allocation: it is its own work item).
+    /// </summary>
+    private sealed class Waiter(MessageKind expected, TimeSpan timeout) : TaskCompletionSource<byte[]>, IThreadPoolWorkItem
     {
+        private byte[]? answer;
+        private Exception? error;
+        private CancellationToken canceled;
+
         public MessageKind Expected => expected;
 
         public TimeSpan Timeout => timeout;
 
         public long Deadline { get; } = Environment.TickCount64 + (long)Math.Min(timeout.TotalMilliseconds, long.MaxValue / 2);
+
+        /// <summary>Completes it with <paramref name="result"/> on the thread pool.</summary>
+        public void Post(byte[] result)
+        {
+            answer = result;
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+        }
+
+        /// <summary>Fails it on the thread pool (the caller's code never runs on the sweep, the canceller or a failing thread).</summary>
+        public void Post(Exception exception)
+        {
+            if (!Task.IsCompleted)
+            {
+                error = exception;
+                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            }
+        }
+
+        /// <summary>Cancels it on the thread pool.</summary>
+        public void PostCanceled(CancellationToken token)
+        {
+            canceled = token;
+            Post(new OperationCanceledException(token));
+        }
+
+        void IThreadPoolWorkItem.Execute()
+        {
+            if (error is OperationCanceledException && canceled.IsCancellationRequested)
+            {
+                TrySetCanceled(canceled);
+            }
+            else if (error is { } failed)
+            {
+                TrySetException(failed);
+            }
+            else
+            {
+                TrySetResult(answer!);
+            }
+        }
     }
 
     private MeshConnection(NodeAddress node, TcpClient client, object generation, MeshClientOptions options)
@@ -110,7 +164,7 @@ internal sealed class MeshConnection : IDisposable
                 return await waiter.Task.ConfigureAwait(false);
             }
 
-            using (cancellationToken.UnsafeRegister(static (state, token) => ((Waiter)state!).TrySetCanceled(token), waiter))
+            using (cancellationToken.UnsafeRegister(static (state, token) => ((Waiter)state!).PostCanceled(token), waiter))
             {
                 return await waiter.Task.ConfigureAwait(false);
             }
@@ -147,7 +201,7 @@ internal sealed class MeshConnection : IDisposable
         {
             if (waiter.Deadline <= now)
             {
-                waiter.TrySetException(new TimeoutException($"{Node} did not answer within {waiter.Timeout.TotalSeconds:0.###} s."));
+                waiter.Post(new TimeoutException($"{Node} did not answer within {waiter.Timeout.TotalSeconds:0.###} s."));
             }
         }
     }
@@ -157,26 +211,58 @@ internal sealed class MeshConnection : IDisposable
         try
         {
             var input = new FrameReader(stream);
+            var limit = options.MaxMessageSize + FrameWriter.IdSize;
             while (true)
             {
-                var (kind, id, body) = await input.ReadTaggedAsync(options.MaxMessageSize + FrameWriter.IdSize).ConfigureAwait(false)
-                    ?? throw new IOException($"{Node} closed the connection.");
-                if (waiters.TryGetValue(id, out var waiter))
+                var frame = await input.ReadTaggedAsync(limit).ConfigureAwait(false) ?? throw new IOException($"{Node} closed the connection.");
+                if (!options.InlineCompletions)
                 {
-                    if ((MessageKind)kind == waiter.Expected)
+                    Complete(frame, inline: false);
+                    continue;
+                }
+
+                // The answers that came together resume their callers here, one after the other, with the writer held:
+                // the requests they send meanwhile go out in one write, at the release.
+                writer.Hold();
+                var started = Stopwatch.GetTimestamp();
+                try
+                {
+                    do
                     {
-                        waiter.TrySetResult(body);
+                        Complete(frame, inline: Stopwatch.GetElapsedTime(started) < InlineBatchTime);
                     }
-                    else
-                    {
-                        waiter.TrySetException(new InvalidDataException($"{Node} answered {(MessageKind)kind} instead of {waiter.Expected}."));
-                    }
+                    while (input.TryReadTaggedBuffered(limit, out frame));
+                }
+                finally
+                {
+                    await writer.ReleaseAsync().ConfigureAwait(false);
                 }
             }
         }
         catch (Exception ex)
         {
             Fail(ex);
+        }
+    }
+
+    private void Complete((byte Kind, uint Id, byte[] Body) frame, bool inline)
+    {
+        if (!waiters.TryGetValue(frame.Id, out var waiter))
+        {
+            return; // Timed out or cancelled: a late answer is dropped.
+        }
+
+        if ((MessageKind)frame.Kind != waiter.Expected)
+        {
+            waiter.Post(new InvalidDataException($"{Node} answered {(MessageKind)frame.Kind} instead of {waiter.Expected}."));
+        }
+        else if (inline)
+        {
+            waiter.TrySetResult(frame.Body);
+        }
+        else
+        {
+            waiter.Post(frame.Body);
         }
     }
 
@@ -187,7 +273,7 @@ internal sealed class MeshConnection : IDisposable
         client.Dispose();
         foreach (var waiter in waiters.Values)
         {
-            waiter.TrySetException(new IOException($"The connection to {Node} failed: {ex.Message}", ex));
+            waiter.Post(new IOException($"The connection to {Node} failed: {ex.Message}", ex));
         }
     }
 

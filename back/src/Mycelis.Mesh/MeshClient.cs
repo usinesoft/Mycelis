@@ -34,6 +34,17 @@ public sealed class MeshClientOptions
     public int PoolSize { get; set; } = 4;
 
     /// <summary>
+    /// Whether a caller resumes on the connection's read loop when its answer comes, instead of on the thread pool. The
+    /// answers that came together are handed over one after the other (for at most 50 µs, then the rest go to the
+    /// thread pool), and the requests their callers send meanwhile on that connection go out together: no thread-pool
+    /// hop per answer and fewer writes, so less CPU per request. The caller's code then runs on the read loop until
+    /// its next await: it must not block there (no <c>.Result</c> or <c>Wait()</c> on another request, which would
+    /// hold that connection's answers until the request times out). Timeouts, cancellations and failures always resume
+    /// callers on the thread pool.
+    /// </summary>
+    public bool InlineCompletions { get; set; } = true;
+
+    /// <summary>
     /// How often the watchdog checks the nodes: it reconnects a node marked down, and asks through an open connection of every
     /// other node for its topology, to learn whether that node is active and which other nodes exist.
     /// <see cref="TimeSpan.Zero"/> turns the watchdog off (down nodes are then retried only by requests).

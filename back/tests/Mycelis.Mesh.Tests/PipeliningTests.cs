@@ -71,6 +71,65 @@ public class PipeliningTests
     }
 
     [Test]
+    public async Task Answers_reach_their_callers_on_the_thread_pool_when_inline_completions_are_off(CancellationToken cancellationToken)
+    {
+        var product = new GatedProduct();
+        var (mesh, master) = await StartAsync(product, cancellationToken);
+        await using var _ = mesh;
+        using var pool = new NodeConnectionPool(master.Self, new MeshClientOptions { PoolSize = 1, InlineCompletions = false });
+
+        var slow = RequestAsync(pool, "wait", "", TimeSpan.FromSeconds(10), cancellationToken);
+        var quick = await Task.WhenAll(Enumerable.Range(0, 20).Select(i => RequestAsync(pool, "echo", $"q{i}", TimeSpan.FromSeconds(10), cancellationToken)));
+        product.Gate.SetResult();
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(quick, Is.EqualTo(Enumerable.Range(0, 20).Select(i => $"q{i}")));
+            Assert.That(await slow, Is.EqualTo("waited"));
+        }
+    }
+
+    [Test]
+    public async Task Callers_that_send_again_from_the_read_loop_get_every_answer(CancellationToken cancellationToken)
+    {
+        // Each caller resumes on the read loop (writer held) and sends its next request from there: those requests
+        // must go out at the release, whatever the batch.
+        var (mesh, master) = await StartAsync(new GatedProduct(), cancellationToken);
+        await using var _ = mesh;
+        using var pool = new NodeConnectionPool(master.Self, new MeshClientOptions { PoolSize = 1 });
+
+        var answers = await Task.WhenAll(Enumerable.Range(0, 64).Select(async caller =>
+        {
+            var received = new List<string>();
+            for (var i = 0; i < 50; i++)
+            {
+                received.Add(await RequestAsync(pool, "echo", $"{caller}.{i}", TimeSpan.FromSeconds(10), cancellationToken));
+            }
+
+            return received;
+        }));
+
+        Assert.That(answers.Select((a, caller) => a.SequenceEqual(Enumerable.Range(0, 50).Select(i => $"{caller}.{i}"))), Is.All.True);
+    }
+
+    [Test]
+    public async Task A_cancelled_request_ends_at_once_and_keeps_the_connection(CancellationToken cancellationToken)
+    {
+        var product = new GatedProduct();
+        var (mesh, master) = await StartAsync(product, cancellationToken);
+        await using var _ = mesh;
+        using var pool = new NodeConnectionPool(master.Self, new MeshClientOptions { PoolSize = 1 });
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+        var waiting = RequestAsync(pool, "wait", "", TimeSpan.FromSeconds(10), cancel.Token);
+        await cancel.CancelAsync();
+
+        Assert.That(() => waiting, Throws.InstanceOf<OperationCanceledException>());
+        product.Gate.SetResult();
+        Assert.That(await RequestAsync(pool, "echo", "after", TimeSpan.FromSeconds(5), cancellationToken), Is.EqualTo("after"));
+    }
+
+    [Test]
     public async Task A_timeout_abandons_one_request_and_keeps_the_connection(CancellationToken cancellationToken)
     {
         var product = new GatedProduct();

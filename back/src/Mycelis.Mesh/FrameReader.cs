@@ -123,6 +123,42 @@ internal sealed class FrameReader(Stream stream, int bufferSize = 64 * 1024)
         return true;
     }
 
+    /// <summary>
+    /// The next frame of a multiplexed connection, split as <see cref="ReadTaggedAsync"/> does, if it is wholly buffered
+    /// (it is then consumed), without reading the stream.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The frame is larger than <paramref name="maxMessageSize"/>, or has no request id.</exception>
+    public bool TryReadTaggedBuffered(uint maxMessageSize, out (byte Kind, uint Id, byte[] Body) frame)
+    {
+        const int tag = 1 + sizeof(uint);
+        frame = default;
+        if (end - start < MessageFraming.HeaderSize)
+        {
+            return false;
+        }
+
+        var size = BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(start));
+        if (size > maxMessageSize || size > Array.MaxLength)
+        {
+            throw new InvalidDataException($"Message size {size} exceeds the limit of {maxMessageSize} bytes.");
+        }
+
+        if (size < tag)
+        {
+            throw new InvalidDataException("A frame without a request id.");
+        }
+
+        if (end - start - MessageFraming.HeaderSize < size)
+        {
+            return false;
+        }
+
+        start += MessageFraming.HeaderSize;
+        frame = (buffer[start], BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(start + 1)), buffer.AsSpan(start + tag, (int)size - tag).ToArray());
+        start += (int)size;
+        return true;
+    }
+
     /// <summary>Makes at least <paramref name="count"/> bytes available; false at the end of the stream with none.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> FillAsync(int count, CancellationToken cancellationToken)
