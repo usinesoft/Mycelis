@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-
 namespace Mycelis.Mesh;
 
 /// <summary>A node can not be used now: it is down, or went down while the caller waited for a connection.</summary>
@@ -10,13 +8,13 @@ internal sealed class NodeUnavailableException(NodeAddress node, string reason, 
 }
 
 /// <summary>
-/// The client connections to one node. At most <see cref="MeshClientOptions.PoolSize"/> are in use at once: a caller
-/// beyond that waits for one to come back. Connections are opened on demand and kept for the next caller.
+/// The client connections to one node, shared by all callers: each <see cref="MeshConnection"/> carries any number of
+/// requests at once. A request takes the connection with the fewest requests in flight; a new one is opened while every
+/// open connection is busy and fewer than <see cref="MeshClientOptions.PoolSize"/> exist.
 /// <list type="bullet">
-/// <item>A connection failure marks the node <b>down</b>: its idle connections are closed, callers waiting for one
-/// fail at once, and connections still in use are closed when they come back. Callers then use another node.</item>
-/// <item>A connection that may hold unread data (timeout, cancellation) is <b>discarded</b>: closed, without marking
-/// the node down.</item>
+/// <item>A connection failure marks the node <b>down</b>: requests to it fail at once, idle connections are closed,
+/// and busy ones once their requests are answered. Callers then use another node.</item>
+/// <item>A timeout or a cancellation abandons one request only; the connection is kept.</item>
 /// <item>A down node comes back through <see cref="TryRecoverAsync"/>, called by the client's watchdog, or by a
 /// request when no other node can be used.</item>
 /// </list>
@@ -24,7 +22,6 @@ internal sealed class NodeUnavailableException(NodeAddress node, string reason, 
 internal sealed class NodeConnectionPool : IDisposable
 {
     private readonly MeshClientOptions options;
-    private readonly SemaphoreSlim permits;
     private readonly SemaphoreSlim recovery = new(1, 1);
     private readonly Lock sync = new();
     private Generation current = new();
@@ -33,21 +30,21 @@ internal sealed class NodeConnectionPool : IDisposable
     private long lastFailedRecovery;
 
     /// <summary>
-    /// The connections opened since the node was last marked up. Marking it down replaces it: waiters on the old one
-    /// are released, and its connections are recognized and closed when they come back.
+    /// The connections opened since the node was last marked up. Marking it down replaces it, and retires its connections.
     /// </summary>
     private sealed class Generation
     {
-        public CancellationTokenSource Down { get; } = new();
+        /// <summary>Open connections (under <see cref="sync"/>).</summary>
+        public List<MeshConnection> Connections { get; } = [];
 
-        public ConcurrentQueue<MeshConnection> Idle { get; } = new();
+        /// <summary>Connections being opened (under <see cref="sync"/>).</summary>
+        public List<Task<MeshConnection>> Opening { get; } = [];
     }
 
     public NodeConnectionPool(NodeAddress node, MeshClientOptions options)
     {
         Node = node;
         this.options = options;
-        permits = new SemaphoreSlim(options.PoolSize, options.PoolSize);
     }
 
     public NodeAddress Node { get; }
@@ -64,115 +61,175 @@ internal sealed class NodeConnectionPool : IDisposable
     /// <summary>Why the node was last marked down, or could not be reached again.</summary>
     public string? LastError { get; private set; }
 
-    /// <summary>Connections waiting for a caller.</summary>
-    public int IdleCount => Volatile.Read(ref current).Idle.Count;
+    /// <summary>Connections open and usable.</summary>
+    public int ConnectionCount
+    {
+        get
+        {
+            lock (sync)
+            {
+                return current.Connections.Count(c => !c.IsBroken);
+            }
+        }
+    }
 
-    /// <summary>Connections given to callers and not returned yet.</summary>
-    public int InUseCount => options.PoolSize - permits.CurrentCount;
+    /// <summary>Requests in flight on the open connections.</summary>
+    public int PendingCount
+    {
+        get
+        {
+            lock (sync)
+            {
+                return current.Connections.Sum(c => c.Pending);
+            }
+        }
+    }
 
     /// <summary>
-    /// A connection to the node: an idle one, or a new one if fewer than <see cref="MeshClientOptions.PoolSize"/> are
-    /// open, otherwise the first to come back. Give it back with <see cref="Return"/> or <see cref="Discard"/>.
+    /// Sends one request to the node and returns the body of its answer (see <see cref="MeshConnection.ExchangeAsync"/>).
+    /// </summary>
+    /// <exception cref="NodeUnavailableException">The node is down, could not be reached, or the connection failed
+    /// (the node is then marked down).</exception>
+    /// <exception cref="TimeoutException">No answer within <paramref name="timeout"/>; the node is not marked down.</exception>
+    public async Task<byte[]> ExchangeAsync(
+        MessageKind request, ReadOnlyMemory<byte> body, MessageKind expected, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        var connection = await GetAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await connection.ExchangeAsync(request, body, expected, timeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (WireFormat.IsConnectionError(ex) && !cancellationToken.IsCancellationRequested)
+        {
+            MarkDown((Generation)connection.Generation, ex.Message);
+            throw new NodeUnavailableException(Node, ex.Message, ex);
+        }
+    }
+
+    /// <summary>
+    /// The connection for the next request: an idle one, else a new one while fewer than
+    /// <see cref="MeshClientOptions.PoolSize"/> exist, else the least busy.
     /// </summary>
     /// <exception cref="NodeUnavailableException">The node is down, or could not be reached.</exception>
     public async Task<MeshConnection> GetAsync(CancellationToken cancellationToken)
     {
-        var generation = Volatile.Read(ref current);
-        if (down || disposed)
+        Task<MeshConnection> opening;
+        lock (sync)
         {
-            throw Unavailable();
-        }
-
-        using (var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, generation.Down.Token))
-        {
-            try
+            if (down || disposed)
             {
-                await permits.WaitAsync(wait.Token).ConfigureAwait(false);
+                throw Unavailable();
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+
+            var generation = current;
+            generation.Connections.RemoveAll(c => c.IsBroken);
+            var best = generation.Connections.Count == 0 ? null : generation.Connections.MinBy(c => c.Pending);
+            var full = generation.Connections.Count + generation.Opening.Count >= options.PoolSize;
+            if (best is not null && (best.Pending == 0 || full))
             {
-                throw Unavailable(); // Marked down while waiting.
+                return best;
             }
-        }
 
-        if (down || disposed || generation != Volatile.Read(ref current))
-        {
-            permits.Release();
-            throw Unavailable();
-        }
-
-        if (generation.Idle.TryDequeue(out var idle))
-        {
-            return idle;
+            if (!full)
+            {
+                opening = Open(generation);
+            }
+            else
+            {
+                opening = generation.Opening[0]; // All being opened: wait for the first.
+            }
         }
 
         try
         {
-            return await MeshConnection.OpenAsync(Node, generation, options, cancellationToken).ConfigureAwait(false);
+            return await opening.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (WireFormat.IsConnectionError(ex) && !cancellationToken.IsCancellationRequested)
         {
-            permits.Release();
-            MarkDown(generation, ex.Message);
-            throw new NodeUnavailableException(Node, ex.Message, ex);
-        }
-        catch
-        {
-            permits.Release();
-            throw;
+            throw ex as NodeUnavailableException ?? new NodeUnavailableException(Node, ex.Message, ex);
         }
     }
 
-    /// <summary>Takes an idle connection without waiting or opening one (the watchdog uses it), or returns null.</summary>
-    public MeshConnection? TryGetIdle()
+    /// <summary>Whether a connection is open (the watchdog checks a node only through one).</summary>
+    public bool HasConnection
     {
-        if (down || disposed || !permits.Wait(0))
+        get
         {
-            return null;
+            lock (sync)
+            {
+                return !down && current.Connections.Count > 0;
+            }
         }
-
-        if (Volatile.Read(ref current).Idle.TryDequeue(out var idle))
-        {
-            return idle;
-        }
-
-        permits.Release();
-        return null;
     }
 
-    /// <summary>Gives back a connection after a complete exchange: kept for the next caller, unless the node was marked down meanwhile.</summary>
-    public void Return(MeshConnection connection)
+    /// <summary>
+    /// Opens a connection for the generation (under <see cref="sync"/>), shared by the callers that wait for it; a
+    /// failure marks the node down. Listed in <see cref="Generation.Opening"/> before it starts, since it may finish
+    /// at once (a loopback connect can) and must then leave the list.
+    /// </summary>
+    private Task<MeshConnection> Open(Generation generation)
     {
-        var generation = Volatile.Read(ref current);
-        if (!down && !disposed && connection.Generation == generation)
-        {
-            generation.Idle.Enqueue(connection);
-        }
-        else
-        {
-            connection.Dispose();
-        }
+        var opened = new TaskCompletionSource<MeshConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+        generation.Opening.Add(opened.Task);
+        _ = OpenCoreAsync();
+        return opened.Task;
 
-        permits.Release();
+        async Task OpenCoreAsync()
+        {
+            try
+            {
+                var connection = await MeshConnection.OpenAsync(Node, generation, options, CancellationToken.None).ConfigureAwait(false);
+                bool kept;
+                lock (sync)
+                {
+                    generation.Opening.Remove(opened.Task);
+                    kept = !disposed && generation == current;
+                    if (kept)
+                    {
+                        generation.Connections.Add(connection);
+                    }
+                }
+
+                if (kept)
+                {
+                    opened.SetResult(connection);
+                }
+                else
+                {
+                    connection.Dispose();
+                    opened.SetException(Unavailable());
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (sync)
+                {
+                    generation.Opening.Remove(opened.Task);
+                }
+
+                if (WireFormat.IsConnectionError(ex))
+                {
+                    MarkDown(generation, ex.Message);
+                    opened.SetException(new NodeUnavailableException(Node, ex.Message, ex));
+                }
+                else
+                {
+                    opened.SetException(ex);
+                }
+            }
+        }
     }
 
-    /// <summary>Closes a connection that may hold unread data, without marking the node down.</summary>
-    public void Discard(MeshConnection connection)
+    /// <summary>Closes a connection and marks the node down (tests use it to simulate a failure).</summary>
+    internal void Fail(MeshConnection connection, string reason)
     {
         connection.Dispose();
-        permits.Release();
-    }
-
-    /// <summary>Closes a connection that failed and marks the node down.</summary>
-    public void Fail(MeshConnection connection, string reason)
-    {
-        connection.Dispose();
-        permits.Release();
         MarkDown((Generation)connection.Generation, reason);
     }
 
     private void MarkDown(Generation generation, string reason)
     {
+        MeshConnection[] connections;
         lock (sync)
         {
             if (generation != current || down)
@@ -184,12 +241,12 @@ internal sealed class NodeConnectionPool : IDisposable
             LastError = reason;
             IsActive = null;
             current = new Generation();
+            connections = [.. generation.Connections];
         }
 
-        generation.Down.Cancel();
-        while (generation.Idle.TryDequeue(out var idle))
+        foreach (var connection in connections)
         {
-            idle.Dispose();
+            connection.Retire();
         }
     }
 
@@ -233,8 +290,12 @@ internal sealed class NodeConnectionPool : IDisposable
                 return false;
             }
 
-            generation.Idle.Enqueue(probe);
-            down = false;
+            lock (sync)
+            {
+                generation.Connections.Add(probe);
+                down = false;
+            }
+
             return true;
         }
         finally
@@ -246,17 +307,16 @@ internal sealed class NodeConnectionPool : IDisposable
     public void Dispose()
     {
         disposed = true;
-        Generation generation;
+        MeshConnection[] connections;
         lock (sync)
         {
-            generation = current;
+            connections = [.. current.Connections];
             current = new Generation();
         }
 
-        generation.Down.Cancel();
-        while (generation.Idle.TryDequeue(out var idle))
+        foreach (var connection in connections)
         {
-            idle.Dispose();
+            connection.Dispose();
         }
     }
 

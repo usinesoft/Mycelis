@@ -831,9 +831,9 @@ public sealed partial class MeshNode : IAsyncDisposable
             timeout.CancelAfter(options.ConnectTimeout);
 
             var hello = await MessageFraming.ReadAsync(client.GetStream(), Handshake.MaxSize, timeout.Token).ConfigureAwait(false);
-            if (hello is not null && Handshake.IsClient(hello))
+            if (hello is not null && Handshake.IsClient(hello, out var multiplexed))
             {
-                ServeClient(client);
+                ServeClient(client, multiplexed);
                 return;
             }
 
@@ -860,7 +860,7 @@ public sealed partial class MeshNode : IAsyncDisposable
         }
     }
 
-    private void ServeClient(TcpClient client)
+    private void ServeClient(TcpClient client, bool multiplexed)
     {
         lock (sync)
         {
@@ -876,82 +876,68 @@ public sealed partial class MeshNode : IAsyncDisposable
                 async () =>
                 {
                     await registered.Task.ConfigureAwait(false);
-                    await ClientLoopAsync(client).ConfigureAwait(false);
+                    await ClientLoopAsync(client, multiplexed).ConfigureAwait(false);
                 },
                 CancellationToken.None);
             registered.SetResult();
         }
     }
 
-    /// <summary>Answers one client's requests, one at a time, until it disconnects.</summary>
-    private async Task ClientLoopAsync(TcpClient client)
+    /// <summary>Requests in flight at once on one multiplexed client connection; the next one is read when one ends.</summary>
+    private const int ClientRequestsInFlight = 256;
+
+    /// <summary>
+    /// Answers one client's requests until it disconnects. A multiplexed client's requests carry ids: each runs as soon
+    /// as it is read, on the thread pool when more input is already buffered, else on this loop until its first wait
+    /// (at most <see cref="ClientRequestsInFlight"/> at once), and answers go out
+    /// as they are ready, those ready together in one write (<see cref="FrameWriter"/>). An older client's requests run
+    /// one at a time.
+    /// </summary>
+    private async Task ClientLoopAsync(TcpClient client, bool multiplexed)
     {
         var endPoint = client.Client.RemoteEndPoint;
         logger.LogInformation("Client {EndPoint} connected", endPoint);
         try
         {
             var stream = client.GetStream();
+            var input = new FrameReader(stream);
+            var writer = multiplexed ? new FrameWriter(stream, _ => client.Dispose()) : null;
+            var inFlight = multiplexed ? new SemaphoreSlim(ClientRequestsInFlight) : null;
+            var limit = options.MaxMessageSize + (multiplexed ? FrameWriter.IdSize : 0u);
             while (true)
             {
-                var frame = await MessageFraming.ReadAsync(stream, options.MaxMessageSize, lifetime.Token).ConfigureAwait(false);
+                var frame = await input.ReadAsync(limit, lifetime.Token).ConfigureAwait(false);
                 if (frame is null)
                 {
                     break;
                 }
 
-                switch (frame.Length > 0 ? (MessageKind)frame[0] : (MessageKind?)null)
+                if (writer is null)
                 {
-                    case MessageKind.TopologyRequest:
-                        await MessageFraming.WriteAsync(stream, MessageKind.TopologyResponse, GetTopology().Serialize(), lifetime.Token)
-                            .ConfigureAwait(false);
-                        break;
-
-                    case MessageKind.NodeCommandRequest:
-                        var result = await ExecuteClientCommandAsync(frame.AsMemory(1)).ConfigureAwait(false);
-                        await MessageFraming.WriteAsync(stream, MessageKind.NodeCommandResponse, NodeCommandMessages.SerializeResult(result), lifetime.Token)
-                            .ConfigureAwait(false);
-                        break;
-
-                    case MessageKind.CollectionChangeRequest:
-                        var change = CollectionChangeMessages.TryParseRequest(frame.AsSpan(1), out var parsed)
-                            ? await ExecuteCollectionChangeAsync(parsed, lifetime.Token).ConfigureAwait(false)
-                            : new CollectionChangeResult(CollectionChangeStatus.InvalidName, Metadata.Version, null);
-                        await MessageFraming.WriteAsync(stream, MessageKind.CollectionChangeResponse, CollectionChangeMessages.SerializeResult(change), lifetime.Token)
-                            .ConfigureAwait(false);
-                        break;
-
-                    case MessageKind.MetadataRequest:
-                        await MessageFraming.WriteAsync(stream, MessageKind.Metadata, Metadata.Serialize(), lifetime.Token).ConfigureAwait(false);
-                        break;
-
-                    case MessageKind.DataPutRequest:
-                        var put = DataMessages.TryParseChange(frame.AsSpan(1), out var collection, out var dataChange)
-                            ? await ChangeAsync(collection, dataChange, lifetime.Token).ConfigureAwait(false)
-                            : new DataChangeResult(DataChangeStatus.InvalidItem, 0, null);
-                        await MessageFraming.WriteAsync(stream, MessageKind.DataPutResponse, DataMessages.SerializeResult(put), lifetime.Token)
-                            .ConfigureAwait(false);
-                        break;
-
-                    case MessageKind.ProductRequest:
-                        var answer = DataMessages.TryParseProductRequest(frame.AsSpan(1), out var productRequest)
-                            ? await RequestAsync(productRequest, lifetime.Token).ConfigureAwait(false)
-                            : new ProductResult(ProductStatus.UnknownOperation, 0, null, []);
-                        await MessageFraming.WriteAsync(stream, MessageKind.ProductResponse, DataMessages.SerializeProductResult(answer), lifetime.Token)
-                            .ConfigureAwait(false);
-                        break;
-
-                    case MessageKind.DataQueryRequest:
-                        var read = DataMessages.TryParseQuery(frame.AsSpan(1), out var query, out var queried, out var key)
-                            ? await QueryAsync(query, queried, key, lifetime.Token).ConfigureAwait(false)
-                            : new DataQueryResult(DataChangeStatus.UnknownCollection, 0, null, []);
-                        await MessageFraming.WriteAsync(stream, MessageKind.DataQueryResponse, DataMessages.SerializeQueryResult(read), lifetime.Token)
-                            .ConfigureAwait(false);
-                        break;
-
-                    default:
+                    if (frame.Length > 0 && await HandleClientRequestAsync((MessageKind)frame[0], frame.AsMemory(1)).ConfigureAwait(false) is { } answer)
+                    {
+                        await MessageFraming.WriteAsync(stream, answer.Kind, answer.Body, lifetime.Token).ConfigureAwait(false);
+                    }
+                    else
+                    {
                         logger.LogWarning("Ignored unexpected frame from client {EndPoint}", endPoint);
-                        break;
+                    }
+
+                    continue;
                 }
+
+                if (frame.Length < 1 + FrameWriter.IdSize)
+                {
+                    logger.LogWarning("Client {EndPoint} sent a frame without a request id", endPoint);
+                    break;
+                }
+
+                // More requests already read: this one goes to the thread pool and the loop reads on. Otherwise it runs
+                // here until its first wait (a lone caller's request takes no thread hop).
+                await inFlight!.WaitAsync(lifetime.Token).ConfigureAwait(false);
+                _ = input.HasBuffered
+                    ? Task.Run(() => AnswerAsync(frame, writer, inFlight, client), CancellationToken.None)
+                    : AnswerAsync(frame, writer, inFlight, client);
             }
         }
         catch (Exception ex) when (IsConnectionError(ex))
@@ -963,6 +949,80 @@ public sealed partial class MeshNode : IAsyncDisposable
             clients.TryRemove(client, out _);
             client.Dispose();
             logger.LogInformation("Client {EndPoint} disconnected", endPoint);
+        }
+    }
+
+    /// <summary>Runs one request of a multiplexed client and queues its answer, with the request's id.</summary>
+    private async Task AnswerAsync(byte[] frame, FrameWriter writer, SemaphoreSlim inFlight, TcpClient client)
+    {
+        try
+        {
+            var id = BinaryPrimitives.ReadUInt32LittleEndian(frame.AsSpan(1));
+            if (await HandleClientRequestAsync((MessageKind)frame[0], frame.AsMemory(1 + FrameWriter.IdSize)).ConfigureAwait(false) is { } answer)
+            {
+                await writer.SendAsync(answer.Kind, id, answer.Body).ConfigureAwait(false);
+            }
+            else
+            {
+                logger.LogWarning("Ignored unexpected frame from client {EndPoint}", client.Client.RemoteEndPoint);
+            }
+        }
+        catch (Exception ex) when (IsConnectionError(ex))
+        {
+            // The client is gone, or the node is stopping: the read loop ends too.
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Client request failed; closing the connection");
+            client.Dispose();
+        }
+        finally
+        {
+            inFlight.Release();
+        }
+    }
+
+    /// <summary>The answer to one client request (kind and body), or null for a kind clients do not send.</summary>
+    private async Task<(MessageKind Kind, byte[] Body)?> HandleClientRequestAsync(MessageKind kind, ReadOnlyMemory<byte> body)
+    {
+        switch (kind)
+        {
+            case MessageKind.TopologyRequest:
+                return (MessageKind.TopologyResponse, GetTopology().Serialize());
+
+            case MessageKind.NodeCommandRequest:
+                var result = await ExecuteClientCommandAsync(body).ConfigureAwait(false);
+                return (MessageKind.NodeCommandResponse, NodeCommandMessages.SerializeResult(result));
+
+            case MessageKind.CollectionChangeRequest:
+                var change = CollectionChangeMessages.TryParseRequest(body.Span, out var parsed)
+                    ? await ExecuteCollectionChangeAsync(parsed, lifetime.Token).ConfigureAwait(false)
+                    : new CollectionChangeResult(CollectionChangeStatus.InvalidName, Metadata.Version, null);
+                return (MessageKind.CollectionChangeResponse, CollectionChangeMessages.SerializeResult(change));
+
+            case MessageKind.MetadataRequest:
+                return (MessageKind.Metadata, Metadata.Serialize());
+
+            case MessageKind.DataPutRequest:
+                var put = DataMessages.TryParseChange(body.Span, out var collection, out var dataChange)
+                    ? await ChangeAsync(collection, dataChange, lifetime.Token).ConfigureAwait(false)
+                    : new DataChangeResult(DataChangeStatus.InvalidItem, 0, null);
+                return (MessageKind.DataPutResponse, DataMessages.SerializeResult(put));
+
+            case MessageKind.ProductRequest:
+                var answer = DataMessages.TryParseProductRequest(body.Span, out var productRequest)
+                    ? await RequestAsync(productRequest, lifetime.Token).ConfigureAwait(false)
+                    : new ProductResult(ProductStatus.UnknownOperation, 0, null, []);
+                return (MessageKind.ProductResponse, DataMessages.SerializeProductResult(answer));
+
+            case MessageKind.DataQueryRequest:
+                var read = DataMessages.TryParseQuery(body.Span, out var query, out var queried, out var key)
+                    ? await QueryAsync(query, queried, key, lifetime.Token).ConfigureAwait(false)
+                    : new DataQueryResult(DataChangeStatus.UnknownCollection, 0, null, []);
+                return (MessageKind.DataQueryResponse, DataMessages.SerializeQueryResult(read));
+
+            default:
+                return null;
         }
     }
 

@@ -7,7 +7,8 @@
 //
 //   --items N         items loaded (default 1000000); ids 0..N-1, customer = N/20 customers (skewed), day = 3650 days
 //   --value N         average value size in bytes (default 200, uniform from N/2 to 3N/2)
-//   --concurrency N   requests in flight (default 64; Mycelis: one connection each, Redis: one multiplexed connection for reads)
+//   --concurrency N   requests in flight (default 64; Redis: one multiplexed connection for reads)
+//   --connections N   Mycelis: connections per node, each carrying many requests at once (default 4)
 //   --seconds N       duration of each run (default 10)
 //   --batch N         items per load batch (default 1000)
 //   --no-load         skip the load (the data is already there)
@@ -35,7 +36,7 @@ PowerThrottling.Disable();
 var options = Options.Parse(args);
 await using ITarget target = options.Target switch
 {
-    "mycelis" => await MycelisTarget.ConnectAsync(await ResolveAsync(options.Endpoints), options.Concurrency, options.ReplicaReads, options.Keys),
+    "mycelis" => await MycelisTarget.ConnectAsync(await ResolveAsync(options.Endpoints), options.Connections, options.ReplicaReads, options.Keys),
     "redis" => await RedisTarget.ConnectAsync(
         options.Endpoints, Environment.GetEnvironmentVariable("REDIS_PASSWORD"), options.RedisWait, options.ReplicaReads, options.RedisConnections),
     "frozencache" => await FrozenCacheTarget.ConnectAsync(options.Endpoints, options.Concurrency, options.Keys),
@@ -225,11 +226,11 @@ internal sealed class Data(int items, int valueSize)
 
 internal sealed record Options(
     string Target, string[] Endpoints, int Items, int ValueSize, int Concurrency, int Seconds, int Batch, bool Load, bool ReplicaReads, int Keys, bool Feed,
-    int RedisWait, int RedisConnections, int GetMany)
+    int RedisWait, int RedisConnections, int GetMany, int Connections)
 {
     public static Options Parse(string[] args)
     {
-        var options = new Options(string.Empty, [], 1_000_000, 200, 64, 10, 1000, true, false, 3, false, 0, 16, 100);
+        var options = new Options(string.Empty, [], 1_000_000, 200, 64, 10, 1000, true, false, 3, false, 0, 16, 100, 4);
         for (var i = 0; i < args.Length; i++)
         {
             string Next() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"{args[i]} needs a value");
@@ -247,6 +248,7 @@ internal sealed record Options(
                 "--replica-reads" => options with { ReplicaReads = true },
                 "--feed" => options with { Feed = true },
                 "--redis-wait" => options with { RedisWait = Int() },
+                "--connections" => options with { Connections = Int() },
                 "--get-many" => options with { GetMany = Int() },
                 "--redis-connections" => options with { RedisConnections = Int() },
                 "--keys" => options with { Keys = Int() is var keys and (2 or 3) ? keys : throw new ArgumentException("--keys is 2 or 3") },

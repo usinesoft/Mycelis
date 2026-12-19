@@ -12,76 +12,89 @@ public class NodeConnectionPoolTests
         PoolSize = poolSize,
     };
 
+    private static async Task<MeshTopologySnapshot> TopologyAsync(NodeConnectionPool pool, CancellationToken cancellationToken)
+    {
+        var response = await pool.ExchangeAsync(MessageKind.TopologyRequest, ReadOnlyMemory<byte>.Empty, MessageKind.TopologyResponse, TimeSpan.FromSeconds(2), cancellationToken);
+        return MeshTopologySnapshot.TryParse(response, out var topology) ? topology : throw new InvalidDataException("not a topology");
+    }
+
     [Test]
-    public async Task At_most_pool_size_connections_are_open_and_a_returned_one_is_reused(CancellationToken cancellationToken)
+    public async Task A_lone_caller_uses_one_connection(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(1);
+        mesh.StartAll();
+        using var pool = new NodeConnectionPool(mesh[0].Self, Options(4));
+
+        for (var i = 0; i < 10; i++)
+        {
+            Assert.That((await TopologyAsync(pool, cancellationToken)).Source, Is.EqualTo(mesh[0].Self));
+        }
+
+        Assert.That((pool.ConnectionCount, mesh[0].ClientCount), Is.EqualTo((1, 1)));
+    }
+
+    [Test]
+    public async Task Concurrent_requests_share_at_most_pool_size_connections(CancellationToken cancellationToken)
     {
         await using var mesh = TestMesh.Create(1);
         mesh.StartAll();
         using var pool = new NodeConnectionPool(mesh[0].Self, Options(2));
 
-        var first = await pool.GetAsync(cancellationToken);
-        var second = await pool.GetAsync(cancellationToken);
-        var third = pool.GetAsync(cancellationToken);
-        await Task.Delay(100, cancellationToken);
-        Assert.That(third.IsCompleted, Is.False, "the third caller waits");
-
-        pool.Return(first);
-        var reused = await third;
+        var topologies = await Task.WhenAll(Enumerable.Range(0, 200).Select(_ => TopologyAsync(pool, cancellationToken)));
 
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(reused, Is.SameAs(first));
-            Assert.That(pool.InUseCount, Is.EqualTo(2));
-            Assert.That(mesh[0].ClientCount, Is.EqualTo(2));
+            Assert.That(topologies.Select(t => t.Source), Is.All.EqualTo(mesh[0].Self));
+            Assert.That(pool.ConnectionCount, Is.InRange(1, 2));
+            Assert.That(mesh[0].ClientCount, Is.InRange(1, 2));
+            Assert.That(pool.PendingCount, Is.Zero);
         }
-
-        pool.Return(second);
-        pool.Return(reused);
-        Assert.That((pool.InUseCount, pool.IdleCount), Is.EqualTo((0, 2)));
     }
 
     [Test]
-    public async Task A_failure_marks_the_node_down_and_releases_waiting_callers_at_once(CancellationToken cancellationToken)
+    public async Task A_failure_marks_the_node_down_until_it_is_reached_again(CancellationToken cancellationToken)
     {
         await using var mesh = TestMesh.Create(1);
         mesh.StartAll();
         using var pool = new NodeConnectionPool(mesh[0].Self, Options(1));
-        var held = await pool.GetAsync(cancellationToken);
-        var waiting = pool.GetAsync(cancellationToken);
+        var connection = await pool.GetAsync(cancellationToken);
 
-        pool.Fail(held, "test failure");
+        pool.Fail(connection, "test failure");
 
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(async () => await waiting, Throws.InstanceOf<NodeUnavailableException>());
             Assert.That(pool.IsDown, Is.True);
             Assert.That(pool.LastError, Is.EqualTo("test failure"));
-            Assert.That(() => pool.GetAsync(cancellationToken), Throws.InstanceOf<NodeUnavailableException>(), "a down node fails fast");
+            Assert.That(() => TopologyAsync(pool, cancellationToken), Throws.InstanceOf<NodeUnavailableException>(), "a down node fails fast");
         }
 
         Assert.That(await pool.TryRecoverAsync(force: true, cancellationToken), Is.True);
         var again = await pool.GetAsync(cancellationToken);
-        pool.Return(again);
-        Assert.That(pool.IsDown, Is.False);
+        await TopologyAsync(pool, cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(pool.IsDown, Is.False);
+            Assert.That(again, Is.Not.SameAs(connection), "a connection from before the node went down is not reused");
+        }
     }
 
     [Test]
-    public async Task A_connection_from_before_the_node_went_down_is_not_reused(CancellationToken cancellationToken)
+    public async Task A_closed_connection_is_replaced_without_marking_the_node_down(CancellationToken cancellationToken)
     {
         await using var mesh = TestMesh.Create(1);
         mesh.StartAll();
-        using var pool = new NodeConnectionPool(mesh[0].Self, Options(2));
-        var old = await pool.GetAsync(cancellationToken);
-        var failing = await pool.GetAsync(cancellationToken);
+        using var pool = new NodeConnectionPool(mesh[0].Self, Options(1));
+        var connection = await pool.GetAsync(cancellationToken);
 
-        pool.Fail(failing, "broken");
-        await pool.TryRecoverAsync(force: true, cancellationToken);
-        pool.Return(old);
+        connection.Dispose();
+        await TopologyAsync(pool, cancellationToken);
 
-        Assert.That(pool.IdleCount, Is.EqualTo(1), "only the connection opened by the recovery");
-        var next = await pool.GetAsync(cancellationToken);
-        Assert.That(next, Is.Not.SameAs(old));
-        pool.Return(next);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(pool.IsDown, Is.False);
+            Assert.That(await pool.GetAsync(cancellationToken), Is.Not.SameAs(connection));
+        }
     }
 }
 

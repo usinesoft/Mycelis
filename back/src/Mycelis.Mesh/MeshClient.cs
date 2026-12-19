@@ -28,13 +28,13 @@ public sealed class MeshClientOptions
     public TimeSpan FeedTimeout { get; set; } = TimeSpan.FromMinutes(2);
 
     /// <summary>
-    /// Most connections open to one node. That many requests to the node run at once; more wait for a connection to
-    /// come back.
+    /// Most connections open to one node. Each carries any number of requests at once (answers are matched by id):
+    /// a request takes the least busy connection, and a new one is opened only while all are busy.
     /// </summary>
     public int PoolSize { get; set; } = 4;
 
     /// <summary>
-    /// How often the watchdog checks the nodes: it reconnects a node marked down, and asks an idle connection of every
+    /// How often the watchdog checks the nodes: it reconnects a node marked down, and asks through an open connection of every
     /// other node for its topology, to learn whether that node is active and which other nodes exist.
     /// <see cref="TimeSpan.Zero"/> turns the watchdog off (down nodes are then retried only by requests).
     /// </summary>
@@ -190,8 +190,9 @@ public interface IMeshClient
 }
 
 /// <summary>
-/// A mesh client for a service with many concurrent callers. It keeps a pool of connections per node
-/// (<see cref="MeshClientOptions.PoolSize"/>), so requests run concurrently, and it is not a mesh member: it sends a
+/// A mesh client for a service with many concurrent callers. It keeps a few connections per node
+/// (<see cref="MeshClientOptions.PoolSize"/>), each carrying many requests at once (answers matched by id; requests
+/// queued while one is written go out together), and it is not a mesh member: it sends a
 /// client handshake, gets no heartbeats and takes no part in the election.
 /// <list type="bullet">
 /// <item><b>Where requests go.</b> Mesh requests go to <see cref="ConnectedNode"/>, else to the first usable node
@@ -274,7 +275,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
 
             try
             {
-                pool.Return(await pool.GetAsync(cancellationToken).ConfigureAwait(false));
+                await pool.GetAsync(cancellationToken).ConfigureAwait(false);
                 home = node;
                 logger.LogInformation("Connected to {Node}", node);
                 await LocateAsync(cancellationToken).ConfigureAwait(false);
@@ -670,39 +671,30 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
         StartWatchdog();
         HashSet<NodeAddress> tried = [];
         List<string> failures = [];
-        while (await AcquireAsync(order, tried, failures, cancellationToken).ConfigureAwait(false) is { } acquired)
+        while (await NextPoolAsync(order, tried, failures, cancellationToken).ConfigureAwait(false) is { } pool)
         {
-            var (pool, connection) = acquired;
             try
             {
-                var response = await connection.ExchangeAsync(request, body, expected, options, cancellationToken, timeout).ConfigureAwait(false);
-                pool.Return(connection);
+                var response = await pool.ExchangeAsync(request, body, expected, timeout ?? options.RequestTimeout, cancellationToken).ConfigureAwait(false);
                 return (pool.Node, response);
             }
             catch (TimeoutException ex)
             {
-                // Slow, not necessarily down: the answer may still come, so the connection is not reused.
-                pool.Discard(connection);
+                // Slow, not necessarily down: the connection stays, and a late answer is dropped.
                 failures.Add(ex.Message);
                 logger.LogInformation("{Reason} Trying another node", ex.Message);
             }
-            catch (Exception ex) when (WireFormat.IsConnectionError(ex) && !cancellationToken.IsCancellationRequested)
+            catch (NodeUnavailableException ex)
             {
-                pool.Fail(connection, ex.Message);
-                failures.Add($"{pool.Node}: {ex.Message}");
+                failures.Add(ex.Message);
                 logger.LogInformation("Request to {Node} failed ({Reason}); trying another node", pool.Node, ex.Message);
-            }
-            catch
-            {
-                pool.Discard(connection);
-                throw;
             }
         }
 
         throw new MeshClientException($"No node available ({string.Join("; ", failures)}).");
     }
 
-    private async Task<(NodeConnectionPool Pool, MeshConnection Connection)?> AcquireAsync(
+    private async Task<NodeConnectionPool?> NextPoolAsync(
         IReadOnlyList<NodeAddress> order, HashSet<NodeAddress> tried, List<string> failures, CancellationToken cancellationToken)
     {
         foreach (var recoverDown in (bool[])[false, true])
@@ -722,14 +714,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
                     continue;
                 }
 
-                try
-                {
-                    return (pool, await pool.GetAsync(cancellationToken).ConfigureAwait(false));
-                }
-                catch (NodeUnavailableException ex)
-                {
-                    failures.Add(ex.Message);
-                }
+                return pool;
             }
         }
 
@@ -806,7 +791,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
 
             try
             {
-                pool.Return(await pool.GetAsync(cancellationToken).ConfigureAwait(false));
+                await pool.GetAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (NodeUnavailableException)
             {
@@ -861,7 +846,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
         }
     }
 
-    /// <summary>Reconnects down nodes, and refreshes the activity of the others through an idle connection.</summary>
+    /// <summary>Reconnects down nodes, and refreshes the activity of the others through an open connection.</summary>
     private async Task WatchdogAsync(CancellationToken cancellationToken)
     {
         try
@@ -892,18 +877,17 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
                 return;
             }
 
-            // Only an idle connection: a busy node is evidently up, and the check must not take a caller's place.
-            if (pool.TryGetIdle() is not { } connection)
+            // Only through an open connection: a node this client does not use is not connected to by the watchdog.
+            if (!pool.HasConnection)
             {
                 return;
             }
 
             try
             {
-                var response = await connection.ExchangeAsync(
-                    MessageKind.TopologyRequest, ReadOnlyMemory<byte>.Empty, MessageKind.TopologyResponse, options, cancellationToken)
+                var response = await pool.ExchangeAsync(
+                    MessageKind.TopologyRequest, ReadOnlyMemory<byte>.Empty, MessageKind.TopologyResponse, options.RequestTimeout, cancellationToken)
                     .ConfigureAwait(false);
-                pool.Return(connection);
                 if (MeshTopologySnapshot.TryParse(response, out var topology))
                 {
                     Learn(topology);
@@ -911,17 +895,10 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
             }
             catch (TimeoutException)
             {
-                pool.Discard(connection);
             }
-            catch (Exception ex) when (WireFormat.IsConnectionError(ex) && !cancellationToken.IsCancellationRequested)
+            catch (NodeUnavailableException ex)
             {
-                pool.Fail(connection, ex.Message);
                 logger.LogInformation("{Node} is down ({Reason})", pool.Node, ex.Message);
-            }
-            catch
-            {
-                pool.Discard(connection);
-                throw;
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
