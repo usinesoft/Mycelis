@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace Mycelis.Mesh;
 
 /// <summary>A node can not be used now: it is down, or went down while the caller waited for a connection.</summary>
@@ -91,7 +93,9 @@ internal sealed class NodeConnectionPool : IDisposable
     /// <exception cref="NodeUnavailableException">The node is down, could not be reached, or the connection failed
     /// (the node is then marked down).</exception>
     /// <exception cref="TimeoutException">No answer within <paramref name="timeout"/>; the node is not marked down.</exception>
-    public async Task<byte[]> ExchangeAsync(
+    /// <remarks>Await it once (its state machine is pooled).</remarks>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<byte[]> ExchangeAsync(
         MessageKind request, ReadOnlyMemory<byte> body, MessageKind expected, TimeSpan timeout, CancellationToken cancellationToken)
     {
         var connection = await GetAsync(cancellationToken).ConfigureAwait(false);
@@ -111,23 +115,32 @@ internal sealed class NodeConnectionPool : IDisposable
     /// <see cref="MeshClientOptions.PoolSize"/> exist, else the least busy.
     /// </summary>
     /// <exception cref="NodeUnavailableException">The node is down, or could not be reached.</exception>
-    public async Task<MeshConnection> GetAsync(CancellationToken cancellationToken)
+    public ValueTask<MeshConnection> GetAsync(CancellationToken cancellationToken)
     {
+        // Not async when a connection is there (every request but the first ones): no task to allocate.
         Task<MeshConnection> opening;
         lock (sync)
         {
             if (down || disposed)
             {
-                throw Unavailable();
+                return ValueTask.FromException<MeshConnection>(Unavailable());
             }
 
             var generation = current;
-            generation.Connections.RemoveAll(c => c.IsBroken);
-            var best = generation.Connections.Count == 0 ? null : generation.Connections.MinBy(c => c.Pending);
+            generation.Connections.RemoveAll(static c => c.IsBroken);
+            MeshConnection? best = null;
+            foreach (var connection in generation.Connections)
+            {
+                if (best is null || connection.Pending < best.Pending)
+                {
+                    best = connection;
+                }
+            }
+
             var full = generation.Connections.Count + generation.Opening.Count >= options.PoolSize;
             if (best is not null && (best.Pending == 0 || full))
             {
-                return best;
+                return ValueTask.FromResult(best);
             }
 
             if (!full)
@@ -140,6 +153,11 @@ internal sealed class NodeConnectionPool : IDisposable
             }
         }
 
+        return WaitOpenAsync(opening, cancellationToken);
+    }
+
+    private async ValueTask<MeshConnection> WaitOpenAsync(Task<MeshConnection> opening, CancellationToken cancellationToken)
+    {
         try
         {
             return await opening.WaitAsync(cancellationToken).ConfigureAwait(false);

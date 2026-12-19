@@ -90,8 +90,16 @@ public sealed class CacheClient(IMeshClient client, bool readFromReplicas = fals
         Checked(await client.DeleteAsync(collection, CacheStore.KeyOf(key), cancellationToken).ConfigureAwait(false), collection);
 
     /// <summary>The value of the item whose key 0 is <paramref name="key"/>, or null.</summary>
-    public async Task<byte[]?> GetAsync(string collection, long key, CancellationToken cancellationToken = default) =>
-        (await GetManyAsync(collection, [key], cancellationToken).ConfigureAwait(false))[0];
+    public async Task<byte[]?> GetAsync(string collection, long key, CancellationToken cancellationToken = default)
+    {
+        // Not through GetManyAsync: one state machine and no arrays of keys and values (the hot path of a get).
+        var body = new byte[sizeof(long)];
+        BinaryPrimitives.WriteInt64LittleEndian(body, key);
+        var result = await SendAsync(collection, CacheProduct.GetOperation, body, cancellationToken).ConfigureAwait(false);
+        var answer = Checked(result, CacheProduct.GetOperation, collection);
+        var length = BinaryPrimitives.ReadInt32LittleEndian(answer);
+        return length < 0 ? null : answer.AsSpan(sizeof(int), length).ToArray();
+    }
 
     /// <summary>The values of the items whose key 0 are <paramref name="keys"/>, null where absent, read together.</summary>
     public async Task<byte[]?[]> GetManyAsync(string collection, long[] keys, CancellationToken cancellationToken = default)
@@ -166,17 +174,19 @@ public sealed class CacheClient(IMeshClient client, bool readFromReplicas = fals
         return result.Version;
     }
 
-    private async Task<byte[]> RequestAsync(string collection, string operation, byte[] body, CancellationToken cancellationToken)
-    {
-        var request = new ProductRequest(collection, operation, body);
-        if (ReadFromReplicas)
-        {
-            request = request with { ReadFrom = ReadFrom.Replica, MinVersion = written.GetValueOrDefault(KeyOf(collection)) };
-        }
+    private async Task<byte[]> RequestAsync(string collection, string operation, byte[] body, CancellationToken cancellationToken) =>
+        Checked(await SendAsync(collection, operation, body, cancellationToken).ConfigureAwait(false), operation, collection);
 
-        var result = await client.RequestAsync(request, cancellationToken).ConfigureAwait(false);
-        return result.Status == ProductStatus.Done
+    private Task<ProductResult> SendAsync(string collection, string operation, byte[] body, CancellationToken cancellationToken)
+    {
+        var request = ReadFromReplicas
+            ? new ProductRequest(collection, operation, body) { ReadFrom = ReadFrom.Replica, MinVersion = written.GetValueOrDefault(KeyOf(collection)) }
+            : new ProductRequest(collection, operation, body);
+        return client.RequestAsync(request, cancellationToken);
+    }
+
+    private static byte[] Checked(ProductResult result, string operation, string collection) =>
+        result.Status == ProductStatus.Done
             ? result.Body
             : throw new CacheException($"{operation} on {collection} failed: {result.Status} {result.Error}".TrimEnd());
-    }
 }

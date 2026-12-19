@@ -373,8 +373,36 @@ internal static class DataMessages
     public static byte[] SerializeAck(uint id, DataChangeStatus status, long version, string? message = null) =>
         Build(w => w.Id(id).Byte((byte)status).Int64(version).Message(status, message));
 
-    public static byte[] SerializeProductRequest(ProductRequest request) =>
-        Build(w => w.Name(request.Collection).Key(request.Operation).Byte((byte)request.ReadFrom).Int64(request.MinVersion).Bytes(request.Body));
+    public static byte[] SerializeProductRequest(ProductRequest request) => SerializeProductRequest(request.Collection, request);
+
+    /// <summary>The request for <paramref name="collection"/> (its normalized name), sized exactly: one per product request, the hot path of a cache get.</summary>
+    public static byte[] SerializeProductRequest(string collection, ProductRequest request)
+    {
+        var nameLength = Encoding.UTF8.GetByteCount(collection);
+        if (nameLength > MeshMetadata.MaxNameBytes)
+        {
+            throw new ArgumentException($"Collection names are limited to {MeshMetadata.MaxNameBytes} UTF-8 bytes.", nameof(collection));
+        }
+
+        var operationLength = Encoding.UTF8.GetByteCount(request.Operation);
+        if (operationLength > MaxKeyBytes)
+        {
+            throw new ArgumentException($"Keys are limited to {MaxKeyBytes} UTF-8 bytes.", nameof(request));
+        }
+
+        var bytes = new byte[sizeof(ushort) + nameLength + sizeof(int) + operationLength + 1 + sizeof(long) + request.Body.Length];
+        var span = bytes.AsSpan();
+        BinaryPrimitives.WriteUInt16LittleEndian(span, (ushort)nameLength);
+        Encoding.UTF8.GetBytes(collection, span[sizeof(ushort)..]);
+        span = span[(sizeof(ushort) + nameLength)..];
+        BinaryPrimitives.WriteInt32LittleEndian(span, operationLength);
+        Encoding.UTF8.GetBytes(request.Operation, span[sizeof(int)..]);
+        span = span[(sizeof(int) + operationLength)..];
+        span[0] = (byte)request.ReadFrom;
+        BinaryPrimitives.WriteInt64LittleEndian(span[1..], request.MinVersion);
+        request.Body.CopyTo(span[(1 + sizeof(long))..]);
+        return bytes;
+    }
 
     public static byte[] SerializeProductForward(uint id, ProductRequest request) =>
         Build(w => w.Id(id).Bytes(SerializeProductRequest(request)));

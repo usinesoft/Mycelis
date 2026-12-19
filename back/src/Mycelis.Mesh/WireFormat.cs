@@ -30,6 +30,15 @@ internal static class WireFormat
         }
 
         var length = source[0];
+        var encoded = source[..(1 + length + sizeof(ushort))];
+        if (lastAddress is { } last && encoded.SequenceEqual(lastEncoded))
+        {
+            // Every answer names the master: the same few addresses, read again and again.
+            address = last;
+            source = source[encoded.Length..];
+            return true;
+        }
+
         var ip = new IPAddress(source.Slice(1, length));
         var port = BinaryPrimitives.ReadUInt16LittleEndian(source[(1 + length)..]);
         if (port == 0)
@@ -38,9 +47,18 @@ internal static class WireFormat
         }
 
         address = new NodeAddress(ip, port);
-        source = source[(1 + length + sizeof(ushort))..];
+        lastEncoded = encoded.ToArray();
+        lastAddress = address;
+        source = source[encoded.Length..];
         return true;
     }
+
+    // The last address read on this thread and its encoding (NodeAddress is immutable, so it can be shared).
+    [ThreadStatic]
+    private static NodeAddress? lastAddress;
+
+    [ThreadStatic]
+    private static byte[]? lastEncoded;
 
     /// <summary>Exceptions that mean "this connection failed", as opposed to programming errors.</summary>
     public static bool IsConnectionError(Exception ex) =>

@@ -526,26 +526,38 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
     public Task<ProductResult> RequestAsync(string collection, string operation, byte[] body, CancellationToken cancellationToken = default) =>
         RequestAsync(new ProductRequest(collection, operation, body), cancellationToken);
 
-    public async Task<ProductResult> RequestAsync(ProductRequest request, CancellationToken cancellationToken = default)
+    public Task<ProductResult> RequestAsync(ProductRequest request, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(request);
-        ArgumentException.ThrowIfNullOrEmpty(request.Operation, nameof(request));
-        ArgumentNullException.ThrowIfNull(request.Body, nameof(request));
-        ArgumentOutOfRangeException.ThrowIfNegative(request.MinVersion, nameof(request));
-        var name = ValidCollection(request.Collection);
-        var body = DataMessages.SerializeProductRequest(request with { Collection = name });
-        if (body.Length + 1L > options.MaxMessageSize)
+        // Not async on the way to the master: one state machine less per request (the hot path of a cache get).
+        string name;
+        byte[] body;
+        try
         {
-            throw new ArgumentException($"The request ({body.Length} bytes) exceeds the {options.MaxMessageSize}-byte message limit.", nameof(request));
+            ArgumentNullException.ThrowIfNull(request);
+            ArgumentException.ThrowIfNullOrEmpty(request.Operation, nameof(request));
+            ArgumentNullException.ThrowIfNull(request.Body, nameof(request));
+            ArgumentOutOfRangeException.ThrowIfNegative(request.MinVersion, nameof(request));
+            name = ValidCollection(request.Collection);
+            body = DataMessages.SerializeProductRequest(name, request);
+            if (body.Length + 1L > options.MaxMessageSize)
+            {
+                throw new ArgumentException($"The request ({body.Length} bytes) exceeds the {options.MaxMessageSize}-byte message limit.", nameof(request));
+            }
+        }
+        catch (ArgumentException ex)
+        {
+            return Task.FromException<ProductResult>(ex);
         }
 
-        if (request.ReadFrom == ReadFrom.Master)
-        {
-            return await SendDataAsync(name, MessageKind.ProductRequest, body, MessageKind.ProductResponse,
-                ParseProduct, r => (AsDataStatus(r.Status), r.Master), cancellationToken).ConfigureAwait(false);
-        }
+        return request.ReadFrom == ReadFrom.Master
+            ? SendDataAsync(name, MessageKind.ProductRequest, body, MessageKind.ProductResponse,
+                ParseProduct, static r => (AsDataStatus(r.Status), r.Master), cancellationToken)
+            : RequestFromReplicaAsync(name, body, cancellationToken);
+    }
 
-        // From a replica: whichever node answers does it (or routes it to the master), so no learned master is used.
+    /// <summary>From a replica: whichever node answers does it (or routes it to the master), so no learned master is used.</summary>
+    private async Task<ProductResult> RequestFromReplicaAsync(string name, byte[] body, CancellationToken cancellationToken)
+    {
         await LocateAsync(cancellationToken).ConfigureAwait(false);
         var (node, response) = await SendAsync(ReplicaOrder(), MessageKind.ProductRequest, body, MessageKind.ProductResponse, cancellationToken)
             .ConfigureAwait(false);
@@ -602,19 +614,22 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
         Func<NodeAddress, byte[], T> parse, Func<T, (DataChangeStatus Status, NodeAddress? Master)> outcome, CancellationToken cancellationToken,
         TimeSpan? timeout = null)
     {
-        if (masters.TryGetValue(collection, out var master) && PoolFor(master) is { IsDown: false, IsActive: not false })
+        if (masters.TryGetValue(collection, out var master) && PoolFor(master) is { IsDown: false, IsActive: not false } pool)
         {
             try
             {
-                var (node, response) = await SendAsync([master], request, body, expected, cancellationToken, timeout).ConfigureAwait(false);
-                var direct = parse(node, response);
+                // Straight to its pool (what SendAsync does for one node, without the lists it keeps to try several).
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) == 1, this);
+                StartWatchdog();
+                var response = await pool.ExchangeAsync(request, body, expected, timeout ?? options.RequestTimeout, cancellationToken).ConfigureAwait(false);
+                var direct = parse(master, response);
                 if (outcome(direct).Status != DataChangeStatus.NotMaster)
                 {
                     LearnMaster(collection, outcome(direct));
                     return direct;
                 }
             }
-            catch (MeshClientException ex)
+            catch (Exception ex) when (ex is TimeoutException or NodeUnavailableException or MeshClientException)
             {
                 logger.LogDebug("Master {Master} of {Collection} failed ({Reason}); routing through the mesh", master, collection, ex.Message);
             }

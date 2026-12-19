@@ -43,12 +43,26 @@ public sealed class MeshMetadata
     public static string? NormalizeName(string? name)
     {
         var trimmed = name?.Trim();
-        if (string.IsNullOrEmpty(trimmed) || trimmed.Any(char.IsControl) || Encoding.UTF8.GetByteCount(trimmed) > MaxNameBytes)
+        if (string.IsNullOrEmpty(trimmed) || HasControl(trimmed) || Encoding.UTF8.GetByteCount(trimmed) > MaxNameBytes)
         {
             return null;
         }
 
         return trimmed;
+    }
+
+    private static bool HasControl(string text)
+    {
+        // A loop, not LINQ: called for every request (no enumerator to allocate).
+        foreach (var c in text)
+        {
+            if (char.IsControl(c))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public bool Contains(string name) => Collections.Contains(name, StringComparer.Ordinal);

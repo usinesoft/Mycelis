@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 
 namespace Mycelis.Mesh;
 
@@ -16,6 +17,7 @@ internal sealed class FrameReader(Stream stream, int bufferSize = 64 * 1024)
     /// <summary>The next frame's payload, or null at the end of the stream between frames.</summary>
     /// <exception cref="EndOfStreamException">The stream ended inside a frame.</exception>
     /// <exception cref="InvalidDataException">The frame is larger than <paramref name="maxMessageSize"/>.</exception>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<byte[]?> ReadAsync(uint maxMessageSize, CancellationToken cancellationToken = default)
     {
         if (!await FillAsync(MessageFraming.HeaderSize, cancellationToken).ConfigureAwait(false))
@@ -41,6 +43,54 @@ internal sealed class FrameReader(Stream stream, int bufferSize = 64 * 1024)
         }
 
         return payload;
+    }
+
+    /// <summary>
+    /// The next frame of a multiplexed connection, split: its kind byte, its request id, and the rest of the payload in an
+    /// array of its own (one copy, where <see cref="ReadAsync"/> and a slice make two); null at the end of the stream
+    /// between frames.
+    /// </summary>
+    /// <exception cref="EndOfStreamException">The stream ended inside a frame.</exception>
+    /// <exception cref="InvalidDataException">The frame is larger than <paramref name="maxMessageSize"/>, or has no request id.</exception>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<(byte Kind, uint Id, byte[] Body)?> ReadTaggedAsync(uint maxMessageSize, CancellationToken cancellationToken = default)
+    {
+        const int tag = 1 + sizeof(uint);
+        if (!await FillAsync(MessageFraming.HeaderSize, cancellationToken).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        var size = BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(start));
+        if (size > maxMessageSize || size > Array.MaxLength)
+        {
+            throw new InvalidDataException($"Message size {size} exceeds the limit of {maxMessageSize} bytes.");
+        }
+
+        if (size < tag)
+        {
+            throw new InvalidDataException("A frame without a request id.");
+        }
+
+        if (!await FillAsync(MessageFraming.HeaderSize + tag, cancellationToken).ConfigureAwait(false))
+        {
+            throw new EndOfStreamException("The stream ended inside a message.");
+        }
+
+        start += MessageFraming.HeaderSize;
+        var kind = buffer[start];
+        var id = BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(start + 1));
+        start += tag;
+        var body = size == tag ? [] : new byte[size - tag];
+        var copied = Math.Min(body.Length, end - start);
+        buffer.AsSpan(start, copied).CopyTo(body);
+        start += copied;
+        if (copied < body.Length)
+        {
+            await stream.ReadExactlyAsync(body.AsMemory(copied), cancellationToken).ConfigureAwait(false);
+        }
+
+        return (kind, id, body);
     }
 
     /// <summary>
@@ -74,6 +124,7 @@ internal sealed class FrameReader(Stream stream, int bufferSize = 64 * 1024)
     }
 
     /// <summary>Makes at least <paramref name="count"/> bytes available; false at the end of the stream with none.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> FillAsync(int count, CancellationToken cancellationToken)
     {
         if (end - start >= count)

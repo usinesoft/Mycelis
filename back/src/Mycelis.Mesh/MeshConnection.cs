@@ -1,6 +1,6 @@
-using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 
 namespace Mycelis.Mesh;
 
@@ -87,7 +87,9 @@ internal sealed class MeshConnection : IDisposable
     /// </summary>
     /// <exception cref="TimeoutException">No answer within <paramref name="timeout"/>.</exception>
     /// <exception cref="IOException">The connection failed (every request in flight on it fails).</exception>
-    public async Task<byte[]> ExchangeAsync(
+    // Pooled: one per request, awaited once by its caller (the pool).
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<byte[]> ExchangeAsync(
         MessageKind request, ReadOnlyMemory<byte> body, MessageKind expected, TimeSpan timeout, CancellationToken cancellationToken)
     {
         var id = Interlocked.Increment(ref lastId);
@@ -157,23 +159,17 @@ internal sealed class MeshConnection : IDisposable
             var input = new FrameReader(stream);
             while (true)
             {
-                var frame = await input.ReadAsync(options.MaxMessageSize + FrameWriter.IdSize).ConfigureAwait(false)
+                var (kind, id, body) = await input.ReadTaggedAsync(options.MaxMessageSize + FrameWriter.IdSize).ConfigureAwait(false)
                     ?? throw new IOException($"{Node} closed the connection.");
-                if (frame.Length < 1 + FrameWriter.IdSize)
-                {
-                    throw new InvalidDataException($"{Node} sent a frame without a request id.");
-                }
-
-                var id = BinaryPrimitives.ReadUInt32LittleEndian(frame.AsSpan(1));
                 if (waiters.TryGetValue(id, out var waiter))
                 {
-                    if ((MessageKind)frame[0] == waiter.Expected)
+                    if ((MessageKind)kind == waiter.Expected)
                     {
-                        waiter.TrySetResult(frame[(1 + FrameWriter.IdSize)..]);
+                        waiter.TrySetResult(body);
                     }
                     else
                     {
-                        waiter.TrySetException(new InvalidDataException($"{Node} answered {(MessageKind)frame[0]} instead of {waiter.Expected}."));
+                        waiter.TrySetException(new InvalidDataException($"{Node} answered {(MessageKind)kind} instead of {waiter.Expected}."));
                     }
                 }
             }
