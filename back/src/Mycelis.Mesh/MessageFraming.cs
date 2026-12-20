@@ -20,15 +20,24 @@ public static class MessageFraming
     private const int CoalesceThreshold = 64 * 1024;
 
     public static ValueTask WriteAsync(Stream stream, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken = default) =>
-        WriteCoreAsync(stream, null, payload, cancellationToken);
+        WriteCoreAsync(stream, null, default, payload, cancellationToken);
 
     /// <summary>Writes a frame whose payload is <paramref name="kind"/> followed by <paramref name="body"/>.</summary>
     internal static ValueTask WriteAsync(Stream stream, MessageKind kind, ReadOnlyMemory<byte> body, CancellationToken cancellationToken = default) =>
-        WriteCoreAsync(stream, (byte)kind, body, cancellationToken);
+        WriteCoreAsync(stream, (byte)kind, default, body, cancellationToken);
 
     /// <summary>As <see cref="WriteAsync(Stream, MessageKind, ReadOnlyMemory{byte}, CancellationToken)"/>, with <see cref="LiveFlag"/> if <paramref name="live"/>.</summary>
     internal static ValueTask WriteAsync(Stream stream, MessageKind kind, bool live, ReadOnlyMemory<byte> body, CancellationToken cancellationToken = default) =>
-        WriteCoreAsync(stream, (byte)((byte)kind | (live ? LiveFlag : 0)), body, cancellationToken);
+        WriteCoreAsync(stream, (byte)((byte)kind | (live ? LiveFlag : 0)), default, body, cancellationToken);
+
+    /// <summary>
+    /// As <see cref="WriteAsync(Stream, MessageKind, bool, ReadOnlyMemory{byte}, CancellationToken)"/>, with a body
+    /// made of <paramref name="prefix"/> (small, such as a request id) then <paramref name="body"/>: one body can go to
+    /// several peers, each with its own prefix, without a copy per peer.
+    /// </summary>
+    internal static ValueTask WriteAsync(
+        Stream stream, MessageKind kind, bool live, ReadOnlyMemory<byte> prefix, ReadOnlyMemory<byte> body, CancellationToken cancellationToken = default) =>
+        WriteCoreAsync(stream, (byte)((byte)kind | (live ? LiveFlag : 0)), prefix, body, cancellationToken);
 
     /// <summary>
     /// Reads one message. Returns <c>null</c> when the stream ends cleanly on a message boundary.
@@ -67,11 +76,13 @@ public static class MessageFraming
         return payload;
     }
 
-    private static async ValueTask WriteCoreAsync(Stream stream, byte? kind, ReadOnlyMemory<byte> body, CancellationToken cancellationToken)
+    private static async ValueTask WriteCoreAsync(
+        Stream stream, byte? kind, ReadOnlyMemory<byte> prefix, ReadOnlyMemory<byte> body, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        var headerLength = kind.HasValue ? HeaderSize + 1 : HeaderSize;
+        // The header part: size, kind, prefix.
+        var headerLength = (kind.HasValue ? HeaderSize + 1 : HeaderSize) + prefix.Length;
         var size = (uint)(body.Length + headerLength - HeaderSize);
 
         if (body.Length <= CoalesceThreshold)
@@ -80,7 +91,7 @@ public static class MessageFraming
             var buffer = ArrayPool<byte>.Shared.Rent(total);
             try
             {
-                WriteHeader(buffer, size, kind);
+                WriteHeader(buffer, size, kind, prefix.Span);
                 body.Span.CopyTo(buffer.AsSpan(headerLength));
                 await stream.WriteAsync(buffer.AsMemory(0, total), cancellationToken).ConfigureAwait(false);
             }
@@ -92,7 +103,7 @@ public static class MessageFraming
         else
         {
             var header = new byte[headerLength];
-            WriteHeader(header, size, kind);
+            WriteHeader(header, size, kind, prefix.Span);
             await stream.WriteAsync(header, cancellationToken).ConfigureAwait(false);
             await stream.WriteAsync(body, cancellationToken).ConfigureAwait(false);
         }
@@ -100,13 +111,16 @@ public static class MessageFraming
         await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private static void WriteHeader(Span<byte> buffer, uint size, byte? kind)
+    private static void WriteHeader(Span<byte> buffer, uint size, byte? kind, ReadOnlySpan<byte> prefix)
     {
         BinaryPrimitives.WriteUInt32LittleEndian(buffer, size);
+        var at = HeaderSize;
         if (kind.HasValue)
         {
-            buffer[HeaderSize] = kind.Value;
+            buffer[at++] = kind.Value;
         }
+
+        prefix.CopyTo(buffer[at..]);
     }
 }
 

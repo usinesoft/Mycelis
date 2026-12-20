@@ -408,22 +408,42 @@ public sealed partial class MeshNode
         // the others back to the head of the queue.
         var version = current + 1;
         var change = Merged(accepted);
-        if (accepted.Count > 1 && !FitsFrame(collection, version, lineage, change))
+
+        // Built once, in a pooled buffer: its size is the check, and every replica gets it with its own id.
+        var replicate = DataMessages.RentReplicateBody(collection, version, lineage, change);
+        try
         {
-            lock (state.Queue)
+            if (accepted.Count > 1 && !FitsFrame(replicate))
             {
-                state.Queue.InsertRange(0, accepted.Skip(1));
+                lock (state.Queue)
+                {
+                    state.Queue.InsertRange(0, accepted.Skip(1));
+                }
+
+                accepted.RemoveRange(1, accepted.Count - 1);
+                change = accepted[0].Change;
+                replicate.Dispose();
+                replicate = DataMessages.RentReplicateBody(collection, version, lineage, change);
             }
 
-            accepted.RemoveRange(1, accepted.Count - 1);
-            change = accepted[0].Change;
-        }
+            if (!FitsFrame(replicate))
+            {
+                accepted[0].Result.TrySetResult(new DataChangeResult(DataChangeStatus.TooLarge, current, Self));
+                return;
+            }
 
-        if (!FitsFrame(collection, version, lineage, change))
-        {
-            accepted[0].Result.TrySetResult(new DataChangeResult(DataChangeStatus.TooLarge, current, Self));
-            return;
+            await CommitGroupAsync(state, collection, accepted, current, version, lineage, change, replicate).ConfigureAwait(false);
         }
+        finally
+        {
+            replicate.Dispose();
+        }
+    }
+
+    private async Task CommitGroupAsync(
+        CollectionState state, string collection, List<PendingChange> accepted, long current, long version, LineageSegment[] lineage, DataChange change,
+        PooledBufferStream replicate)
+    {
 
         bool saved;
         lock (state.Sync)
@@ -443,7 +463,7 @@ public sealed partial class MeshNode
         logger.LogDebug("{Collection} v{Version}: {Requests} request(s), {Count} operation(s)", collection, version, accepted.Count, change.Operations.Count);
 
         // The group serves many callers: one caller's cancellation does not cut its replication short.
-        var confirmed = await ReplicateAsync(collection, version, lineage, change, CancellationToken.None).ConfigureAwait(false);
+        var confirmed = await ReplicateAsync(replicate.WrittenMemory, CancellationToken.None).ConfigureAwait(false);
         if (!confirmed)
         {
             logger.LogWarning("{Collection} v{Version}: no replica confirmed the change", collection, version);
@@ -456,8 +476,8 @@ public sealed partial class MeshNode
     private static DataChange Merged(List<PendingChange> requests) =>
         requests.Count == 1 ? requests[0].Change : DataChange.Apply([.. requests.SelectMany(r => r.Change.Operations)]);
 
-    private bool FitsFrame(string collection, long version, LineageSegment[] lineage, DataChange change) =>
-        DataMessages.SerializeReplicate(0, collection, version, lineage, change).Length + 1L <= options.MaxMessageSize;
+    /// <summary>Whether the replicated change fits a frame: kind byte, request id, body.</summary>
+    private bool FitsFrame(PooledBufferStream replicate) => 1L + sizeof(uint) + replicate.Length <= options.MaxMessageSize;
 
     /// <summary>A feed, alone under <c>Writes</c>: built aside, switched in at the next version, replicated, confirmed.</summary>
     private async Task<DataChangeResult> FeedAsMasterAsync(CollectionState state, string collection, DataChange change, CancellationToken cancellationToken)
@@ -493,7 +513,8 @@ public sealed partial class MeshNode
         }
 
         var version = current + 1;
-        if (!FitsFrame(collection, version, lineage, change))
+        using var replicate = DataMessages.RentReplicateBody(collection, version, lineage, change);
+        if (!FitsFrame(replicate))
         {
             return new DataChangeResult(DataChangeStatus.TooLarge, current, Self);
         }
@@ -504,7 +525,7 @@ public sealed partial class MeshNode
         }
 
         logger.LogDebug("{Collection} v{Version}: feed of {Count} item(s)", collection, version, change.Operations.Count);
-        var confirmed = await ReplicateAsync(collection, version, lineage, change, cancellationToken).ConfigureAwait(false);
+        var confirmed = await ReplicateAsync(replicate.WrittenMemory, cancellationToken).ConfigureAwait(false);
         if (!confirmed)
         {
             logger.LogWarning("{Collection} v{Version}: no replica confirmed the change", collection, version);
@@ -748,8 +769,9 @@ public sealed partial class MeshNode
     /// Sends the change to every active peer (all sends complete before returning, so the next change follows it on
     /// every connection), then waits up to <see cref="MeshOptions.ForwardTimeout"/> for one replica to confirm it.
     /// </summary>
-    private async Task<bool> ReplicateAsync(
-        string collection, long version, LineageSegment[] lineage, DataChange change, CancellationToken cancellationToken)
+    /// <param name="body">The replicated change without its request id (<see cref="DataMessages.RentReplicateBody"/>):
+    /// each peer gets it with its own id in front. Read only until the sends complete.</param>
+    private async Task<bool> ReplicateAsync(ReadOnlyMemory<byte> body, CancellationToken cancellationToken)
     {
         PeerConnection[] targets;
         lock (sync)
@@ -767,9 +789,7 @@ public sealed partial class MeshNode
 
         try
         {
-            await Task.WhenAll(requests.Select(r =>
-                SendQuietlyAsync(r.Connection, MessageKind.DataReplicate, DataMessages.SerializeReplicate(r.Id, collection, version, lineage, change))))
-                .ConfigureAwait(false);
+            await Task.WhenAll(requests.Select(r => SendQuietlyAsync(r.Connection, MessageKind.DataReplicate, IdPrefix(r.Id), body))).ConfigureAwait(false);
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
             var deadline = Task.Delay(options.ForwardTimeout, timeProvider, timeout.Token);

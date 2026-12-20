@@ -562,16 +562,28 @@ public sealed partial class MeshNode : IAsyncDisposable
         }
     }
 
-    private async Task SendQuietlyAsync(PeerConnection connection, MessageKind kind, byte[] body)
+    private Task SendQuietlyAsync(PeerConnection connection, MessageKind kind, byte[] body) =>
+        SendQuietlyAsync(connection, kind, ReadOnlyMemory<byte>.Empty, body);
+
+    /// <summary>Sends <paramref name="prefix"/> then <paramref name="body"/> as one frame body; both are read once it completes.</summary>
+    private async Task SendQuietlyAsync(PeerConnection connection, MessageKind kind, ReadOnlyMemory<byte> prefix, ReadOnlyMemory<byte> body)
     {
         try
         {
-            await connection.SendAsync(kind, body, lifetime.Token).ConfigureAwait(false);
+            await connection.SendAsync(kind, prefix, body, lifetime.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (IsConnectionError(ex))
         {
             logger.LogDebug("{Kind} to {Remote} failed: {Reason}", kind, connection.Remote, ex.Message);
         }
+    }
+
+    /// <summary>A request id as the first bytes of a frame body.</summary>
+    private static byte[] IdPrefix(uint id)
+    {
+        var prefix = new byte[sizeof(uint)];
+        BinaryPrimitives.WriteUInt32LittleEndian(prefix, id);
+        return prefix;
     }
 
     private NodeCommandStatus Apply(NodeCommand command)

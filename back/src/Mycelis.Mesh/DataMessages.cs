@@ -197,7 +197,10 @@ internal static class DataMessages
 
     private sealed class Writer : IDisposable
     {
-        private readonly MemoryStream stream = new();
+        private readonly PooledBufferStream stream = new();
+
+        /// <summary>The stream written to, for a caller that keeps the pooled bytes (<see cref="Rent"/>).</summary>
+        public PooledBufferStream Stream => stream;
 
         public Writer Byte(byte value)
         {
@@ -243,13 +246,16 @@ internal static class DataMessages
 
         public Writer Key(string key)
         {
-            var bytes = Encoding.UTF8.GetBytes(key);
-            if (bytes.Length > MaxKeyBytes)
+            // Encoded in place: no array per key.
+            var count = Encoding.UTF8.GetByteCount(key);
+            if (count > MaxKeyBytes)
             {
                 throw new ArgumentException($"Keys are limited to {MaxKeyBytes} UTF-8 bytes.", nameof(key));
             }
 
-            return Int32(bytes.Length).Bytes(bytes);
+            Int32(count);
+            stream.Advance(Encoding.UTF8.GetBytes(key, stream.GetSpan(count)));
+            return this;
         }
 
         public Writer Address(NodeAddress? address)
@@ -358,6 +364,22 @@ internal static class DataMessages
         return writer.ToArray();
     }
 
+    /// <summary>The message in a pooled buffer, sent from its <see cref="PooledBufferStream.WrittenMemory"/>; dispose it once sent.</summary>
+    private static PooledBufferStream Rent(Action<Writer> write)
+    {
+        var writer = new Writer();
+        try
+        {
+            write(writer);
+            return writer.Stream;
+        }
+        catch
+        {
+            writer.Dispose();
+            throw;
+        }
+    }
+
     public static byte[] SerializeChange(string collection, DataChange change) =>
         Build(w => w.Name(collection).Change(change));
 
@@ -434,6 +456,13 @@ internal static class DataMessages
 
     public static byte[] SerializeReplicate(uint id, string collection, long version, IReadOnlyList<LineageSegment> lineage, DataChange change) =>
         Build(w => w.Id(id).Name(collection).Int64(version).Lineage(lineage).Change(change));
+
+    /// <summary>
+    /// A replicated change without its request id, in a pooled buffer: built once, sent to every replica with its own id
+    /// in front (<see cref="PeerConnection.SendAsync(MessageKind, ReadOnlyMemory{byte}, ReadOnlyMemory{byte}, CancellationToken)"/>).
+    /// </summary>
+    public static PooledBufferStream RentReplicateBody(string collection, long version, IReadOnlyList<LineageSegment> lineage, DataChange change) =>
+        Rent(w => w.Name(collection).Int64(version).Lineage(lineage).Change(change));
 
     public static byte[] SerializeReplicateAck(uint id, bool applied) =>
         Build(w => w.Id(id).Byte(applied ? (byte)1 : (byte)0));

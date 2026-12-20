@@ -69,13 +69,20 @@ internal sealed class PeerConnection(NodeAddress remote, TcpClient client, Conne
     /// <summary>Cancelled when the connection is closed.</summary>
     public CancellationToken Token => closed.Token;
 
-    public async Task SendAsync(MessageKind kind, ReadOnlyMemory<byte> body, CancellationToken cancellationToken)
+    public Task SendAsync(MessageKind kind, ReadOnlyMemory<byte> body, CancellationToken cancellationToken) =>
+        SendAsync(kind, ReadOnlyMemory<byte>.Empty, body, cancellationToken);
+
+    /// <summary>
+    /// Sends a frame whose body is <paramref name="prefix"/> then <paramref name="body"/> (one body shared by several
+    /// peers, each with its own request id). Both are read before it completes: the caller may reuse them then.
+    /// </summary>
+    public async Task SendAsync(MessageKind kind, ReadOnlyMemory<byte> prefix, ReadOnlyMemory<byte> body, CancellationToken cancellationToken)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, closed.Token);
         await writeLock.WaitAsync(linked.Token).ConfigureAwait(false);
         try
         {
-            await MessageFraming.WriteAsync(stream, kind, live(), body, linked.Token).ConfigureAwait(false);
+            await MessageFraming.WriteAsync(stream, kind, live(), prefix, body, linked.Token).ConfigureAwait(false);
             Counters.OnFrameSent(kind);
         }
         catch
