@@ -18,6 +18,12 @@
 //   --redis-connections N   Redis with --redis-wait: connections for writes, since WAIT blocks its connection (default 16)
 //   --get-many N      ids per call in the "get many" run (default 100, 0 skips it): Mycelis GetManyAsync, Redis MGET, one request each
 //   --feed            Mycelis: load by one streamed feed of the whole data set (pages of 4 MiB, switched in at the end), not by batches
+//   --no-ranges       skip the range runs (Redis: no day sorted sets at load, as before they existed)
+//
+// Range runs (3 keys; FrozenCache has no range reads, so they are skipped there): "days from d, first 100" (day >= d,
+// no upper bound, in day order) and "customer + 365 days" (the customer of a random item and a 365-day window).
+// Mycelis: one query each (CacheQuery); Redis: sorted sets scored by day, kept at load (d, cd:{customer}), read by
+// one script call (ZRANGE BYSCORE [LIMIT], then MGET).
 //
 // A Mycelis put is confirmed once the master applied it and a replica holds it; a Redis put once the primary has it in
 // memory, or with --redis-wait N once N replicas have it (persistence as the servers are configured). FrozenCache is loaded by one feed of the whole data set, streamed to
@@ -41,7 +47,7 @@ await using ITarget target = options.Target switch
 {
     "mycelis" => await MycelisTarget.ConnectAsync(await ResolveAsync(options.Endpoints), options.Connections, options.ReplicaReads, options.Keys),
     "redis" => await RedisTarget.ConnectAsync(
-        options.Endpoints, Environment.GetEnvironmentVariable("REDIS_PASSWORD"), options.RedisWait, options.ReplicaReads, options.RedisConnections),
+        options.Endpoints, Environment.GetEnvironmentVariable("REDIS_PASSWORD"), options.RedisWait, options.ReplicaReads, options.RedisConnections, options.Ranges),
     "frozencache" => await FrozenCacheTarget.ConnectAsync(options.Endpoints, options.Concurrency, options.Keys),
     _ => throw new ArgumentException("--target mycelis | redis | frozencache"),
 };
@@ -113,6 +119,16 @@ if (options.GetMany > 0)
 }
 
 await RunAsync("query by customer", (random, _) => target.QueryAsync(data.Customer(random.NextInt64(options.Items))));
+if (options.Ranges && target.SupportsRanges)
+{
+    await RunAsync("range: days from d, first 100", (random, _) => target.DaysFromAsync(Data.FirstDay + random.Next(Data.DayCount), 100));
+    await RunAsync("range: customer + 365 days", (random, _) =>
+    {
+        var from = Data.FirstDay + random.Next(Data.DayCount);
+        return target.CustomerDaysAsync(data.Customer(random.NextInt64(options.Items)), from, from + 364);
+    });
+}
+
 if (!target.SupportsPuts)
 {
     PrintClientGc();
@@ -225,7 +241,11 @@ internal sealed class Data(int items, int valueSize)
         return (long)(Customers * u * u);
     }
 
-    public long Day(long id) => 20_000 + (long)(Mix(id ^ 0x5555) % 3650);
+    public const long FirstDay = 20_000;
+
+    public const int DayCount = 3650;
+
+    public long Day(long id) => FirstDay + (long)(Mix(id ^ 0x5555) % DayCount);
 
     public (long Id, long Customer, long Day, byte[] Value) Item(int id) => (id, Customer(id), Day(id), Value(new Random(id)));
 
@@ -246,7 +266,7 @@ internal sealed class Data(int items, int valueSize)
 
 internal sealed record Options(
     string Target, string[] Endpoints, int Items, int ValueSize, int Concurrency, int Seconds, int Batch, bool Load, bool ReplicaReads, int Keys, bool Feed,
-    int RedisWait, int RedisConnections, int GetMany, int Connections)
+    int RedisWait, int RedisConnections, int GetMany, int Connections, bool Ranges = true)
 {
     public static Options Parse(string[] args)
     {
@@ -267,6 +287,7 @@ internal sealed record Options(
                 "--no-load" => options with { Load = false },
                 "--replica-reads" => options with { ReplicaReads = true },
                 "--feed" => options with { Feed = true },
+                "--no-ranges" => options with { Ranges = false },
                 "--redis-wait" => options with { RedisWait = Int() },
                 "--connections" => options with { Connections = Int() },
                 "--get-many" => options with { GetMany = Int() },

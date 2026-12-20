@@ -28,6 +28,15 @@ internal interface ITarget : IAsyncDisposable
 
     /// <summary>Whether <see cref="PutAsync"/> exists (else the put and mixed runs are skipped).</summary>
     bool SupportsPuts => true;
+
+    /// <summary>Whether the range runs can run (the day key indexed, range reads), else they are skipped.</summary>
+    bool SupportsRanges => false;
+
+    /// <summary>The items of day ≥ <paramref name="day"/> (no upper bound), in day order, the first <paramref name="limit"/>, values read.</summary>
+    Task<int> DaysFromAsync(long day, int limit) => throw new NotSupportedException();
+
+    /// <summary>The items of <paramref name="customer"/> with a day in [<paramref name="from"/>, <paramref name="to"/>], values read.</summary>
+    Task<int> CustomerDaysAsync(long customer, long from, long to) => throw new NotSupportedException();
 }
 
 /// <summary>A target loaded by one streamed feed of the whole data set rather than by batches.</summary>
@@ -157,6 +166,15 @@ internal sealed class MycelisTarget : IFeedTarget
 
     public async Task<int> QueryAsync(long customer) => (await cache.QueryAsync(Collection, 1, customer, customer).ConfigureAwait(false)).Count;
 
+    public bool SupportsRanges => keys == 3;
+
+    public async Task<int> DaysFromAsync(long day, int limit) =>
+        (await cache.QueryAsync(Collection, new CacheQuery([KeyRange.AtLeast(2, day)], limit)).ConfigureAwait(false)).Count;
+
+    // The customer first: its index is the narrower one, and the answer comes in customer order (one customer).
+    public async Task<int> CustomerDaysAsync(long customer, long from, long to) =>
+        (await cache.QueryAsync(Collection, new CacheQuery(KeyRange.Equal(1, customer), KeyRange.Between(2, from, to))).ConfigureAwait(false)).Count;
+
     public Task PutAsync(long id, long customer, long day, byte[] value) => cache.PutAsync(Collection, Keys(id, customer, day), value);
 
     public ValueTask DisposeAsync() => mesh.DisposeAsync();
@@ -168,10 +186,28 @@ internal sealed class MycelisTarget : IFeedTarget
 /// script: SMEMBERS, then MGET by chunks). With <c>wait</c> > 0 every write is followed by <c>WAIT wait</c> (the put fails
 /// if fewer replicas confirm it within 2 s), like a Mycelis change confirmed by a replica; WAIT blocks its connection,
 /// so writes go over a pool of connections, reads over another one. With replica reads, gets and queries prefer the
-/// replicas.
+/// replicas. With ranges, the load also keeps sorted sets scored by day: <c>d</c> (every id) and <c>cd:{customer}</c>
+/// (the customer's ids), read by one script call per range (ZRANGE BYSCORE, then MGET).
 /// </summary>
-internal sealed class RedisTarget(ConnectionMultiplexer reads, ConnectionMultiplexer[] writes, int wait, bool replicaReads) : ITarget
+internal sealed class RedisTarget(ConnectionMultiplexer reads, ConnectionMultiplexer[] writes, int wait, bool replicaReads, bool ranges) : ITarget
 {
+    private const string RangeScript = """
+        local ids
+        if tonumber(ARGV[3]) > 0 then
+          ids = redis.call('ZRANGE', KEYS[1], ARGV[1], ARGV[2], 'BYSCORE', 'LIMIT', 0, ARGV[3])
+        else
+          ids = redis.call('ZRANGE', KEYS[1], ARGV[1], ARGV[2], 'BYSCORE')
+        end
+        local out = {}
+        for i = 1, #ids, 1000 do
+          local keys = {}
+          for j = i, math.min(i + 999, #ids) do keys[#keys + 1] = 'o:' .. ids[j] end
+          local values = redis.call('MGET', unpack(keys))
+          for j = 1, #keys do out[#out + 1] = values[j] end
+        end
+        return out
+        """;
+
     private const string QueryScript = """
         local ids = redis.call('SMEMBERS', KEYS[1])
         local out = {}
@@ -190,9 +226,12 @@ internal sealed class RedisTarget(ConnectionMultiplexer reads, ConnectionMultipl
     private readonly CommandFlags readFlags = replicaReads ? CommandFlags.PreferReplica : CommandFlags.PreferMaster;
     private int next;
 
-    public string Name => $"Redis{(wait > 0 ? $", WAIT {wait}" : "")}{(replicaReads ? ", replica reads" : "")}";
+    public string Name => $"Redis{(wait > 0 ? $", WAIT {wait}" : "")}{(replicaReads ? ", replica reads" : "")}{(ranges ? ", day sorted sets" : "")}";
 
-    public static async Task<RedisTarget> ConnectAsync(IReadOnlyList<string> endpoints, string? password, int wait, bool replicaReads, int writeConnections)
+    public bool SupportsRanges => ranges;
+
+    public static async Task<RedisTarget> ConnectAsync(
+        IReadOnlyList<string> endpoints, string? password, int wait, bool replicaReads, int writeConnections, bool ranges)
     {
         async Task<ConnectionMultiplexer> ConnectOneAsync()
         {
@@ -211,7 +250,7 @@ internal sealed class RedisTarget(ConnectionMultiplexer reads, ConnectionMultipl
             writes[i] = await ConnectOneAsync().ConfigureAwait(false);
         }
 
-        return new RedisTarget(reads, writes, wait, replicaReads);
+        return new RedisTarget(reads, writes, wait, replicaReads, ranges);
     }
 
     public Task FlushAsync() => Writer().ExecuteAsync("FLUSHALL", [], CommandFlags.DemandMaster);
@@ -220,11 +259,16 @@ internal sealed class RedisTarget(ConnectionMultiplexer reads, ConnectionMultipl
     {
         var db = Writer();
         var batch = db.CreateBatch();
-        var tasks = new List<Task>(items.Count * 2);
-        foreach (var (id, customer, _, value) in items)
+        var tasks = new List<Task>(items.Count * (ranges ? 4 : 2));
+        foreach (var (id, customer, day, value) in items)
         {
             tasks.Add(batch.StringSetAsync(ObjectKey(id), value));
             tasks.Add(batch.SetAddAsync(CustomerKey(customer), id));
+            if (ranges)
+            {
+                tasks.Add(batch.SortedSetAddAsync(DaysKey, id, day));
+                tasks.Add(batch.SortedSetAddAsync(CustomerDaysKey(customer), id, day));
+            }
         }
 
         var confirmed = wait > 0 ? batch.ExecuteAsync("WAIT", [wait, WaitTimeout], CommandFlags.DemandMaster) : null;
@@ -242,6 +286,17 @@ internal sealed class RedisTarget(ConnectionMultiplexer reads, ConnectionMultipl
     public async Task<int> QueryAsync(long customer)
     {
         var result = await reads.GetDatabase().ExecuteAsync("EVAL_RO", [QueryScript, 1, CustomerKey(customer)], readFlags).ConfigureAwait(false);
+        return result.IsNull ? 0 : ((RedisResult[])result!).Count(v => !v.IsNull);
+    }
+
+    public Task<int> DaysFromAsync(long day, int limit) => RangeAsync(DaysKey, day.ToString(CultureInfo.InvariantCulture), "+inf", limit);
+
+    public Task<int> CustomerDaysAsync(long customer, long from, long to) =>
+        RangeAsync(CustomerDaysKey(customer), from.ToString(CultureInfo.InvariantCulture), to.ToString(CultureInfo.InvariantCulture), 0);
+
+    private async Task<int> RangeAsync(RedisKey key, string min, string max, int limit)
+    {
+        var result = await reads.GetDatabase().ExecuteAsync("EVAL_RO", [RangeScript, 1, key, min, max, limit], readFlags).ConfigureAwait(false);
         return result.IsNull ? 0 : ((RedisResult[])result!).Count(v => !v.IsNull);
     }
 
@@ -276,4 +331,8 @@ internal sealed class RedisTarget(ConnectionMultiplexer reads, ConnectionMultipl
     private static RedisKey ObjectKey(long id) => "o:" + id.ToString(CultureInfo.InvariantCulture);
 
     private static RedisKey CustomerKey(long customer) => "c:" + customer.ToString(CultureInfo.InvariantCulture);
+
+    private static readonly RedisKey DaysKey = "d";
+
+    private static RedisKey CustomerDaysKey(long customer) => "cd:" + customer.ToString(CultureInfo.InvariantCulture);
 }
