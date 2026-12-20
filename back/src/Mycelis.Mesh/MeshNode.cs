@@ -923,21 +923,27 @@ public sealed partial class MeshNode : IAsyncDisposable
             var limit = options.MaxMessageSize + (multiplexed ? FrameWriter.IdSize : 0u);
             while (true)
             {
-                var frame = await input.ReadAsync(limit, lifetime.Token).ConfigureAwait(false);
-                if (frame is null)
+                if (await input.ReadAsync(limit, lifetime.Token).ConfigureAwait(false) is not { } frame)
                 {
                     break;
                 }
 
                 if (writer is null)
                 {
-                    if (frame.Length > 0 && await HandleClientRequestAsync((MessageKind)frame[0], frame.AsMemory(1)).ConfigureAwait(false) is { } answer)
+                    try
                     {
-                        await MessageFraming.WriteAsync(stream, answer.Kind, answer.Body, lifetime.Token).ConfigureAwait(false);
+                        if (frame.Length > 0 && await HandleClientRequestAsync((MessageKind)frame.Span[0], frame.Memory[1..]).ConfigureAwait(false) is { } answer)
+                        {
+                            await MessageFraming.WriteAsync(stream, answer.Kind, answer.Body, lifetime.Token).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            logger.LogWarning("Ignored unexpected frame from client {EndPoint}", endPoint);
+                        }
                     }
-                    else
+                    finally
                     {
-                        logger.LogWarning("Ignored unexpected frame from client {EndPoint}", endPoint);
+                        frame.Return();
                     }
 
                     continue;
@@ -954,6 +960,7 @@ public sealed partial class MeshNode : IAsyncDisposable
                     {
                         if (frame.Length < 1 + FrameWriter.IdSize)
                         {
+                            frame.Return();
                             throw new InvalidDataException("A client frame without a request id.");
                         }
 
@@ -997,12 +1004,13 @@ public sealed partial class MeshNode : IAsyncDisposable
     }
 
     /// <summary>Runs one request of a multiplexed client and queues its answer, with the request's id.</summary>
-    private async Task AnswerAsync(byte[] frame, FrameWriter writer, RequestGate inFlight, TcpClient client)
+    /// <summary>Answers one request; <paramref name="frame"/> goes back to the pool when it is done (the handlers copy what they keep).</summary>
+    private async Task AnswerAsync(RentedFrame frame, FrameWriter writer, RequestGate inFlight, TcpClient client)
     {
         try
         {
-            var id = BinaryPrimitives.ReadUInt32LittleEndian(frame.AsSpan(1));
-            if (await HandleClientRequestAsync((MessageKind)frame[0], frame.AsMemory(1 + FrameWriter.IdSize)).ConfigureAwait(false) is { } answer)
+            var id = BinaryPrimitives.ReadUInt32LittleEndian(frame.Span[1..]);
+            if (await HandleClientRequestAsync((MessageKind)frame.Span[0], frame.Memory[(1 + FrameWriter.IdSize)..]).ConfigureAwait(false) is { } answer)
             {
                 await writer.SendAsync(answer.Kind, id, answer.Body).ConfigureAwait(false);
             }
@@ -1022,6 +1030,7 @@ public sealed partial class MeshNode : IAsyncDisposable
         }
         finally
         {
+            frame.Return();
             inFlight.Exit();
         }
     }
@@ -1172,15 +1181,24 @@ public sealed partial class MeshNode : IAsyncDisposable
 
         try
         {
+            var header = new byte[MessageFraming.HeaderSize];
             while (true)
             {
-                var payload = await MessageFraming.ReadAsync(connection.Stream, options.MaxMessageSize, connection.Token).ConfigureAwait(false);
-                if (payload is null)
+                if (await MessageFraming.ReadRentedAsync(connection.Stream, header, options.MaxMessageSize, connection.Token).ConfigureAwait(false)
+                    is not { } frame)
                 {
                     break;
                 }
 
-                Dispatch(connection, payload);
+                // Handlers parse the payload before returning and copy what they keep: a pooled buffer goes back here.
+                try
+                {
+                    Dispatch(connection, frame);
+                }
+                finally
+                {
+                    frame.Return();
+                }
             }
         }
         catch (Exception ex) when (IsConnectionError(ex))
@@ -1196,8 +1214,9 @@ public sealed partial class MeshNode : IAsyncDisposable
         }
     }
 
-    private void Dispatch(PeerConnection connection, byte[] payload)
+    private void Dispatch(PeerConnection connection, RentedFrame frame)
     {
+        ReadOnlySpan<byte> payload = frame.Span;
         if (payload.Length == 0)
         {
             logger.LogWarning("Ignored empty frame from {Remote}", connection.Remote);
@@ -1215,63 +1234,63 @@ public sealed partial class MeshNode : IAsyncDisposable
         {
             case MessageKind.Data:
                 connection.Counters.OnReceived(payload.Length - 1);
-                Raise(MessageReceived, new MessageReceivedEventArgs(connection.Remote, payload.AsMemory(1)));
+                Raise(MessageReceived, new MessageReceivedEventArgs(connection.Remote, frame.Detach(1)));
                 break;
 
             case MessageKind.Heartbeat:
-                OnHeartbeat(connection, payload.AsSpan(1));
+                OnHeartbeat(connection, payload[1..]);
                 break;
 
             case MessageKind.NodeCommandForward:
-                OnForwardedCommand(connection, payload.AsSpan(1));
+                OnForwardedCommand(connection, payload[1..]);
                 break;
 
             case MessageKind.NodeCommandAck or MessageKind.CollectionChangeAck or MessageKind.MetadataProposalAck or MessageKind.PeerContentResponse
                 or MessageKind.DataPutAck or MessageKind.DataSnapshot or MessageKind.DataQueryAck or MessageKind.DataReplicateAck
                 or MessageKind.ProductAck:
                 if (payload.Length >= 1 + sizeof(uint)
-                    && pendingRequests.TryGetValue(BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(1)), out var answer))
+                    && pendingRequests.TryGetValue(BinaryPrimitives.ReadUInt32LittleEndian(payload[1..]), out var answer))
                 {
-                    answer.TrySetResult(payload[(1 + sizeof(uint))..]);
+                    answer.TrySetResult(payload[(1 + sizeof(uint))..].ToArray());
                 }
 
                 break;
 
             case MessageKind.CollectionChangeForward:
-                OnForwardedCollectionChange(connection, payload.AsSpan(1));
+                OnForwardedCollectionChange(connection, payload[1..]);
                 break;
 
             case MessageKind.PeerContentRequest when payload.Length == 1 + sizeof(uint):
                 _ = SendQuietlyAsync(connection, MessageKind.PeerContentResponse,
-                    DataMessages.SerializeContent(BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(1)), Metadata, DataStatus));
+                    DataMessages.SerializeContent(BinaryPrimitives.ReadUInt32LittleEndian(payload[1..]), Metadata, DataStatus));
                 break;
 
             case MessageKind.DataPutForward:
-                OnForwardedChange(connection, payload.AsSpan(1));
+                OnForwardedChange(connection, payload[1..]);
                 break;
 
             case MessageKind.ProductForward:
-                OnForwardedProductRequest(connection, payload.AsSpan(1));
+                OnForwardedProductRequest(connection, payload[1..]);
                 break;
 
             case MessageKind.DataQueryForward:
-                OnForwardedQuery(connection, payload.AsSpan(1));
+                OnForwardedQuery(connection, payload[1..]);
                 break;
 
             case MessageKind.DataReplicate:
-                OnDataReplicate(connection, payload.AsSpan(1));
+                OnDataReplicate(connection, payload[1..]);
                 break;
 
             case MessageKind.DataSyncRequest:
-                OnDataSyncRequest(connection, payload.AsSpan(1));
+                OnDataSyncRequest(connection, payload[1..]);
                 break;
 
             case MessageKind.DataVersionNotice:
-                OnDataVersionNotice(connection, payload.AsSpan(1));
+                OnDataVersionNotice(connection, payload[1..]);
                 break;
 
             case MessageKind.MetadataProposal:
-                OnMetadataProposal(connection, payload.AsSpan(1));
+                OnMetadataProposal(connection, payload[1..]);
                 break;
 
             case MessageKind.MetadataRequest:
@@ -1279,7 +1298,7 @@ public sealed partial class MeshNode : IAsyncDisposable
                 break;
 
             case MessageKind.Metadata:
-                if (MeshMetadata.TryParse(payload.AsSpan(1), out var received))
+                if (MeshMetadata.TryParse(payload[1..], out var received))
                 {
                     AdoptMetadata(received, connection.Remote);
                 }

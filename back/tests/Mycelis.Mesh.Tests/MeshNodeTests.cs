@@ -40,6 +40,29 @@ public class MeshNodeTests
     }
 
     [Test]
+    public async Task Large_messages_keep_their_payload_after_the_next_frames(CancellationToken cancellationToken)
+    {
+        // Frames from 64 KiB are read into pooled buffers: a payload handed to MessageReceived must be the receiver's
+        // own copy, not a buffer the next frame reuses.
+        await using var mesh = TestMesh.Create(2);
+        mesh.StartAll();
+        await mesh.WaitUntilFullyConnectedAsync(cancellationToken);
+        var first = Enumerable.Repeat((byte)1, 200_000).ToArray();
+        var second = Enumerable.Repeat((byte)2, 200_000).ToArray();
+
+        await mesh[0].SendAsync(mesh[1].Self, first, cancellationToken);
+        var one = await mesh.ReceiveAsync(mesh[1], cancellationToken);
+        await mesh[0].SendAsync(mesh[1].Self, second, cancellationToken);
+        var two = await mesh.ReceiveAsync(mesh[1], cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(one.Payload.ToArray(), Is.EqualTo(first));
+            Assert.That(two.Payload.ToArray(), Is.EqualTo(second));
+        }
+    }
+
+    [Test]
     public async Task Message_is_delivered_in_both_directions_of_a_connection(CancellationToken cancellationToken)
     {
         await using var mesh = TestMesh.Create(2);

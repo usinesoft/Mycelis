@@ -14,11 +14,14 @@ internal sealed class FrameReader(Stream stream, int bufferSize = 64 * 1024)
     private int start;
     private int end;
 
-    /// <summary>The next frame's payload, or null at the end of the stream between frames.</summary>
+    /// <summary>
+    /// The next frame's payload, or null at the end of the stream between frames. A large one is in a pooled buffer:
+    /// the caller returns it (<see cref="RentedFrame.Return"/>).
+    /// </summary>
     /// <exception cref="EndOfStreamException">The stream ended inside a frame.</exception>
     /// <exception cref="InvalidDataException">The frame is larger than <paramref name="maxMessageSize"/>.</exception>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<byte[]?> ReadAsync(uint maxMessageSize, CancellationToken cancellationToken = default)
+    public async ValueTask<RentedFrame?> ReadAsync(uint maxMessageSize, CancellationToken cancellationToken = default)
     {
         if (!await FillAsync(MessageFraming.HeaderSize, cancellationToken).ConfigureAwait(false))
         {
@@ -32,14 +35,22 @@ internal sealed class FrameReader(Stream stream, int bufferSize = 64 * 1024)
         }
 
         start += MessageFraming.HeaderSize;
-        var payload = size == 0 ? [] : new byte[size];
-        var copied = Math.Min((int)size, end - start);
-        buffer.AsSpan(start, copied).CopyTo(payload);
-        start += copied;
-        if (copied < payload.Length)
+        var payload = RentedFrame.Allocate((int)size);
+        try
         {
-            // Larger than what is buffered: the rest straight into the payload.
-            await stream.ReadExactlyAsync(payload.AsMemory(copied), cancellationToken).ConfigureAwait(false);
+            var copied = Math.Min((int)size, end - start);
+            buffer.AsSpan(start, copied).CopyTo(payload.Span);
+            start += copied;
+            if (copied < payload.Length)
+            {
+                // Larger than what is buffered: the rest straight into the payload.
+                await stream.ReadExactlyAsync(payload.Memory[copied..], cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            payload.Return();
+            throw;
         }
 
         return payload;
@@ -98,9 +109,9 @@ internal sealed class FrameReader(Stream stream, int bufferSize = 64 * 1024)
     /// that came together are taken together.
     /// </summary>
     /// <exception cref="InvalidDataException">The frame is larger than <paramref name="maxMessageSize"/>.</exception>
-    public bool TryReadBuffered(uint maxMessageSize, out byte[] frame)
+    public bool TryReadBuffered(uint maxMessageSize, out RentedFrame frame)
     {
-        frame = [];
+        frame = default;
         if (end - start < MessageFraming.HeaderSize)
         {
             return false;
@@ -118,7 +129,7 @@ internal sealed class FrameReader(Stream stream, int bufferSize = 64 * 1024)
         }
 
         start += MessageFraming.HeaderSize;
-        frame = buffer.AsSpan(start, (int)size).ToArray();
+        frame = RentedFrame.Own(buffer.AsSpan(start, (int)size).ToArray()); // Buffered, so under the buffer's 64 KiB: never pooled.
         start += (int)size;
         return true;
     }

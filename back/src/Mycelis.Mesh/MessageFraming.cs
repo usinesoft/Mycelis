@@ -76,6 +76,43 @@ public static class MessageFraming
         return payload;
     }
 
+    /// <summary>
+    /// As <see cref="ReadAsync"/>, with the header read into <paramref name="header"/> (one per connection, at least
+    /// <see cref="HeaderSize"/> bytes) and a large payload in a pooled buffer, which the caller returns.
+    /// </summary>
+    internal static async ValueTask<RentedFrame?> ReadRentedAsync(Stream stream, byte[] header, uint maxMessageSize, CancellationToken cancellationToken)
+    {
+        var read = await stream.ReadAtLeastAsync(header.AsMemory(0, HeaderSize), HeaderSize, throwOnEndOfStream: false, cancellationToken).ConfigureAwait(false);
+        if (read == 0)
+        {
+            return null;
+        }
+
+        if (read < HeaderSize)
+        {
+            throw new EndOfStreamException("The stream ended inside a message header.");
+        }
+
+        var size = BinaryPrimitives.ReadUInt32LittleEndian(header);
+        if (size > maxMessageSize || size > Array.MaxLength)
+        {
+            throw new InvalidDataException($"Message size {size} exceeds the limit of {maxMessageSize} bytes.");
+        }
+
+        var payload = RentedFrame.Allocate((int)size);
+        try
+        {
+            await stream.ReadExactlyAsync(payload.Memory, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            payload.Return();
+            throw;
+        }
+
+        return payload;
+    }
+
     private static async ValueTask WriteCoreAsync(
         Stream stream, byte? kind, ReadOnlyMemory<byte> prefix, ReadOnlyMemory<byte> body, CancellationToken cancellationToken)
     {
