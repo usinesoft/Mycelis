@@ -27,9 +27,11 @@
 #   --client-cpus L    CPUs of the load client, a taskset list (default: the last quarter)
 #   --server-cpus L    CPUs of the servers (default: the others)
 #   --work DIR         where the data goes (default ./work; its contents are deleted between runs)
+#   --redis-bin DIR    folder of a redis-server (and redis-cli) to use, such as one built from source
 #   --no-install       do not install Redis when it is missing
 #
-# Redis comes from packages.redis.io when redis-server is missing or older than 7 (EVAL_RO is needed): that needs sudo.
+# Redis 7 or later is needed (EVAL_RO). The script uses, in order: --redis-bin, redis-server on the PATH,
+# ./redis/bin next to this script, ~/mycelis-bench/redis/bin; else it installs Redis from packages.redis.io (sudo).
 # Its own instances use ports 7379-7381 (an existing service on 6379 is left alone); Mycelis uses 6310-6312 and
 # 5310-5312.
 
@@ -37,7 +39,7 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 items=1000000 keys=3 seconds=10 concurrency=64 rounds=2 targets="mycelis redis" mode=os
-replica_reads="" feed="" client_cpus="" server_cpus="" work="$here/work" install=1
+replica_reads="" feed="" client_cpus="" server_cpus="" work="$here/work" install=1 redis_bin=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -53,6 +55,7 @@ while [[ $# -gt 0 ]]; do
     --client-cpus) client_cpus=$2; shift 2 ;;
     --server-cpus) server_cpus=$2; shift 2 ;;
     --work) work=$2; shift 2 ;;
+    --redis-bin) redis_bin=$2; shift 2 ;;
     --no-install) install=0; shift ;;
     -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option $1 (--help lists them)" >&2; exit 2 ;;
@@ -79,14 +82,34 @@ fi
 
 # ---- Redis ----
 redis_major() { redis-server --version 2>/dev/null | sed -n 's/.*v=\([0-9]*\)\..*/\1/p'; }
-if [[ "$targets" == *redis* ]] && { ! command -v redis-server >/dev/null || (( $(redis_major) < 7 )); }; then
+redis_ok() { command -v redis-server >/dev/null && (( $(redis_major || echo 0) >= 7 )); }
+if [[ -n "$redis_bin" ]]; then
+  [[ -x "$redis_bin/redis-server" ]] || { echo "--redis-bin: no redis-server in $redis_bin" >&2; exit 2; }
+  export PATH="$redis_bin:$PATH"
+fi
+if [[ "$targets" == *redis* ]] && ! redis_ok; then
+  for dir in "$here/redis/bin" "$HOME/mycelis-bench/redis/bin"; do
+    if [[ -x "$dir/redis-server" ]]; then
+      export PATH="$dir:$PATH"
+      redis_ok && { echo "Using Redis from $dir"; break; }
+    fi
+  done
+fi
+if [[ "$targets" == *redis* ]] && ! redis_ok; then
   if (( ! install )); then
-    echo "redis-server 7 or later is needed (EVAL_RO); install it or drop --no-install." >&2; exit 1
+    echo "redis-server 7 or later is needed (EVAL_RO): give its folder with --redis-bin, install it, or drop --no-install." >&2; exit 1
   fi
   echo "Installing Redis from packages.redis.io (sudo)..."
   sudo apt-get update -q
   sudo apt-get install -y -q lsb-release curl gpg
-  curl -fsSL https://packages.redis.io/gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
+  # Downloaded first: piped straight into gpg, a refused download (some hosts get HTTP 403) showed only as
+  # "gpg: no valid OpenPGP data found".
+  if ! key=$(curl -fsSL https://packages.redis.io/gpg); then
+    echo "Could not download the Redis signing key from packages.redis.io (see the curl error above)." >&2
+    echo "Build Redis from source (https://github.com/redis/redis, make) and pass its src folder with --redis-bin." >&2
+    exit 1
+  fi
+  printf '%s\n' "$key" | sudo gpg --yes --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
   echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" \
     | sudo tee /etc/apt/sources.list.d/redis.list >/dev/null
   sudo apt-get update -q
