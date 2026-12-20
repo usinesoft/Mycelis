@@ -11,6 +11,7 @@ internal static class MonitoringApi
     {
         var api = app.MapGroup("/api");
         api.MapGet("/health", () => new HealthResponse("ok"));
+        api.MapGet("/runtime", (GcMonitor gc) => GcMonitor.Describe(gc.Read()));
         api.MapGet("/mesh", async (MeshNode mesh, ActiveMeshView activeView, CancellationToken cancellationToken) =>
         {
             // Both reads go to the peers; the dashboard polls every 2 s, so they get 1 s at most.
@@ -149,4 +150,5 @@ internal sealed record CollectionResponse(string Name, string? Master, long? Dat
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
 [JsonSerializable(typeof(HealthResponse))]
 [JsonSerializable(typeof(MeshStatusResponse))]
+[JsonSerializable(typeof(RuntimeResponse))]
 internal sealed partial class MonitoringJsonContext : JsonSerializerContext;

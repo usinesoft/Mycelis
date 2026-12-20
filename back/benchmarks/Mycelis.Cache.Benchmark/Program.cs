@@ -94,6 +94,7 @@ else if (options.Load)
 
 Console.WriteLine("Items/op: items found per operation (a query by the customer of a random item favours the big customers).");
 Console.WriteLine();
+var clientGc = new List<string>();
 Console.WriteLine("| operation | ops/s | items/op | p50 | p99 | p99.9 | max | errors |");
 Console.WriteLine("|---|---:|---:|---:|---:|---:|---:|---:|");
 await RunAsync("get by id", async (random, _) => await target.GetAsync(random.NextInt64(options.Items)) >= 0 ? 1 : 0);
@@ -114,6 +115,7 @@ if (options.GetMany > 0)
 await RunAsync("query by customer", (random, _) => target.QueryAsync(data.Customer(random.NextInt64(options.Items))));
 if (!target.SupportsPuts)
 {
+    PrintClientGc();
     return;
 }
 
@@ -135,7 +137,20 @@ await RunAsync("mixed 90 % get / 10 % put", async (random, _) =>
     return 0;
 });
 
+PrintClientGc();
 return;
+
+// The load client's own collections during each run: its pauses delay every request in flight, whatever the target.
+void PrintClientGc()
+{
+    Console.WriteLine();
+    Console.WriteLine("Client GC during each run (the client's own pauses delay its requests, whatever the target):");
+    Console.WriteLine();
+    foreach (var note in clientGc)
+    {
+        Console.WriteLine($"- {note}");
+    }
+}
 
 async Task RunAsync(string name, Func<Random, int, Task<int>> operation)
 {
@@ -146,6 +161,7 @@ async Task RunAsync(string name, Func<Random, int, Task<int>> operation)
         await operation(warm, 0);
     }
 
+    using var gc = new GcWatch();
     var stop = Stopwatch.StartNew();
     var duration = TimeSpan.FromSeconds(options.Seconds);
     var latencies = new List<long>[options.Concurrency];
@@ -175,6 +191,7 @@ async Task RunAsync(string name, Func<Random, int, Task<int>> operation)
     var seconds = stop.Elapsed.TotalSeconds;
     var all = latencies.SelectMany(l => l).Order().ToArray();
     string P(double q) => all.Length == 0 ? "-" : Micros(all[Math.Min(all.Length - 1, (int)(all.Length * q))]);
+    clientGc.Add($"{name}: {gc.Summary()}");
     Console.WriteLine($"| {name} | {all.Length / seconds:N0} | {(double)found / Math.Max(1, all.Length):0.#} | {P(0.5)} | {P(0.99)} | {P(0.999)} | {(all.Length == 0 ? "-" : Micros(all[^1]))} | {errors}{(firstError is null ? "" : $" ({firstError})")} |");
 }
 
@@ -290,4 +307,57 @@ internal static partial class PowerThrottling
         public uint ControlMask;
         public uint StateMask;
     }
+}
+
+/// <summary>
+/// The collections of this process while it lives: count per generation, total pause, longest pause (sampled every
+/// 5 ms; two collections within one sample count as one for the longest).
+/// </summary>
+internal sealed class GcWatch : IDisposable
+{
+    private readonly int[] counts = [GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2)];
+    private readonly TimeSpan pause = GC.GetTotalPauseDuration();
+    private readonly Timer timer;
+    private long lastIndex = GC.GetGCMemoryInfo(GCKind.Any).Index;
+    private double longest;
+    private int longestGeneration;
+
+    public GcWatch() => timer = new Timer(_ => Sample(), null, TimeSpan.Zero, TimeSpan.FromMilliseconds(5));
+
+    private void Sample()
+    {
+        var info = GC.GetGCMemoryInfo(GCKind.Any);
+        lock (timer)
+        {
+            if (info.Index == lastIndex)
+            {
+                return;
+            }
+
+            lastIndex = info.Index;
+            var total = 0.0;
+            foreach (var duration in info.PauseDurations)
+            {
+                total += duration.TotalMilliseconds;
+            }
+
+            if (total > longest)
+            {
+                longest = total;
+                longestGeneration = info.Generation;
+            }
+        }
+    }
+
+    public string Summary()
+    {
+        Sample();
+        lock (timer)
+        {
+            return $"gen0 {GC.CollectionCount(0) - counts[0]}, gen1 {GC.CollectionCount(1) - counts[1]}, gen2 {GC.CollectionCount(2) - counts[2]}, " +
+                $"paused {(GC.GetTotalPauseDuration() - pause).TotalMilliseconds:0} ms, longest {longest:0.0} ms (gen{longestGeneration})";
+        }
+    }
+
+    public void Dispose() => timer.Dispose();
 }

@@ -79,6 +79,8 @@ public static class MeshHost
             product: hostOptions.Product));
         builder.Services.AddSingleton<ActiveMeshView>();
         builder.Services.AddHostedService<MeshService>();
+        builder.Services.AddSingleton<GcMonitor>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<GcMonitor>());
 
         var app = builder.Build();
 
