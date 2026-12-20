@@ -1,7 +1,8 @@
 name: Build
 
 # Builds and tests everything, then publishes the servers (with the dashboard) and the CLIs as Native AOT binaries for
-# win-x64 and linux-x64 (built on Ubuntu 22.04, so they run on 22.04 and later), and the NuGet packages (on Linux).
+# win-x64 and linux-x64 (built on Ubuntu 22.04, so they run on 22.04 and later), the cache benchmark client (one
+# self-contained file: its Redis and FrozenCache clients are not AOT-ready), and the NuGet packages (on Linux).
 # A vX.Y.Z tag also creates a release.
 
 on:
@@ -96,6 +97,11 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet publish src/Mycelis.Cache.Server/Mycelis.Cache.Server.csproj @common -o "$env:GITHUB_WORKSPACE/out/mycelis-cache-server"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The load client (Mycelis, Redis or FrozenCache targets): JIT, self-contained, one compressed file.
+          dotnet publish benchmarks/Mycelis.Cache.Benchmark/Mycelis.Cache.Benchmark.csproj @common --self-contained `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true `
+            -o "$env:GITHUB_WORKSPACE/out/mycelis-cache-bench"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Package
         id: package
@@ -105,7 +111,7 @@ jobs:
           find . -type f \( -name '*.pdb' -o -name '*.dbg' \) -delete
           suffix="${{ steps.version.outputs.label }}-${{ matrix.rid }}"
           mkdir -p ../dist
-          for app in mycelis-server mycelis-cli mycelis-config-server mycelis-config mycelis-cache-server; do
+          for app in mycelis-server mycelis-cli mycelis-config-server mycelis-config mycelis-cache-server mycelis-cache-bench; do
             if [[ "${{ runner.os }}" == "Windows" ]]; then
               7z a -tzip "../dist/$app-$suffix.zip" "./$app/*" > /dev/null
             else
