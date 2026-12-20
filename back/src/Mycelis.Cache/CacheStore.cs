@@ -950,6 +950,105 @@ public readonly struct CacheRead : IDisposable
     /// <summary>Adds the documents whose key <paramref name="keyIndex"/> is in [from, to].</summary>
     public int Find(int keyIndex, long from, long to, List<int> docs) => lease.View.Range(keyIndex, from, to, docs);
 
+    /// <summary>
+    /// Adds the documents that meet <paramref name="query"/>, in its order and up to its limit (see <see cref="CacheQuery"/>).
+    /// Every key index must be below <see cref="CollectionView.KeyCount"/>.
+    /// </summary>
+    public void Query(CacheQuery query, List<int> docs)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        ArgumentNullException.ThrowIfNull(docs);
+        var view = lease.View;
+        var orderKey = query.OrderKey;
+
+        // One condition per key: several on one key intersect.
+        var conditions = new List<KeyRange>(query.Conditions.Count);
+        foreach (var condition in query.Conditions)
+        {
+            ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(condition.KeyIndex, view.KeyCount, nameof(query));
+            var same = conditions.FindIndex(c => c.KeyIndex == condition.KeyIndex);
+            if (same < 0)
+            {
+                conditions.Add(condition);
+            }
+            else
+            {
+                conditions[same] = conditions[same].Intersect(condition);
+            }
+        }
+
+        if (conditions.Count == 0)
+        {
+            conditions.Add(new KeyRange(0, long.MinValue, long.MaxValue));
+        }
+
+        if (conditions.Exists(c => c.IsEmpty))
+        {
+            return;
+        }
+
+        var driver = conditions.Count == 1 ? conditions[0] : Selective(view, conditions);
+        var others = conditions.FindAll(c => c.KeyIndex != driver.KeyIndex);
+        Func<int, bool>? accept = others.Count == 0 ? null : doc =>
+        {
+            foreach (var other in others)
+            {
+                if (!other.Contains(view.GetKey(doc, other.KeyIndex)))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        };
+
+        if (driver.KeyIndex == orderKey)
+        {
+            view.Range(driver.KeyIndex, driver.From, driver.To, docs, accept, query.Limit);
+            return;
+        }
+
+        // Walked by another key: every match, then the query's order (key, then document number, as an index walk).
+        var start = docs.Count;
+        view.Range(driver.KeyIndex, driver.From, driver.To, docs, accept, 0);
+        var found = docs.GetRange(start, docs.Count - start).Select(doc => (Key: view.GetKey(doc, orderKey), Doc: doc)).ToArray();
+        Array.Sort(found);
+        docs.RemoveRange(start, docs.Count - start);
+        var take = query.Limit > 0 ? Math.Min(query.Limit, found.Length) : found.Length;
+        for (var i = 0; i < take; i++)
+        {
+            docs.Add(found[i].Doc);
+        }
+    }
+
+    /// <summary>
+    /// The condition with the fewest matches. Counts every condition up to a budget that doubles until one finishes
+    /// below it, so the cost stays within a few times the smallest count. Ties go to the earlier condition.
+    /// </summary>
+    private static KeyRange Selective(CollectionView view, List<KeyRange> conditions)
+    {
+        for (long budget = 1024; ; budget *= 4)
+        {
+            var best = -1;
+            var fewest = long.MaxValue;
+            for (var i = 0; i < conditions.Count; i++)
+            {
+                var c = conditions[i];
+                var count = view.CountRange(c.KeyIndex, c.From, c.To, Math.Min(budget, fewest));
+                if (count < Math.Min(budget, fewest))
+                {
+                    best = i;
+                    fewest = count;
+                }
+            }
+
+            if (best >= 0)
+            {
+                return conditions[best];
+            }
+        }
+    }
+
     public long GetKey(int doc, int keyIndex) => lease.View.GetKey(doc, keyIndex);
 
     public ReadOnlySpan<byte> GetValue(int doc) => values.Read(lease.View.GetLocation(doc));

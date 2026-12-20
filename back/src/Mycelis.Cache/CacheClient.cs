@@ -129,16 +129,24 @@ public sealed class CacheClient(IMeshClient client, bool readFromReplicas = fals
     }
 
     /// <summary>The items whose key <paramref name="keyIndex"/> is in [from, to], in key order, at most <paramref name="limit"/> (0 = all): key 0 and value.</summary>
-    public async Task<IReadOnlyList<(long Key, byte[] Value)>> QueryAsync(
-        string collection, int keyIndex, long from, long to, int limit = 0, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<(long Key, byte[] Value)>> QueryAsync(
+        string collection, int keyIndex, long from, long to, int limit = 0, CancellationToken cancellationToken = default) =>
+        QueryAsync(collection, new CacheQuery([KeyRange.Between(keyIndex, from, to)], limit), cancellationToken);
+
+    /// <summary>The items that meet every condition of <paramref name="query"/>, in its order (see <see cref="CacheQuery"/>): key 0 and value.</summary>
+    public Task<IReadOnlyList<(long Key, byte[] Value)>> QueryAsync(string collection, string query, int limit = 0, CancellationToken cancellationToken = default) =>
+        QueryAsync(collection, CacheQuery.Parse(query, limit), cancellationToken);
+
+    /// <summary>The items that meet every condition of <paramref name="query"/>, in its order (see <see cref="CacheQuery"/>): key 0 and value.</summary>
+    public async Task<IReadOnlyList<(long Key, byte[] Value)>> QueryAsync(string collection, CacheQuery query, CancellationToken cancellationToken = default)
     {
-        ArgumentOutOfRangeException.ThrowIfNegative(keyIndex);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(keyIndex, byte.MaxValue);
-        var body = new byte[21];
-        body[0] = (byte)keyIndex;
-        BinaryPrimitives.WriteInt64LittleEndian(body.AsSpan(1), from);
-        BinaryPrimitives.WriteInt64LittleEndian(body.AsSpan(9), to);
-        BinaryPrimitives.WriteInt32LittleEndian(body.AsSpan(17), limit);
+        ArgumentNullException.ThrowIfNull(query);
+        var body = query.ToBody();
+        if (query.IsEmpty)
+        {
+            return [];
+        }
+
         var answer = await RequestAsync(collection, CacheProduct.QueryOperation, body, cancellationToken).ConfigureAwait(false);
         var count = BinaryPrimitives.ReadInt32LittleEndian(answer);
         var items = new (long, byte[])[count];

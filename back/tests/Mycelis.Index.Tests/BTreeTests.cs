@@ -77,6 +77,31 @@ public class BTreeTests
     }
 
     [Test]
+    public void A_filtered_range_stops_at_its_limit_and_a_count_at_its_cap()
+    {
+        var writer = new BTreeWriter(BTree.Empty(4));
+        for (var doc = 0; doc < 1000; doc++)
+        {
+            writer.Insert(doc % 100, doc);
+        }
+
+        var tree = writer.Commit();
+        var even = new List<int>();
+        var limited = new List<int>();
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(tree.Range(10, 19, even, doc => doc % 2 == 0, 0), Is.EqualTo(50));
+            Assert.That(even, Is.All.Matches<int>(doc => doc % 2 == 0 && doc % 100 is >= 10 and <= 19));
+            Assert.That(tree.Range(10, 19, limited, doc => doc % 2 == 0, 7), Is.EqualTo(7));
+            Assert.That(limited, Is.EqualTo(even.Take(7)));
+            Assert.That(tree.CountRange(10, 19, long.MaxValue), Is.EqualTo(100));
+            Assert.That(tree.CountRange(10, 19, 30), Is.EqualTo(30));
+            Assert.That(tree.CountRange(10, 19, 0), Is.Zero);
+            Assert.That(tree.CountRange(200, 300, 10), Is.Zero);
+        }
+    }
+
+    [Test]
     public void A_snapshot_never_changes_after_later_commits()
     {
         var random = new Random(3);

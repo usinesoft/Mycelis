@@ -44,6 +44,8 @@ public class CacheMeshTests
             var values = await cache.GetManyAsync("orders", [5, 15, 99, 1000], cancellationToken);
             var byCustomer = await cache.QueryAsync("orders", 1, 5, 5, cancellationToken: cancellationToken);
             var limited = await cache.QueryAsync("orders", 0, 1, 100, limit: 3, cancellationToken: cancellationToken);
+            var ranged = await cache.QueryAsync("orders", "1=[3..5) 0>50", cancellationToken: cancellationToken);
+            var open = await cache.QueryAsync("orders", "0=(95..)", cancellationToken: cancellationToken);
             var master = nodes.Single(n => n.Metadata.MasterOf("orders") == n.Self);
             while (nodes.Any(n => n.GetDataVersion("orders") != master.GetDataVersion("orders")))
             {
@@ -56,6 +58,9 @@ public class CacheMeshTests
                 Assert.That(byCustomer.Select(i => i.Key), Is.EqualTo(new[] { 25L, 35, 45, 55, 65, 75, 85, 95 }), "5 moved to 42, 15 deleted");
                 Assert.That(Encoding.UTF8.GetString((await cache.QueryAsync("orders", 1, 42, 42, cancellationToken: cancellationToken)).Single().Value), Is.EqualTo("moved"));
                 Assert.That(limited.Select(i => i.Key), Is.EqualTo(new[] { 1L, 2, 3 }));
+                Assert.That(ranged.Select(i => i.Key), Is.EquivalentTo(new[] { 53L, 63, 73, 83, 93, 54, 64, 74, 84, 94 }));
+                Assert.That(ranged.Take(5).Select(i => i.Key % 10), Is.All.EqualTo(3), "ordered by key 1");
+                Assert.That(open.Select(i => i.Key), Is.EqualTo(new[] { 96L, 97, 98, 99, 100 }));
                 foreach (var node in nodes)
                 {
                     Assert.That(((CacheStore)node.GetStore("orders")!).Count, Is.EqualTo(99), node.Self.ToString());

@@ -35,6 +35,13 @@ public sealed class CollectionView
     /// <summary>Adds the documents whose key <paramref name="keyIndex"/> is in [from, to]; returns how many.</summary>
     public int Range(int keyIndex, long from, long to, List<int> docs) => indexes[keyIndex].Range(from, to, docs);
 
+    /// <summary>The docs of key <paramref name="keyIndex"/> in [from, to] that <paramref name="accept"/> takes, at most <paramref name="limit"/> (0 = all).</summary>
+    public int Range(int keyIndex, long from, long to, List<int> docs, Func<int, bool>? accept, int limit) =>
+        indexes[keyIndex].Range(from, to, docs, accept, limit);
+
+    /// <summary>How many docs have key <paramref name="keyIndex"/> in [from, to], counting no further than <paramref name="cap"/>.</summary>
+    public long CountRange(int keyIndex, long from, long to, long cap) => indexes[keyIndex].CountRange(from, to, cap);
+
     public long GetKey(int doc, int keyIndex) => Docs.GetKey(doc, keyIndex);
 
     public DocLocation GetLocation(int doc) => Docs.GetLocation(doc);

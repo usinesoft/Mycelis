@@ -12,8 +12,10 @@ namespace Mycelis.Cache;
 /// <list type="bullet">
 /// <item><c>get</c>: body = key 0 of each item wanted (int64 LE each); answer = for each, its value length (int32 LE,
 /// -1 if absent) and value.</item>
-/// <item><c>query</c>: body = key index (byte), from and to (int64 LE each, inclusive), limit (int32 LE, 0 = none);
-/// answer = count (int32 LE), then per item key 0 (int64 LE), value length (int32 LE) and value, in key order.</item>
+/// <item><c>query</c> (<see cref="CacheQuery"/>): body = format 1 (byte), limit (int32 LE, 0 = none), condition count
+/// (byte), then per condition key index (byte), from and to (int64 LE each, inclusive); the first format, key index,
+/// from, to and limit (21 bytes), is still read. Answer = count (int32 LE), then per item key 0 (int64 LE), value
+/// length (int32 LE) and value, in the order of the first condition's key.</item>
 /// </list>
 /// </summary>
 /// <param name="keyCount">
@@ -112,26 +114,29 @@ public sealed class CacheProduct(int keyCount = 3, string? directory = null, boo
 
     private static ProductReply Query(CacheStore store, byte[] body)
     {
-        if (body.Length != 21 || body[0] >= store.KeyCount)
+        if (!CacheQuery.TryParseBody(body, out var query))
         {
-            return ProductReply.Failed($"A query needs a key index below {store.KeyCount}, from, to and limit.");
+            return ProductReply.Failed("A query needs a limit and its conditions (key index, from and to).");
         }
 
-        var keyIndex = body[0];
-        var from = BinaryPrimitives.ReadInt64LittleEndian(body.AsSpan(1));
-        var to = BinaryPrimitives.ReadInt64LittleEndian(body.AsSpan(9));
-        var limit = BinaryPrimitives.ReadInt32LittleEndian(body.AsSpan(17));
+        foreach (var condition in query.Conditions)
+        {
+            if (condition.KeyIndex >= store.KeyCount)
+            {
+                return ProductReply.Failed($"Key index {condition.KeyIndex} is out of range: the collection has {store.KeyCount} keys.");
+            }
+        }
+
         var docs = new List<int>();
         var answer = new ArrayBufferWriter<byte>();
         using (var read = store.Read())
         {
-            read.Find(keyIndex, from, to, docs);
-            var count = limit > 0 ? Math.Min(limit, docs.Count) : docs.Count;
-            WriteInt32(answer, count);
-            for (var i = 0; i < count; i++)
+            read.Query(query, docs);
+            WriteInt32(answer, docs.Count);
+            foreach (var doc in docs)
             {
-                var value = read.GetValue(docs[i]);
-                BinaryPrimitives.WriteInt64LittleEndian(answer.GetSpan(8), read.GetKey(docs[i], 0));
+                var value = read.GetValue(doc);
+                BinaryPrimitives.WriteInt64LittleEndian(answer.GetSpan(8), read.GetKey(doc, 0));
                 answer.Advance(8);
                 WriteInt32(answer, value.Length);
                 answer.Write(value);

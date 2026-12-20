@@ -262,6 +262,31 @@ public sealed class BTree
     /// <summary>Adds the docs whose key is in [<paramref name="from"/>, <paramref name="to"/>], by key then doc; returns how many.</summary>
     public int Range(long from, long to, List<int> docs) => Range(Root, from, to, docs);
 
+    /// <summary>
+    /// Adds the docs whose key is in [<paramref name="from"/>, <paramref name="to"/>] and that <paramref name="accept"/>
+    /// takes (all when null), by key then doc, stopping once <paramref name="limit"/> were added (0 = no limit); returns how many.
+    /// </summary>
+    public int Range(long from, long to, List<int> docs, Func<int, bool>? accept, int limit)
+    {
+        ArgumentNullException.ThrowIfNull(docs);
+        ArgumentOutOfRangeException.ThrowIfNegative(limit);
+        var visitor = new FilterVisitor { Docs = docs, Accept = accept, Limit = limit };
+        Walk(Root, from, int.MinValue, to, int.MaxValue, ref visitor);
+        return visitor.Found;
+    }
+
+    /// <summary>How many entries have a key in [<paramref name="from"/>, <paramref name="to"/>], counting no further than <paramref name="cap"/>.</summary>
+    public long CountRange(long from, long to, long cap)
+    {
+        var visitor = new CountVisitor { Cap = cap };
+        if (cap > 0)
+        {
+            Walk(Root, from, int.MinValue, to, int.MaxValue, ref visitor);
+        }
+
+        return visitor.Found;
+    }
+
     /// <summary>Every entry in order (tests, small trees).</summary>
     public IEnumerable<(long Key, int Doc)> Entries()
     {
@@ -365,6 +390,33 @@ public sealed class BTree
         {
             Doc = doc;
             return false;
+        }
+    }
+
+    private struct CountVisitor : IEntryVisitor
+    {
+        public long Cap;
+        public long Found;
+
+        public bool Visit(long key, int doc) => ++Found < Cap;
+    }
+
+    private struct FilterVisitor : IEntryVisitor
+    {
+        public List<int> Docs;
+        public Func<int, bool>? Accept;
+        public int Limit;
+        public int Found;
+
+        public bool Visit(long key, int doc)
+        {
+            if (Accept is null || Accept(doc))
+            {
+                Docs.Add(doc);
+                Found++;
+            }
+
+            return Limit == 0 || Found < Limit;
         }
     }
 
