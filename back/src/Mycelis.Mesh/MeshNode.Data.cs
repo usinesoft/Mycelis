@@ -124,9 +124,17 @@ public sealed partial class MeshNode
     public IReadOnlyList<CollectionDataStatus> DataStatus =>
         [.. Metadata.Collections
             .Select(name => stores.TryGetValue(name, out var state)
-                ? Read(state, s => new CollectionDataStatus(name, s.Version, s.Count))
+                ? ReadStatus(name, state)
                 : null)
             .OfType<CollectionDataStatus>()];
+
+    private static CollectionDataStatus ReadStatus(string name, CollectionState state)
+    {
+        lock (state.Sync)
+        {
+            return new CollectionDataStatus(name, state.Store.Version, state.Store.Count) { Lineage = state.Lineage };
+        }
+    }
 
     private static T Read<T>(CollectionState state, Func<CollectionStore, T> read)
     {
@@ -1281,6 +1289,12 @@ public sealed partial class MeshNode
                     return null;
                 }
 
+                if (page.Kind == SnapshotKind.NotReady)
+                {
+                    logger.LogInformation("{Collection}: {Remote} is taking it over; catching up once it is ready", collection, connection.Remote);
+                    return false;
+                }
+
                 if (first is null)
                 {
                     first = page;
@@ -1398,6 +1412,14 @@ public sealed partial class MeshNode
                 return false;
             }
 
+            if (theirs.Count == 0 && state.Lineage.Length > 0)
+            {
+                // A copy with no lineage comes from a store that never took over nor synced: it holds nothing
+                // authoritative, and loading it would drop data that has a history (a second line of defence).
+                logger.LogWarning("{Collection}: ignored a copy without lineage from {Remote} (v{Version})", collection, connection.Remote, version);
+                return false;
+            }
+
             if (version > state.Store.Version || !state.Lineage.SequenceEqual(theirs))
             {
                 if (!TryChange(state, version, answer.BaseVersion, [.. theirs], () => gathered ?? [], null, load.Commit))
@@ -1494,6 +1516,15 @@ public sealed partial class MeshNode
         {
             if (!stores.TryGetValue(collection, out var state))
             {
+                return;
+            }
+
+            // A master that has not taken the collection over holds nothing to trust (it may be new and empty): an answer
+            // would make its replicas load that, and its take-over would then find nobody ahead (all data lost).
+            if (!state.Ready && Metadata.MasterOf(collection) == Self)
+            {
+                _ = SendQuietlyAsync(connection, MessageKind.DataSnapshot, DataMessages.SerializeSnapshotPage(
+                    id, 0, 0, collection, SnapshotKind.NotReady, 0, 0, [], []));
                 return;
             }
 

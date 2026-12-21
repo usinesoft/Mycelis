@@ -204,6 +204,52 @@ public class MeshPersistenceTests(bool log)
     private static string CollectionsDirectory(TestMesh mesh, MeshNode node) =>
         Path.Combine(mesh.StorageRoot!, node.Self.Port.ToString(CultureInfo.InvariantCulture), "collections");
 
+    [Test, CancelAfter(30_000)]
+    public async Task A_node_back_without_its_data_becomes_master_only_once_it_holds_it_and_nothing_is_lost(CancellationToken cancellationToken)
+    {
+        // Seen in a 3-node cache test: a node that came back knowing the collections but holding none of their data got
+        // a collection's master at once; while it was taking over, its replicas asked it to sync, loaded its empty copy,
+        // and the take-over then found nobody ahead: the collection was empty on every node.
+        string[] collections = ["a", "b", "c"];
+        await using var mesh = await StartAsync(3, cancellationToken, collections);
+        foreach (var collection in collections)
+        {
+            // Large enough (6 MB, ~100 pages) for the returning node to be still copying it when the masters move.
+            for (var batch = 0; batch < 10; batch++)
+            {
+                var items = Enumerable.Range(batch * 1500, 1500).Select(i => Item($"k{i}", new string('x', 400))).ToList();
+                Assert.That((await mesh[0].PutManyAsync(collection, items, cancellationToken)).Status, Is.EqualTo(DataChangeStatus.Done));
+            }
+
+            await WaitForDataAsync(mesh, collection, 10, cancellationToken);
+        }
+
+        // Rank 2 stops, its collection moves to another node, and it comes back with its metadata but no data.
+        var returning = mesh[2].Self;
+        Assert.That(mesh[0].Metadata.CollectionsOf(returning), Has.Count.EqualTo(1));
+        await mesh.StopAsync(2);
+        await TestMesh.WaitUntilAsync(() => mesh[0].Metadata.CollectionsOf(returning).Count == 0, cancellationToken);
+        Directory.Delete(Path.Combine(mesh.StorageRoot!, returning.Port.ToString(CultureInfo.InvariantCulture), "collections"), recursive: true);
+        mesh.StartAgain(2);
+
+        MeshNode[] live = [mesh[0], mesh[1]];
+        var lowest = int.MaxValue;
+        await TestMesh.WaitUntilAsync(() =>
+        {
+            lowest = Math.Min(lowest, collections.SelectMany(c => live.Select(n => n.GetItems(c)?.Count ?? 0)).Min());
+            return mesh[0].Metadata.CollectionsOf(returning).Count == 1
+                && collections.All(c => mesh.Nodes.All(n => n.GetDataVersion(c) == mesh[0].GetDataVersion(c) && n.GetItems(c)?.Count == 15_000));
+        }, cancellationToken);
+
+        var moved = mesh[0].Metadata.CollectionsOf(returning).Single();
+        var put = await mesh[2].PutAsync(moved, Item("new", "after the move"), cancellationToken);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(lowest, Is.EqualTo(15_000), "the nodes that held the data never lost any");
+            Assert.That((put.Status, put.Master), Is.EqualTo((DataChangeStatus.Done, returning)));
+        }
+    }
+
     [Test]
     public async Task A_replica_started_without_its_files_gets_the_data_back_at_once(CancellationToken cancellationToken)
     {

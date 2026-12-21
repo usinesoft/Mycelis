@@ -76,6 +76,43 @@ public class MeshMetadataTests
     }
 
     [Test]
+    public void A_master_moves_only_to_a_node_that_holds_the_data()
+    {
+        var metadata = With([A, B], "a", "b", "c"); // A: a c, B: b; C joins
+        var fromA = new LineageSegment(A, 1);
+        CopyState? Empty(string collection, NodeAddress node) => node == C ? new CopyState(0, null) : new CopyState(50, fromA);
+        CopyState? Behind(string collection, NodeAddress node) => node == C ? new CopyState(10, fromA) : new CopyState(5000, fromA);
+        CopyState? Synced(string collection, NodeAddress node) => node == C ? new CopyState(48, fromA) : new CopyState(50, fromA);
+        CopyState? Unknown(string collection, NodeAddress node) => node == C ? null : new CopyState(50, fromA);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(metadata.Rebalance(Nodes, Empty), Is.Null, "C holds nothing yet");
+            Assert.That(metadata.Rebalance(Nodes, Behind, maxLag: 1000), Is.Null, "C is more than 1000 versions behind");
+            Assert.That(metadata.Rebalance(Nodes, Unknown), Is.Null, "C did not answer");
+            Assert.That(metadata.Rebalance(Nodes, Synced)!.MasterOf("c"), Is.EqualTo(C), "C follows A, 2 versions behind");
+            Assert.That(metadata.Rebalance(Nodes, Synced)!.MasterOf("c"), Is.EqualTo(metadata.Rebalance(Nodes)!.MasterOf("c")), "the same move as without conditions");
+        }
+    }
+
+    [Test]
+    public void A_collection_whose_master_left_goes_to_the_most_advanced_copy()
+    {
+        var metadata = With([A, B, C], "a", "b", "c"); // A: a, B: b, C: c; C leaves
+        var fromC = new LineageSegment(C, 1);
+        CopyState? Copies(string collection, NodeAddress node) =>
+            collection != "c" ? new CopyState(1, new LineageSegment(node, 1)) : node == B ? new CopyState(90, fromC) : new CopyState(70, fromC);
+        CopyState? NoData(string collection, NodeAddress node) => new CopyState(0, null);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(metadata.Rebalance([A, B], Copies)!.MasterOf("c"), Is.EqualTo(B), "B holds v90, A v70");
+            Assert.That(metadata.Rebalance([A, B])!.MasterOf("c"), Is.EqualTo(A), "without conditions: the least loaded, lowest rank");
+            Assert.That(metadata.Rebalance([A, B], NoData)!.MasterOf("c"), Is.EqualTo(A), "no copy has a history: the least loaded");
+        }
+    }
+
+    [Test]
     public void A_joining_node_takes_collections_until_the_spread_is_at_most_one()
     {
         var metadata = With([A], "a", "b", "c", "d", "e");
@@ -382,7 +419,7 @@ public class MeshMetadataReplicationTests
         {
             Assert.That(all.Keys, Is.EquivalentTo(mesh.Nodes.Select(n => n.Self)));
             Assert.That(all[mesh[0].Self]?.Metadata.Collections, Is.EqualTo(new[] { "orders" }));
-            Assert.That(all[mesh[0].Self]?.Data, Is.EqualTo(new[] { new CollectionDataStatus("orders", 0, 0) }));
+            Assert.That(all[mesh[0].Self]?.Data.Select(d => (d.Name, d.Version, d.Count)), Is.EqualTo(new[] { ("orders", 0L, 0) }));
             Assert.That(all[mesh[1].Self]?.Metadata.Version, Is.EqualTo(1));
             Assert.That(all[mesh[2].Self]?.Metadata.Version, Is.Zero, "the stopped node answers with its own, older metadata");
         }

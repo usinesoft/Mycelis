@@ -378,10 +378,32 @@ public sealed partial class MeshNode : IAsyncDisposable
 
     /// <summary>
     /// The controller's side of master distribution, run at every heartbeat cycle: if a master is down, or the masters
-    /// are uneven over the active nodes, commit a rebalanced metadata. Skipped while a change is under way.
+    /// are uneven over the active nodes, commit a rebalanced metadata. A master goes only to a node that holds the data
+    /// (<see cref="MeshMetadata.Rebalance(IReadOnlyList{NodeAddress}, Func{string, NodeAddress, CopyState?}?, long)"/>,
+    /// from the nodes' content, read only when something would move). Skipped while a change is under way.
     /// </summary>
     private async Task RebalanceMastersAsync()
     {
+        if (Role != NodeRole.Controller || !IsActive || Metadata.Rebalance(ActiveNodes()) is null)
+        {
+            return;
+        }
+
+        IReadOnlyDictionary<NodeAddress, NodeContent?> content;
+        try
+        {
+            content = await ReadAllContentAsync(options.ForwardTimeout, lifetime.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        CopyState? CopyOf(string collection, NodeAddress node) =>
+            content.GetValueOrDefault(node)?.Data.FirstOrDefault(d => d.Name == collection) is { } status
+                ? new CopyState(status.Version, status.Lineage.Count > 0 ? status.Lineage[^1] : null)
+                : null;
+
         if (!await changeGate.WaitAsync(0).ConfigureAwait(false))
         {
             return;
@@ -389,7 +411,7 @@ public sealed partial class MeshNode : IAsyncDisposable
 
         try
         {
-            if (Role != NodeRole.Controller || !IsActive || Metadata.Rebalance(ActiveNodes()) is not { } proposed)
+            if (Role != NodeRole.Controller || !IsActive || Metadata.Rebalance(ActiveNodes(), CopyOf, options.RebalanceMaxLag) is not { } proposed)
             {
                 return;
             }

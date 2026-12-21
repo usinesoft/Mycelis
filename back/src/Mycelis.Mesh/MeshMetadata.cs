@@ -110,7 +110,21 @@ public sealed class MeshMetadata
     /// the most loaded one hands its latest collection to the least loaded one. Ties go to the lowest rank for taking,
     /// to the highest rank for giving. Returns the next version, or null if nothing has to move.
     /// </summary>
-    public MeshMetadata? Rebalance(IReadOnlyList<NodeAddress> nodes)
+    public MeshMetadata? Rebalance(IReadOnlyList<NodeAddress> nodes) => Rebalance(nodes, null);
+
+    /// <summary>
+    /// Spreads the masters as <see cref="Rebalance(IReadOnlyList{NodeAddress})"/>, but a collection only goes to a node
+    /// that already holds its data, per <paramref name="copies"/> (a node's copy of a collection, null if unknown):
+    /// <list type="bullet">
+    /// <item>A collection whose master is not active goes to the node with the most advanced copy (one with a lineage;
+    /// the least loaded on a tie), or to the least loaded node if no copy has a lineage (nothing was ever written).</item>
+    /// <item>A balancing move goes only to a node whose copy follows the current master (same last lineage segment) and
+    /// is at most <paramref name="maxLag"/> versions behind it; other moves wait until the copy is synchronized.</item>
+    /// </list>
+    /// So a new or wiped node never becomes master of data it does not hold, and the new master's take-over only fetches
+    /// the last changes. Null <paramref name="copies"/> = no condition.
+    /// </summary>
+    public MeshMetadata? Rebalance(IReadOnlyList<NodeAddress> nodes, Func<string, NodeAddress, CopyState?>? copies, long maxLag = 1000)
     {
         ArgumentNullException.ThrowIfNull(nodes);
         if (nodes.Count == 0)
@@ -126,29 +140,89 @@ public sealed class MeshMetadata
         {
             if (!load.ContainsKey(next[i]))
             {
-                next[i] = LeastLoaded(load, nodes);
+                next[i] = MostAdvanced(Collections[i]) ?? LeastLoaded(load, nodes);
                 load[next[i]]++;
                 changed = true;
             }
         }
 
-        while (true)
+        while (NextMove() is var (index, target))
         {
-            var least = LeastLoaded(load, nodes);
-            var most = nodes.Reverse().MaxBy(n => load[n])!;
-            if (load[most] - load[least] <= 1)
-            {
-                break;
-            }
-
-            var index = Array.LastIndexOf(next, most);
-            next[index] = least;
-            load[most]--;
-            load[least]++;
+            load[next[index]]--;
+            load[target]++;
+            next[index] = target;
             changed = true;
         }
 
         return changed ? new MeshMetadata(Version + 1, [.. Collections], next, settings) : null;
+
+        NodeAddress? MostAdvanced(string collection)
+        {
+            if (copies is null)
+            {
+                return null;
+            }
+
+            NodeAddress? best = null;
+            var bestVersion = -1L;
+            foreach (var node in nodes)
+            {
+                if (copies(collection, node) is { Last: not null } copy
+                    && (copy.Version > bestVersion || (copy.Version == bestVersion && load[node] < load[best!])))
+                {
+                    best = node;
+                    bestVersion = copy.Version;
+                }
+            }
+
+            return best;
+        }
+
+        // The most loaded node (highest rank on a tie) hands its latest collection to the least loaded one (lowest rank),
+        // or, with conditions, the first such pair whose target is synchronized.
+        (int Index, NodeAddress Target)? NextMove()
+        {
+            var givers = nodes.Reverse().OrderByDescending(n => load[n]).ToList();
+            var targets = nodes.OrderBy(n => load[n]).ToList();
+            foreach (var giver in givers)
+            {
+                foreach (var target in targets)
+                {
+                    if (load[giver] - load[target] <= 1)
+                    {
+                        break;
+                    }
+
+                    for (var i = next.Length - 1; i >= 0; i--)
+                    {
+                        if (next[i] == giver && Synchronized(Collections[i], giver, target))
+                        {
+                            return (i, target);
+                        }
+                    }
+                }
+
+                if (copies is null)
+                {
+                    break;
+                }
+            }
+
+            return null;
+        }
+
+        bool Synchronized(string collection, NodeAddress master, NodeAddress target)
+        {
+            if (copies is null)
+            {
+                return true;
+            }
+
+            return copies(collection, master) is { Last: { } last } current
+                && copies(collection, target) is { } copy
+                && copy.Last == last
+                && copy.Version >= current.Version - maxLag;
+        }
     }
 
     private static Dictionary<NodeAddress, int> LoadOf(NodeAddress[] masters, IReadOnlyList<NodeAddress> nodes)
@@ -417,3 +491,9 @@ public sealed class MeshMetadata
         return true;
     }
 }
+
+/// <summary>
+/// A node's copy of a collection, as the controller sees it when it moves masters: its version, and the last segment of
+/// its lineage (the master its latest data came from), null when it has none (never synchronized).
+/// </summary>
+public readonly record struct CopyState(long Version, LineageSegment? Last);

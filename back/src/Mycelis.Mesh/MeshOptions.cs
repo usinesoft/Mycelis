@@ -61,6 +61,13 @@ public sealed class MeshOptions
     /// </summary>
     public TimeSpan MarkerRetention { get; set; } = TimeSpan.FromHours(1);
 
+    /// <summary>
+    /// How many versions a node's copy of a collection may be behind its master for the controller to move the
+    /// collection's master there when it balances (the copy must also follow that master). A node that holds less
+    /// waits until it has synchronized: it never becomes master of data it does not hold.
+    /// </summary>
+    public long RebalanceMaxLag { get; set; } = 1000;
+
     /// <summary>How often every node sends a heartbeat to every active peer.</summary>
     public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(1);
 

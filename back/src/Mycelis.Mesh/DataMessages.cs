@@ -129,7 +129,16 @@ public sealed record DataQueryResult(DataChangeStatus Status, long Version, Node
 }
 
 /// <summary>Version and size of one collection's data on one node.</summary>
-public sealed record CollectionDataStatus(string Name, long Version, int Count);
+public sealed record CollectionDataStatus(string Name, long Version, int Count)
+{
+    /// <summary>The masters this copy's data came from (empty: a store that never took over nor synced).</summary>
+    public IReadOnlyList<LineageSegment> Lineage { get; init; } = [];
+
+    public bool Equals(CollectionDataStatus? other) =>
+        other is not null && Name == other.Name && Version == other.Version && Count == other.Count && Lineage.SequenceEqual(other.Lineage);
+
+    public override int GetHashCode() => HashCode.Combine(Name, Version, Count, Lineage.Count);
+}
 
 /// <summary>What one node holds: its metadata and the data status of each collection it has a store for.</summary>
 public sealed record NodeContent(MeshMetadata Metadata, IReadOnlyList<CollectionDataStatus> Data);
@@ -154,6 +163,12 @@ internal enum SnapshotKind : byte
 
     /// <summary>The paged answer's session is gone (expired, finished or unknown): ask again from the start.</summary>
     Expired = 3,
+
+    /// <summary>
+    /// The answering node is the collection's master but has not taken it over yet (not Ready): its copy may be empty or
+    /// behind, so it sends nothing. The requester keeps its data; the master's version notice, once Ready, brings it back.
+    /// </summary>
+    NotReady = 4,
 }
 
 /// <summary>
@@ -527,6 +542,12 @@ internal static class DataMessages
             foreach (var status in data)
             {
                 w.Name(status.Name).Int64(status.Version).Int32(status.Count);
+            }
+
+            // Then each copy's lineage, in the same order (the controller moves a master only to a synchronized copy).
+            foreach (var status in data)
+            {
+                w.Lineage(status.Lineage);
             }
         });
 
@@ -1041,7 +1062,7 @@ internal static class DataMessages
         baseVersion = 0;
         lineage = null;
         entries = null;
-        if (!reader.Name(out collection) || !reader.Byte(out var value) || value > (byte)SnapshotKind.Expired)
+        if (!reader.Name(out collection) || !reader.Byte(out var value) || value > (byte)SnapshotKind.NotReady)
         {
             return false;
         }
@@ -1071,6 +1092,16 @@ internal static class DataMessages
             }
 
             data.Add(new CollectionDataStatus(name, version, items));
+        }
+
+        for (var i = 0; i < data.Count && !reader.End; i++)
+        {
+            if (!reader.Lineage(out var lineage))
+            {
+                return false;
+            }
+
+            data[i] = data[i] with { Lineage = lineage };
         }
 
         content = new NodeContent(metadata, data);
