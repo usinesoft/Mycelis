@@ -83,27 +83,26 @@ public static class CacheCommands
         shell.Add(new Command(
             "query",
             "Benchmark a query: run it from --concurrency callers for --seconds, report queries/s, items and latencies (values not deserialized). " +
+            "Any collection: keys by the names in its settings, or by index. " +
             "--stream reads the result page by page (any size), else in one answer (up to 16 MiB); --limit=N, --replicas to read from every node.",
             (a, ct) => Guarded(output, async () =>
             {
                 var (words, options) = Split(a);
                 if (words.Count < 1)
                 {
-                    await Usage(output, $"query <{Types}> [<query>] [--seconds=5] [--concurrency=16] [--limit=N] [--stream] [--replicas] [--collection=<name>]");
+                    await Usage(output, $"query <{Types}|collection> [<query>] [--seconds=5] [--concurrency=16] [--limit=N] [--stream] [--replicas] [--collection=<name>]");
                     return;
                 }
 
-                var type = Type(words[0]);
-                var keyNames = type == "customers" ? TestSchemas.Customers.KeyNames : TestSchemas.Invoices.KeyNames;
-                var text = string.Join(' ', words.Skip(1));
-                var query = type == "customers" ? TestSchemas.Customers.Parse(text, (int)Long(options, "limit", 0)) : TestSchemas.Invoices.Parse(text, (int)Long(options, "limit", 0));
+                var collection = options.GetValueOrDefault("collection") ?? TestType(words[0]) ?? words[0];
+                var settings = await KeysOf(master, collection, TestType(words[0]), ct);
+                var query = CacheQuery.Parse(string.Join(' ', words.Skip(1)), (int)Long(options, "limit", 0), settings is null ? null : settings.IndexOf);
                 var client = options.ContainsKey("replicas") ? replicas : master;
-                var collection = options.GetValueOrDefault("collection") ?? type;
                 var stream = options.ContainsKey("stream");
-                await BenchmarkAsync(output, client, collection, query, keyNames, stream, (int)Long(options, "concurrency", 16), Long(options, "seconds", 5), ct);
+                await BenchmarkAsync(output, client, collection, query, settings?.Names, stream, (int)Long(options, "concurrency", 16), Long(options, "seconds", 5), ct);
             }))
         {
-            Arguments = $"<{Types}> [<query>] [--seconds=N] [--concurrency=N] [--limit=N] [--stream] [--replicas]",
+            Arguments = $"<{Types}|collection> [<query>] [--seconds=N] [--concurrency=N] [--limit=N] [--stream] [--replicas]",
         });
 
         shell.Add(new Command(
@@ -137,14 +136,34 @@ public static class CacheCommands
 
         shell.Add(new Command(
             "keys",
-            "Show the keys of the test types, for queries.",
-            async (_, _) =>
+            "Show the keys of a collection, from its settings (key 0 first), or of the test types.",
+            (a, ct) => Guarded(output, async () =>
             {
+                var (words, _) = Split(a);
+                if (words.Count == 1)
+                {
+                    var metadata = await shell.Client.GetMetadataAsync(ct);
+                    if (!metadata.Contains(words[0]))
+                    {
+                        await output.WriteLineAsync($"No collection '{words[0]}'.");
+                        return;
+                    }
+
+                    var settings = await master.SettingsAsync(words[0], ct);
+                    await output.WriteLineAsync(
+                        settings is null ? $"{words[0]}: no settings, the servers' default key count; keys by index (0=..)."
+                        : settings.Names is null ? $"{words[0]}: {settings.Keys} keys, unnamed; keys by index (0=.., 1=..)."
+                        : $"{words[0]}: {string.Join(", ", settings.Names)}");
+                    return;
+                }
+
                 await output.WriteLineAsync($"customers: {string.Join(", ", TestSchemas.Customers.KeyNames)}   (country: ISO numeric code, e.g. 250 France, 840 United States; since: yyyyMMdd)");
                 await output.WriteLineAsync($"invoices:  {string.Join(", ", TestSchemas.Invoices.KeyNames)}   (customer: its id; date: yyyyMMdd; total: in cents)");
                 await output.WriteLineAsync("Queries: customer=42 date=[20250101..20250331] | total>=100000 | country=250 since=(..20200101) | id=[1..100)");
-                return true;
-            }));
+            }))
+        {
+            Arguments = "[<collection>]",
+        });
     }
 
     private static async Task ShowAsync<T>(
@@ -173,7 +192,7 @@ public static class CacheCommands
     }
 
     private static async Task BenchmarkAsync(
-        TextWriter output, CacheClient client, string collection, CacheQuery query, IReadOnlyList<string> keyNames, bool stream, int concurrency, long seconds, CancellationToken cancellationToken)
+        TextWriter output, CacheClient client, string collection, CacheQuery query, IReadOnlyList<string>? keyNames, bool stream, int concurrency, long seconds, CancellationToken cancellationToken)
     {
         // One run first: the result's size, and the collection exists.
         var clock = Stopwatch.StartNew();
@@ -254,12 +273,27 @@ public static class CacheCommands
         }
     }
 
-    private static string Type(string word) => word.ToLowerInvariant() switch
+    private static string Type(string word) => TestType(word) ?? throw new ArgumentException($"Unknown type '{word}': {Types}.");
+
+    private static string? TestType(string word) => word.ToLowerInvariant() switch
     {
         "customers" or "customer" => "customers",
         "invoices" or "invoice" => "invoices",
-        _ => throw new ArgumentException($"Unknown type '{word}': {Types}."),
+        _ => null,
     };
+
+    /// <summary>
+    /// The keys of <paramref name="collection"/>: from its settings when they name them, else those of the test type
+    /// (a collection made before names were stored), else its settings or null (keys by index).
+    /// </summary>
+    private static async Task<CacheSettings?> KeysOf(CacheClient client, string collection, string? type, CancellationToken cancellationToken)
+    {
+        var settings = await client.SettingsAsync(collection, cancellationToken);
+        return settings?.Names is not null ? settings
+            : type == "customers" ? TestSchemas.Customers.Settings
+            : type == "invoices" ? TestSchemas.Invoices.Settings
+            : settings;
+    }
 
     /// <summary>The words, and the options (<c>--name=value</c>, or <c>--name</c> with a null value).</summary>
     private static (List<string> Words, Dictionary<string, string?> Options) Split(string[] arguments)

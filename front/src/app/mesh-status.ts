@@ -32,6 +32,8 @@ export interface Collection {
   /** Version of this node's copy of the data: + 1 for every change; null if the node has no store for it yet. */
   dataVersion: number | null;
   itemCount: number | null;
+  /** The collection's settings, in its product's format (the cache's: {"keys":["id","customer"]}); null for none. */
+  settings: string | null;
 }
 
 export type NodeRole = 'slave' | 'candidate' | 'controller' | 'home-alone';

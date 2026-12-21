@@ -32,24 +32,21 @@ public sealed class CacheSchema<T>
         ArgumentNullException.ThrowIfNull(serialize);
         ArgumentNullException.ThrowIfNull(deserialize);
         ArgumentNullException.ThrowIfNull(keys);
-        if (keys.Length is < 1 or > CacheSettings.MaxKeys)
-        {
-            throw new ArgumentException($"A schema has 1 to {CacheSettings.MaxKeys} keys.", nameof(keys));
-        }
-
+        // The names go to the collection's settings: 1 to 64 identifiers, distinct ignoring case.
+        Settings = CacheSettings.Named([.. keys.Select(k => k.Name)]);
         Serialize = serialize;
         Deserialize = deserialize;
         this.keys = [.. keys.Select(k => k.Value)];
-        KeyNames = [.. keys.Select(k => k.Name)];
+        KeyNames = Settings.Names!;
         indexes = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         for (var i = 0; i < keys.Length; i++)
         {
-            if (!indexes.TryAdd(keys[i].Name, i))
-            {
-                throw new ArgumentException($"Key '{keys[i].Name}' is there twice.", nameof(keys));
-            }
+            indexes.Add(keys[i].Name, i);
         }
     }
+
+    /// <summary>The collection settings for this schema: its key names.</summary>
+    public CacheSettings Settings { get; }
 
     public Func<T, byte[]> Serialize { get; }
 
@@ -122,9 +119,12 @@ public sealed class CacheCollection<T>(CacheClient client, string name, CacheSch
 
     public CacheSchema<T> Schema { get; } = schema ?? throw new ArgumentNullException(nameof(schema));
 
-    /// <summary>Adds the collection with the schema's key count; true if added, false if it existed (with that count, else it throws).</summary>
+    /// <summary>
+    /// Adds the collection with the schema's keys, named in its settings; true if added, false if it existed (with the
+    /// same keys: count, and names if it has some; else it throws <see cref="CacheException"/>).
+    /// </summary>
     public Task<bool> EnsureCreatedAsync(CancellationToken cancellationToken = default) =>
-        Client.EnsureCollectionAsync(Name, Schema.KeyCount, cancellationToken);
+        Client.EnsureCollectionAsync(Name, Schema.Settings, cancellationToken);
 
     /// <summary>Inserts or replaces (by id) the object; returns the collection's new version.</summary>
     public Task<long> PutAsync(T item, CancellationToken cancellationToken = default)

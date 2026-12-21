@@ -33,19 +33,33 @@ public sealed class CacheClient(IMeshClient client, bool readFromReplicas = fals
     /// Adds the collection with <paramref name="keys"/> keys per item (null: the servers' default); true if added,
     /// false if it existed. An existing collection with another key count throws <see cref="CacheException"/>.
     /// </summary>
-    public async Task<bool> EnsureCollectionAsync(string collection, int? keys = null, CancellationToken cancellationToken = default)
+    public Task<bool> EnsureCollectionAsync(string collection, int? keys = null, CancellationToken cancellationToken = default) =>
+        EnsureCollectionAsync(collection, keys is { } count ? new CacheSettings(count) : null, cancellationToken);
+
+    /// <summary>
+    /// Adds the collection with named keys (<see cref="CacheSettings.Named"/>: key 0 first); true if added, false if it
+    /// existed. An existing collection with other keys (count, or names when it has some) throws <see cref="CacheException"/>.
+    /// </summary>
+    public Task<bool> EnsureCollectionAsync(string collection, IReadOnlyList<string> keyNames, CancellationToken cancellationToken = default) =>
+        EnsureCollectionAsync(collection, CacheSettings.Named(keyNames), cancellationToken);
+
+    /// <summary>
+    /// Adds the collection with <paramref name="settings"/> (null: the servers' defaults); true if added, false if it
+    /// existed. An existing collection with other keys throws <see cref="CacheException"/>.
+    /// </summary>
+    public async Task<bool> EnsureCollectionAsync(string collection, CacheSettings? settings, CancellationToken cancellationToken = default)
     {
-        var settings = keys is { } count ? new CacheSettings(count).ToJson() : null;
-        var result = await client.ChangeCollectionAsync(CollectionChange.Add(collection, settings), cancellationToken).ConfigureAwait(false);
+        var result = await client.ChangeCollectionAsync(CollectionChange.Add(collection, settings?.ToJson()), cancellationToken).ConfigureAwait(false);
         switch (result.Status)
         {
             case CollectionChangeStatus.Done:
                 return true;
 
             case CollectionChangeStatus.AlreadyExists:
-                if (keys is not null && await KeyCountAsync(collection, cancellationToken).ConfigureAwait(false) is { } existing && existing != keys)
+                if (settings is not null && await SettingsAsync(collection, cancellationToken).ConfigureAwait(false) is { } existing
+                    && !existing.SameKeys(settings))
                 {
-                    throw new CacheException($"{collection} exists with {existing} keys per item, not {keys}.");
+                    throw new CacheException($"{collection} exists with {Describe(existing)} per item, not {Describe(settings)}.");
                 }
 
                 return false;
@@ -53,16 +67,26 @@ public sealed class CacheClient(IMeshClient client, bool readFromReplicas = fals
             default:
                 throw new CacheException($"Could not add {collection}: {result.Status}{(result.Message is null ? "" : " (" + result.Message + ")")}.");
         }
+
+        static string Describe(CacheSettings s) => s.Names is null ? $"{s.Keys} keys" : $"{s.Keys} keys ({string.Join(", ", s.Names)})";
     }
 
-    /// <summary>The key count of <paramref name="collection"/> from its settings, or null if it has none (or does not exist).</summary>
-    public async Task<int?> KeyCountAsync(string collection, CancellationToken cancellationToken = default)
+    /// <summary>The settings of <paramref name="collection"/>, or null if it has none (or does not exist).</summary>
+    public async Task<CacheSettings?> SettingsAsync(string collection, CancellationToken cancellationToken = default)
     {
         var metadata = await client.GetMetadataAsync(cancellationToken).ConfigureAwait(false);
         return metadata.Contains(collection) && metadata.SettingsOf(collection) is { } settings
-            ? CacheSettings.Parse(settings, new CacheSettings(1)).Keys
+            ? CacheSettings.Parse(settings, new CacheSettings(1))
             : null;
     }
+
+    /// <summary>The key count of <paramref name="collection"/> from its settings, or null if it has none (or does not exist).</summary>
+    public async Task<int?> KeyCountAsync(string collection, CancellationToken cancellationToken = default) =>
+        (await SettingsAsync(collection, cancellationToken).ConfigureAwait(false))?.Keys;
+
+    /// <summary>The key names of <paramref name="collection"/> from its settings, or null if it has none.</summary>
+    public async Task<IReadOnlyList<string>?> KeyNamesAsync(string collection, CancellationToken cancellationToken = default) =>
+        (await SettingsAsync(collection, cancellationToken).ConfigureAwait(false))?.Names;
 
     public Task<long> PutAsync(string collection, long[] keys, byte[] value, CancellationToken cancellationToken = default) =>
         PutManyAsync(collection, [new CacheItem(keys, value)], cancellationToken);

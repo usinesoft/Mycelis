@@ -403,6 +403,11 @@ public class CacheMeshTests
             var schema = CacheSchema.Json(TestJson.Default.Order, ("id", o => o.Id), ("customer", o => o.Customer), ("day", o => o.Day));
             var orders = new CacheCollection<Order>(new CacheClient(mesh, readFromReplicas: true), "orders", schema);
             Assert.That(await orders.EnsureCreatedAsync(cancellationToken), Is.True);
+            Assert.That(await orders.EnsureCreatedAsync(cancellationToken), Is.False);
+            var renamed = CacheSchema.Json(TestJson.Default.Order, ("id", o => o.Id), ("client", o => o.Customer), ("day", o => o.Day));
+            var otherNames = await Assert.ThrowsAsync<CacheException>(() => new CacheCollection<Order>(orders.Client, "orders", renamed).EnsureCreatedAsync(cancellationToken));
+            Assert.That(otherNames!.Message, Does.Contain("3 keys (id, customer, day)"));
+            Assert.That(await orders.Client.KeyNamesAsync("orders", cancellationToken), Is.EqualTo(new[] { "id", "customer", "day" }));
             Assert.That(await orders.PutAllAsync(Generate(1, 2000), batchSize: 300, cancellationToken: cancellationToken), Is.EqualTo(2000));
             await orders.PutAsync(new Order(7, 3, 25_000, "changed"), cancellationToken);
             await orders.DeleteAsync(8, cancellationToken);
@@ -504,6 +509,14 @@ public class CacheMeshTests
             var streamed = await Run("query customers --stream --seconds=1 --concurrency=1");
             var unknownKey = await Run("show invoices nope=1");
             var unknownType = await Run("show orders");
+            var keys = await Run("keys invoices");
+            await mesh.ChangeCollectionAsync(CollectionChange.Add("bills", "{\"keys\":[\"id\",\"client\"]}"), cancellationToken);
+            await mesh.ChangeCollectionAsync(CollectionChange.Add("plain", "{\"keys\":2}"), cancellationToken);
+            var billKeys = await Run("keys bills");
+            var plainKeys = await Run("keys plain");
+            var noKeys = await Run("keys nothing");
+            var named = await Run("query bills client=3 --seconds=1 --concurrency=1");
+            var byIndex = await Run("query plain 1=3 --seconds=1 --concurrency=1");
 
             var expected = new Mycelis.Cache.Cli.MockData().Invoice(1005, 200);
             var shown = System.Text.Json.JsonDocument.Parse(one[..(one.LastIndexOf(']') + 1)]).RootElement;
@@ -524,6 +537,13 @@ public class CacheMeshTests
                 Assert.That(streamed, Does.StartWith("(all): 200 items").And.Contain("streamed"));
                 Assert.That(unknownKey, Does.StartWith("error: Unknown key 'nope'"));
                 Assert.That(unknownType, Does.StartWith("error: Unknown type 'orders'"));
+                Assert.That(keys, Is.EqualTo("invoices: id, customer, date, total" + Environment.NewLine), "named by mock");
+                Assert.That(nodes.Select(n => n.Metadata.SettingsOf("invoices")), Is.All.EqualTo("{\"keys\":[\"id\",\"customer\",\"date\",\"total\"]}"));
+                Assert.That(billKeys, Is.EqualTo("bills: id, client" + Environment.NewLine));
+                Assert.That(plainKeys, Does.StartWith("plain: 2 keys, unnamed"));
+                Assert.That(noKeys, Does.StartWith("No collection 'nothing'"));
+                Assert.That(named, Does.StartWith("client=3: 0 items").And.Contain("errors 0."));
+                Assert.That(byIndex, Does.StartWith("1=3: 0 items").And.Contain("errors 0."));
             }
         }
         finally

@@ -111,8 +111,8 @@ describe('App', () => {
   it('lists each node\'s collections and flags a node behind the latest version', async () => {
     const fixture = TestBed.createComponent(App);
     const http = TestBed.inject(HttpTestingController);
-    const orders = { name: 'orders', master: '127.0.0.1:6100', dataVersion: 7, itemCount: 2 };
-    const myUsers = { name: 'my users', master: '127.0.0.1:6101', dataVersion: null, itemCount: null };
+    const orders = { name: 'orders', master: '127.0.0.1:6100', dataVersion: 7, itemCount: 2, settings: '{"keys":["id","customer"]}' };
+    const myUsers = { name: 'my users', master: '127.0.0.1:6101', dataVersion: null, itemCount: null, settings: null };
     const nodes = [
       { ...sample.nodes[0], metadataVersion: 3, collections: [orders, myUsers] },
       { ...sample.nodes[1], metadataVersion: 3, collections: [orders, myUsers] },
@@ -139,6 +139,9 @@ describe('App', () => {
     // The data version and item count of each node's copy.
     expect(cards[0].querySelector('.chips li .data')?.textContent).toContain('v7 · 2');
     expect(cards[0].querySelectorAll('.chips li .data').length).toBe(1);
+    // The settings in the chip's tooltip.
+    expect(cards[0].querySelector('.chips li')?.getAttribute('title')).toBe('master: 127.0.0.1:6100\nsettings: {"keys":["id","customer"]}');
+    expect(cards[0].querySelectorAll('.chips li')[1].getAttribute('title')).toBe('master: 127.0.0.1:6101');
     fixture.destroy();
   });
 

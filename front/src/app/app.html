@@ -191,7 +191,7 @@
                     <li
                       class="mono"
                       [class.mastered]="collection.master === node.address"
-                      [attr.title]="'master: ' + (collection.master ?? 'none')"
+                      [attr.title]="'master: ' + (collection.master ?? 'none') + (collection.settings ? '\nsettings: ' + collection.settings : '')"
                     >
                       {{ collection.name }}
                       @if (collection.dataVersion !== null) {
