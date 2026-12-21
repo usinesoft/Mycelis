@@ -381,6 +381,89 @@ public class CacheMeshTests
         }
     }
 
+    [Test, CancelAfter(30_000)]
+    public async Task Typed_objects_go_in_and_come_out_by_id_query_and_stream(CancellationToken cancellationToken)
+    {
+        var inventory = new StaticNodeInventory([.. FreePorts(3).Select(p => new NodeAddress(IPAddress.Loopback, p))]);
+        var product = new CacheProduct();
+        MeshNode[] nodes = [.. inventory.Nodes.Select(a => new MeshNode(a, inventory, Options, storeFactory: product.CreateStore, product: product))];
+        try
+        {
+            foreach (var node in nodes)
+            {
+                node.Start();
+            }
+
+            while (!(nodes[0].Role == NodeRole.Controller && nodes.Skip(1).All(n => n.Role == NodeRole.Slave)))
+            {
+                await Task.Delay(20, cancellationToken);
+            }
+
+            await using var mesh = new MeshClient(inventory.Nodes, new MeshClientOptions { HealthCheckInterval = TimeSpan.Zero });
+            var schema = CacheSchema.Json(TestJson.Default.Order, ("id", o => o.Id), ("customer", o => o.Customer), ("day", o => o.Day));
+            var orders = new CacheCollection<Order>(new CacheClient(mesh, readFromReplicas: true), "orders", schema);
+            Assert.That(await orders.EnsureCreatedAsync(cancellationToken), Is.True);
+            Assert.That(await orders.PutAllAsync(Generate(1, 2000), batchSize: 300, cancellationToken: cancellationToken), Is.EqualTo(2000));
+            await orders.PutAsync(new Order(7, 3, 25_000, "changed"), cancellationToken);
+            await orders.DeleteAsync(8, cancellationToken);
+
+            var one = await orders.GetAsync(7, cancellationToken);
+            var many = await orders.GetManyAsync([1, 8, 9999, 2000], cancellationToken);
+            var queried = await orders.QueryAsync("customer=3 day>=24000", cancellationToken: cancellationToken);
+            List<Order> streamed = [];
+            await foreach (var order in orders.StreamAsync(schema.Parse("day=[20000..30000)"), pageItems: 64, cancellationToken: cancellationToken))
+            {
+                streamed.Add(order);
+            }
+
+            List<Order> all = [];
+            await foreach (var order in orders.StreamAllAsync(cancellationToken))
+            {
+                all.Add(order);
+            }
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(one, Is.EqualTo(new Order(7, 3, 25_000, "changed")));
+                Assert.That(many.Select(o => o?.Id), Is.EqualTo(new long?[] { 1, null, null, 2000 }));
+                Assert.That(queried, Is.EqualTo(new[] { new Order(7, 3, 25_000, "changed") }), "the only day >= 24000 (others: 20000-23649)");
+                Assert.That(streamed.Select(o => (o.Day, o.Id)), Is.Ordered, "by day, then id");
+                Assert.That(streamed.Select(o => o.Id), Is.EquivalentTo(Enumerable.Range(1, 2000).Where(i => i != 8).Select(i => (long)i)),
+                    "every day is in the range (7's moved to 25000), 8 deleted");
+                Assert.That(all.Select(o => o.Id), Is.EqualTo(Enumerable.Range(1, 2000).Where(i => i != 8).Select(i => (long)i)));
+            }
+
+            // A feed replaces everything at once.
+            await orders.FeedAsync(Generate2(5000, 10), cancellationToken);
+            List<long> fed = [];
+            await foreach (var order in orders.StreamAllAsync(cancellationToken))
+            {
+                fed.Add(order.Id);
+            }
+
+            Assert.That(fed, Is.EqualTo(Enumerable.Range(5000, 10).Select(i => (long)i)));
+        }
+        finally
+        {
+            foreach (var node in nodes)
+            {
+                await node.DisposeAsync();
+            }
+        }
+
+        static async IAsyncEnumerable<Order> Generate(int start, int count)
+        {
+            foreach (var order in Generate2(start, count))
+            {
+                await Task.Yield();
+                yield return order;
+            }
+        }
+
+        static IEnumerable<Order> Generate2(int start, int count) =>
+            Enumerable.Range(start, count).Select(i => new Order(i, i % 13, 20_000 + (i * 7 % 3650), $"order {i}"));
+    }
+
     private static int[] FreePorts(int count)
     {
         TcpListener[] listeners = [.. Enumerable.Range(0, count).Select(_ => new TcpListener(IPAddress.Loopback, 0))];
@@ -398,3 +481,8 @@ public class CacheMeshTests
         return ports;
     }
 }
+
+public sealed record Order(long Id, long Customer, long Day, string Note);
+
+[System.Text.Json.Serialization.JsonSerializable(typeof(Order))]
+internal sealed partial class TestJson : System.Text.Json.Serialization.JsonSerializerContext;

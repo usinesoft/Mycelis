@@ -960,9 +960,130 @@ public readonly struct CacheRead : IDisposable
         ArgumentNullException.ThrowIfNull(docs);
         var view = lease.View;
         var orderKey = query.OrderKey;
+        if (Plan(view, query, null) is not var (driver, accept))
+        {
+            return;
+        }
 
-        // One condition per key: several on one key intersect.
-        var conditions = new List<KeyRange>(query.Conditions.Count);
+        if (driver.KeyIndex == orderKey)
+        {
+            view.Range(driver.KeyIndex, driver.From, driver.To, docs, accept, query.Limit);
+            return;
+        }
+
+        // Walked by another key: every match, then the query's order (key, then document number, as an index walk).
+        var start = docs.Count;
+        view.Range(driver.KeyIndex, driver.From, driver.To, docs, accept, 0);
+        var found = docs.GetRange(start, docs.Count - start).Select(doc => (Key: view.GetKey(doc, orderKey), Doc: doc)).ToArray();
+        Array.Sort(found);
+        docs.RemoveRange(start, docs.Count - start);
+        var take = query.Limit > 0 ? Math.Min(query.Limit, found.Length) : found.Length;
+        for (var i = 0; i < take; i++)
+        {
+            docs.Add(found[i].Doc);
+        }
+    }
+
+    /// <summary>
+    /// Adds one page of <paramref name="request"/>'s items to <paramref name="docs"/> (see <see cref="CachePageRequest"/>:
+    /// after its cursor, by order key then key 0, at most its item count and about its byte count, one item at least);
+    /// returns whether more may follow, and <paramref name="next"/>, the cursor of the last item added.
+    /// </summary>
+    public bool QueryPage(CachePageRequest request, List<int> docs, out CacheCursor next)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(docs);
+        var view = lease.View;
+        var orderKey = request.Query.OrderKey;
+        var after = request.After;
+        var maxBytes = Math.Min(request.MaxBytes, CachePageRequest.MaxPageBytes);
+        next = after ?? default;
+        if (Plan(view, request.Query, after) is not var (driver, accept))
+        {
+            return false;
+        }
+
+        // (order key, key 0, doc) of the candidates; the page is their first ones in that order.
+        var found = new List<(long Key, long Id, int Doc)>();
+        var more = false;
+        if (driver.KeyIndex == orderKey)
+        {
+            // In index order, but by doc among equal keys: once the page is full, the walk finishes its last key so
+            // that the smallest keys 0 of that key are among the candidates.
+            long? last = null;
+            long bytes = 0;
+            view.Walk(driver.KeyIndex, driver.From, driver.To, (key, doc) =>
+            {
+                if (last is { } full && key != full)
+                {
+                    more = true;
+                    return false;
+                }
+
+                if (accept is not null && !accept(doc))
+                {
+                    return true;
+                }
+
+                var id = orderKey == 0 ? key : view.GetKey(doc, 0);
+                if (after is { } a && key == a.Key && id <= a.Id)
+                {
+                    return true;
+                }
+
+                found.Add((key, id, doc));
+                bytes += view.GetLocation(doc).Length;
+                if (last is null && (found.Count >= request.MaxItems || bytes >= maxBytes))
+                {
+                    last = key;
+                }
+
+                return true;
+            });
+        }
+        else
+        {
+            view.Walk(driver.KeyIndex, driver.From, driver.To, (_, doc) =>
+            {
+                if (accept is null || accept(doc))
+                {
+                    var key = view.GetKey(doc, orderKey);
+                    var id = view.GetKey(doc, 0);
+                    if (after is not { } a || key > a.Key || (key == a.Key && id > a.Id))
+                    {
+                        found.Add((key, id, doc));
+                    }
+                }
+
+                return true;
+            });
+        }
+
+        found.Sort();
+        long taken = 0;
+        var count = 0;
+        while (count < found.Count && count < request.MaxItems && (count == 0 || taken < maxBytes))
+        {
+            taken += view.GetLocation(found[count].Doc).Length;
+            docs.Add(found[count].Doc);
+            count++;
+        }
+
+        if (count > 0)
+        {
+            next = new CacheCursor(found[count - 1].Key, found[count - 1].Id);
+        }
+
+        return more || count < found.Count;
+    }
+
+    /// <summary>
+    /// The index to walk (the condition with the fewest matches, from <paramref name="after"/>'s order key on) and the
+    /// check of the other conditions; null when nothing can match. Conditions on one key intersect; none = all by key 0.
+    /// </summary>
+    private static (KeyRange Driver, Func<int, bool>? Accept)? Plan(CollectionView view, CacheQuery query, CacheCursor? after)
+    {
+        var conditions = new List<KeyRange>(query.Conditions.Count + 1);
         foreach (var condition in query.Conditions)
         {
             ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(condition.KeyIndex, view.KeyCount, nameof(query));
@@ -982,9 +1103,15 @@ public readonly struct CacheRead : IDisposable
             conditions.Add(new KeyRange(0, long.MinValue, long.MaxValue));
         }
 
+        if (after is { } a)
+        {
+            var order = conditions.FindIndex(c => c.KeyIndex == query.OrderKey);
+            conditions[order] = conditions[order].Intersect(KeyRange.AtLeast(query.OrderKey, a.Key));
+        }
+
         if (conditions.Exists(c => c.IsEmpty))
         {
-            return;
+            return null;
         }
 
         var driver = conditions.Count == 1 ? conditions[0] : Selective(view, conditions);
@@ -1001,24 +1128,7 @@ public readonly struct CacheRead : IDisposable
 
             return true;
         };
-
-        if (driver.KeyIndex == orderKey)
-        {
-            view.Range(driver.KeyIndex, driver.From, driver.To, docs, accept, query.Limit);
-            return;
-        }
-
-        // Walked by another key: every match, then the query's order (key, then document number, as an index walk).
-        var start = docs.Count;
-        view.Range(driver.KeyIndex, driver.From, driver.To, docs, accept, 0);
-        var found = docs.GetRange(start, docs.Count - start).Select(doc => (Key: view.GetKey(doc, orderKey), Doc: doc)).ToArray();
-        Array.Sort(found);
-        docs.RemoveRange(start, docs.Count - start);
-        var take = query.Limit > 0 ? Math.Min(query.Limit, found.Length) : found.Length;
-        for (var i = 0; i < take; i++)
-        {
-            docs.Add(found[i].Doc);
-        }
+        return (driver, accept);
     }
 
     /// <summary>

@@ -15,7 +15,8 @@ namespace Mycelis.Cache;
 /// <item><c>query</c> (<see cref="CacheQuery"/>): body = format 1 (byte), limit (int32 LE, 0 = none), condition count
 /// (byte), then per condition key index (byte), from and to (int64 LE each, inclusive); the first format, key index,
 /// from, to and limit (21 bytes), is still read. Answer = count (int32 LE), then per item key 0 (int64 LE), value
-/// length (int32 LE) and value, in the order of the first condition's key.</item>
+/// length (int32 LE) and value, in the order of the first condition's key. Format 2 is one page of a stream
+/// (<see cref="CachePageRequest"/>).</item>
 /// </list>
 /// </summary>
 /// <param name="keyCount">
@@ -114,6 +115,11 @@ public sealed class CacheProduct(int keyCount = 3, string? directory = null, boo
 
     private static ProductReply Query(CacheStore store, byte[] body)
     {
+        if (body.Length > 0 && body[0] == CachePageRequest.Format)
+        {
+            return QueryPage(store, body);
+        }
+
         if (!CacheQuery.TryParseBody(body, out var query))
         {
             return ProductReply.Failed("A query needs a limit and its conditions (key index, from and to).");
@@ -141,6 +147,42 @@ public sealed class CacheProduct(int keyCount = 3, string? directory = null, boo
                 WriteInt32(answer, value.Length);
                 answer.Write(value);
             }
+        }
+
+        return ProductReply.Done(answer.WrittenSpan.ToArray());
+    }
+
+    private static ProductReply QueryPage(CacheStore store, byte[] body)
+    {
+        if (!CachePageRequest.TryParseBody(body, out var request))
+        {
+            return ProductReply.Failed("A page needs its size, a cursor and the query's conditions.");
+        }
+
+        if (request.Query.Conditions.FirstOrDefault(c => c.KeyIndex >= store.KeyCount) is { } bad && bad.KeyIndex >= store.KeyCount)
+        {
+            return ProductReply.Failed($"Key index {bad.KeyIndex} is out of range: the collection has {store.KeyCount} keys.");
+        }
+
+        var docs = new List<int>();
+        var answer = new ArrayBufferWriter<byte>();
+        using (var read = store.Read())
+        {
+            var more = read.QueryPage(request, docs, out var next);
+            WriteInt32(answer, docs.Count);
+            foreach (var doc in docs)
+            {
+                var value = read.GetValue(doc);
+                BinaryPrimitives.WriteInt64LittleEndian(answer.GetSpan(8), read.GetKey(doc, 0));
+                answer.Advance(8);
+                WriteInt32(answer, value.Length);
+                answer.Write(value);
+            }
+
+            answer.GetSpan(17)[0] = more ? (byte)1 : (byte)0;
+            BinaryPrimitives.WriteInt64LittleEndian(answer.GetSpan(17)[1..], next.Key);
+            BinaryPrimitives.WriteInt64LittleEndian(answer.GetSpan(17)[9..], next.Id);
+            answer.Advance(17);
         }
 
         return ProductReply.Done(answer.WrittenSpan.ToArray());

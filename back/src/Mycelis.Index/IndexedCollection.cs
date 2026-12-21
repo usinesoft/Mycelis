@@ -39,6 +39,9 @@ public sealed class CollectionView
     public int Range(int keyIndex, long from, long to, List<int> docs, Func<int, bool>? accept, int limit) =>
         indexes[keyIndex].Range(from, to, docs, accept, limit);
 
+    /// <summary>Visits the (key, doc) entries of key <paramref name="keyIndex"/> in [from, to], in order, until <paramref name="visit"/> returns false.</summary>
+    public void Walk(int keyIndex, long from, long to, Func<long, int, bool> visit) => indexes[keyIndex].Walk(from, to, visit);
+
     /// <summary>How many docs have key <paramref name="keyIndex"/> in [from, to], counting no further than <paramref name="cap"/>.</summary>
     public long CountRange(int keyIndex, long from, long to, long cap) => indexes[keyIndex].CountRange(from, to, cap);
 

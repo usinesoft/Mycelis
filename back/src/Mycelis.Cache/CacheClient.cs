@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using Mycelis.Mesh;
 
 namespace Mycelis.Cache;
@@ -105,13 +106,7 @@ public sealed class CacheClient(IMeshClient client, bool readFromReplicas = fals
     public async Task<byte[]?[]> GetManyAsync(string collection, long[] keys, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(keys);
-        var body = new byte[keys.Length * 8];
-        for (var i = 0; i < keys.Length; i++)
-        {
-            BinaryPrimitives.WriteInt64LittleEndian(body.AsSpan(i * 8), keys[i]);
-        }
-
-        var answer = await RequestAsync(collection, CacheProduct.GetOperation, body, cancellationToken).ConfigureAwait(false);
+        var answer = await GetRawAsync(collection, keys, cancellationToken).ConfigureAwait(false);
         var values = new byte[]?[keys.Length];
         var at = 0;
         for (var i = 0; i < keys.Length; i++)
@@ -160,6 +155,72 @@ public sealed class CacheClient(IMeshClient client, bool readFromReplicas = fals
         }
 
         return items;
+    }
+
+    /// <summary>
+    /// Every item of <paramref name="query"/> (its limit ignored), page by page (<see cref="CachePageRequest"/>), so
+    /// any number of items can be read: by order key, then key 0; weakly consistent across pages (see
+    /// <see cref="CachePageRequest"/>). Pages of at most <paramref name="pageItems"/> items and about
+    /// <paramref name="pageBytes"/> of values; the next one is asked for once the caller reached the end of this one.
+    /// </summary>
+    public async IAsyncEnumerable<(long Key, byte[] Value)> StreamAsync(
+        string collection, CacheQuery query, int pageItems = CachePageRequest.DefaultMaxItems, int pageBytes = CachePageRequest.DefaultMaxBytes,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        if (query.IsEmpty)
+        {
+            yield break;
+        }
+
+        CacheCursor? after = null;
+        while (true)
+        {
+            var answer = await QueryPageAsync(collection, new CachePageRequest(query, after, pageItems, pageBytes), cancellationToken).ConfigureAwait(false);
+            var count = BinaryPrimitives.ReadInt32LittleEndian(answer);
+            var at = 4;
+            for (var i = 0; i < count; i++)
+            {
+                var key = BinaryPrimitives.ReadInt64LittleEndian(answer.AsSpan(at));
+                var length = BinaryPrimitives.ReadInt32LittleEndian(answer.AsSpan(at + 8));
+                yield return (key, answer.AsSpan(at + 12, length).ToArray());
+                at += 12 + length;
+            }
+
+            if (!ReadPageEnd(answer, at, out var next))
+            {
+                yield break;
+            }
+
+            after = next;
+        }
+    }
+
+    /// <summary>The answer of one page: count, items (key 0, value length, value), then the end (<see cref="ReadPageEnd"/>).</summary>
+    internal Task<byte[]> QueryPageAsync(string collection, CachePageRequest request, CancellationToken cancellationToken) =>
+        RequestAsync(collection, CacheProduct.QueryOperation, request.ToBody(), cancellationToken);
+
+    /// <summary>The query answer (count, then per item key 0, value length and value).</summary>
+    internal Task<byte[]> QueryRawAsync(string collection, CacheQuery query, CancellationToken cancellationToken) =>
+        RequestAsync(collection, CacheProduct.QueryOperation, query.ToBody(), cancellationToken);
+
+    /// <summary>The get answer (per key, value length or -1, and value).</summary>
+    internal Task<byte[]> GetRawAsync(string collection, ReadOnlySpan<long> keys, CancellationToken cancellationToken)
+    {
+        var body = new byte[keys.Length * 8];
+        for (var i = 0; i < keys.Length; i++)
+        {
+            BinaryPrimitives.WriteInt64LittleEndian(body.AsSpan(i * 8), keys[i]);
+        }
+
+        return RequestAsync(collection, CacheProduct.GetOperation, body, cancellationToken);
+    }
+
+    /// <summary>Reads a page's end at <paramref name="at"/>: whether more may follow, and the cursor to ask from.</summary>
+    internal static bool ReadPageEnd(byte[] answer, int at, out CacheCursor next)
+    {
+        next = new CacheCursor(BinaryPrimitives.ReadInt64LittleEndian(answer.AsSpan(at + 1)), BinaryPrimitives.ReadInt64LittleEndian(answer.AsSpan(at + 9)));
+        return answer[at] == 1;
     }
 
     private static DataItem ToDataItem(CacheItem item)

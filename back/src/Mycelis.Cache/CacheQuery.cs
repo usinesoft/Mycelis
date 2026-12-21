@@ -116,7 +116,13 @@ public sealed record CacheQuery(IReadOnlyList<KeyRange> Conditions, int Limit = 
     public override string ToString() => string.Join(' ', Conditions) + (Limit > 0 ? $" limit {Limit}" : "");
 
     /// <summary>Reads the text form (see <see cref="CacheQuery"/>); throws <see cref="FormatException"/>.</summary>
-    public static CacheQuery Parse(string text, int limit = 0)
+    public static CacheQuery Parse(string text, int limit = 0) => Parse(text, limit, null);
+
+    /// <summary>
+    /// Reads the text form, where a key is its index or a name that <paramref name="keyIndexOf"/> resolves (null if
+    /// unknown): <c>customer=5 day=[20000..)</c>. Throws <see cref="FormatException"/>.
+    /// </summary>
+    public static CacheQuery Parse(string text, int limit, Func<string, int?>? keyIndexOf)
     {
         ArgumentNullException.ThrowIfNull(text);
         var conditions = new List<KeyRange>();
@@ -129,7 +135,7 @@ public sealed record CacheQuery(IReadOnlyList<KeyRange> Conditions, int Limit = 
                 break;
             }
 
-            conditions.Add(ParseCondition(text, ref at));
+            conditions.Add(ParseCondition(text, ref at, keyIndexOf));
         }
 
         return new CacheQuery(conditions, limit);
@@ -206,13 +212,24 @@ public sealed record CacheQuery(IReadOnlyList<KeyRange> Conditions, int Limit = 
         return true;
     }
 
-    private static KeyRange ParseCondition(string text, ref int at)
+    private static KeyRange ParseCondition(string text, ref int at, Func<string, int?>? keyIndexOf)
     {
         var start = at;
-        var keyIndex = (int)ParseNumber(text, ref at, "a key index");
-        if (keyIndex is < 0 or > byte.MaxValue)
+        int keyIndex;
+        if (keyIndexOf is not null && (char.IsAsciiLetter(text[at]) || text[at] == '_'))
         {
-            throw Error(text, start, "a key index from 0 to 255");
+            while (at < text.Length && (char.IsAsciiLetterOrDigit(text[at]) || text[at] == '_'))
+            {
+                at++;
+            }
+
+            var name = text[start..at];
+            keyIndex = keyIndexOf(name) ?? throw new FormatException($"Unknown key '{name}' at position {start + 1} of the query '{text}'.");
+        }
+        else
+        {
+            var number = ParseNumber(text, ref at, keyIndexOf is null ? "a key index" : "a key name or index");
+            keyIndex = number is < 0 or > byte.MaxValue ? throw Error(text, start, "a key index from 0 to 255") : (int)number;
         }
 
         SkipSpaces(text, ref at);

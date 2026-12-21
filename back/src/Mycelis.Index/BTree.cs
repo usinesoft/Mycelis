@@ -275,6 +275,17 @@ public sealed class BTree
         return visitor.Found;
     }
 
+    /// <summary>
+    /// Visits the entries whose key is in [<paramref name="from"/>, <paramref name="to"/>], by key then doc, until
+    /// <paramref name="visit"/> returns false.
+    /// </summary>
+    public void Walk(long from, long to, Func<long, int, bool> visit)
+    {
+        ArgumentNullException.ThrowIfNull(visit);
+        var visitor = new DelegateVisitor { Visit = visit };
+        Walk(Root, from, int.MinValue, to, int.MaxValue, ref visitor);
+    }
+
     /// <summary>How many entries have a key in [<paramref name="from"/>, <paramref name="to"/>], counting no further than <paramref name="cap"/>.</summary>
     public long CountRange(long from, long to, long cap)
     {
@@ -391,6 +402,13 @@ public sealed class BTree
             Doc = doc;
             return false;
         }
+    }
+
+    private struct DelegateVisitor : IEntryVisitor
+    {
+        public Func<long, int, bool> Visit;
+
+        readonly bool IEntryVisitor.Visit(long key, int doc) => Visit(key, doc);
     }
 
     private struct CountVisitor : IEntryVisitor
