@@ -234,12 +234,26 @@ public class MeshPersistenceTests(bool log)
 
         MeshNode[] live = [mesh[0], mesh[1]];
         var lowest = int.MaxValue;
-        await TestMesh.WaitUntilAsync(() =>
+        try
         {
-            lowest = Math.Min(lowest, collections.SelectMany(c => live.Select(n => n.GetItems(c)?.Count ?? 0)).Min());
-            return mesh[0].Metadata.CollectionsOf(returning).Count == 1
-                && collections.All(c => mesh.Nodes.All(n => n.GetDataVersion(c) == mesh[0].GetDataVersion(c) && n.GetItems(c)?.Count == 15_000));
-        }, cancellationToken);
+            await TestMesh.WaitUntilAsync(() =>
+            {
+                lowest = Math.Min(lowest, collections.SelectMany(c => live.Select(n => n.GetItems(c)?.Count ?? 0)).Min());
+                return mesh[0].Metadata.CollectionsOf(returning).Count == 1
+                    && collections.All(c => mesh.Nodes.All(n => n.GetDataVersion(c) == mesh[0].GetDataVersion(c) && n.GetItems(c)?.Count == 15_000));
+            }, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            // What the mesh was stuck in.
+            await TestContext.Out.WriteLineAsync($"lowest {lowest}; roles {string.Join(", ", mesh.Nodes.Select(n => $"{n.Self} {n.Role}"))}");
+            foreach (var line in collections.SelectMany(c => mesh.Nodes.Select(n => n.DescribeData(c))))
+            {
+                await TestContext.Out.WriteLineAsync(line);
+            }
+
+            throw;
+        }
 
         var moved = mesh[0].Metadata.CollectionsOf(returning).Single();
         var put = await mesh[2].PutAsync(moved, Item("new", "after the move"), cancellationToken);

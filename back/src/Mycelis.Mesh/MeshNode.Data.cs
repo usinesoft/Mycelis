@@ -88,6 +88,12 @@ public sealed partial class MeshNode
     public long? GetDataVersion(string collection) =>
         stores.TryGetValue(collection, out var state) ? Read(state, s => s.Version) : null;
 
+    /// <summary>This node's copy of <paramref name="collection"/> in one line (version, items, lineage, ready), for tests.</summary>
+    internal string DescribeData(string collection) =>
+        !stores.TryGetValue(collection, out var state) ? $"{Self} {collection}: no store"
+        : Read(state, s => $"{Self} {collection}: v{s.Version} base {s.BaseVersion}, {s.Count} items, lineage [{string.Join(", ", state.Lineage.Select(l => $"{l.Master}@{l.Start}"))}], " +
+            $"{(state.Ready ? "ready" : "not ready")}, syncing {state.Syncing}, master {Metadata.MasterOf(collection)}, metadata v{Metadata.Version}");
+
     /// <summary>
     /// The store of <paramref name="collection"/> on this node, or null, for a product that brings its own store
     /// (<c>storeFactory</c>) and reads it directly. The node calls the store under its own lock: a product may only use
@@ -2007,6 +2013,15 @@ public sealed partial class MeshNode
             logger.LogInformation("Now master of {Collection} at v{Version}", collection, version);
 
             // Replicas that are behind, or whose data came from another master, catch up now rather than at the next change.
+            // To the peers active now, not those asked above: a peer that became active meanwhile found this node not
+            // Ready (OnPeerActivated sent it no notice) and may have been answered NotReady; it waits for this notice.
+            // Ready is set before this read and a peer is active before OnPeerActivated reads Ready, so every peer gets
+            // one of the two notices.
+            lock (sync)
+            {
+                peers = [.. connections.Values.Where(c => health.IsActive(c.Remote))];
+            }
+
             var notice = DataMessages.SerializeNotice(collection, version);
             await Task.WhenAll(peers.Select(peer => SendQuietlyAsync(peer, MessageKind.DataVersionNotice, notice))).ConfigureAwait(false);
         }
