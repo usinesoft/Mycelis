@@ -171,6 +171,8 @@
                   <span class="version">v{{ node.metadataVersion }}</span>
                   @if (node.metadataVersion < latestVersion()) {
                     <span class="badge behind">behind</span>
+                  } @else if (nodeSyncing(node)) {
+                    <span class="badge behind" title="metadata up to date; some data still catching up">syncing</span>
                   } @else {
                     <span class="badge synced">up to date</span>
                   }
@@ -191,11 +193,12 @@
                     <li
                       class="mono"
                       [class.mastered]="collection.master === node.address"
-                      [attr.title]="'master: ' + (collection.master ?? 'none') + (collection.settings ? '\nsettings: ' + collection.settings : '')"
+                      [class.syncing]="isSyncing(collection)"
+                      [attr.title]="collectionTitle(collection)"
                     >
                       {{ collection.name }}
                       @if (collection.dataVersion !== null) {
-                        <span class="data" [attr.title]="'data v' + collection.dataVersion + ', ' + collection.itemCount + ' items'">
+                        <span class="data">
                           v{{ collection.dataVersion }} · {{ collection.itemCount }}
                         </span>
                       }

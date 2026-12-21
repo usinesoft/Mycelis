@@ -139,9 +139,35 @@ describe('App', () => {
     // The data version and item count of each node's copy.
     expect(cards[0].querySelector('.chips li .data')?.textContent).toContain('v7 · 2');
     expect(cards[0].querySelectorAll('.chips li .data').length).toBe(1);
-    // The settings in the chip's tooltip.
-    expect(cards[0].querySelector('.chips li')?.getAttribute('title')).toBe('master: 127.0.0.1:6100\nsettings: {"keys":["id","customer"]}');
+    // The tooltip: master, data, and the keys named in the settings.
+    expect(cards[0].querySelector('.chips li')?.getAttribute('title')).toBe('master: 127.0.0.1:6100\ndata v7, 2 items\nkeys: id, customer');
     expect(cards[0].querySelectorAll('.chips li')[1].getAttribute('title')).toBe('master: 127.0.0.1:6101');
+    fixture.destroy();
+  });
+
+  it('marks a node whose copies are still catching up as syncing', async () => {
+    const fixture = TestBed.createComponent(App);
+    const http = TestBed.inject(HttpTestingController);
+    const invoices = { name: 'invoices', master: '127.0.0.1:6100', dataVersion: 7, itemCount: 1000, settings: '{"keys":4}' };
+    const nodes = [
+      { ...sample.nodes[0], metadataVersion: 3, collections: [invoices] },
+      { ...sample.nodes[1], metadataVersion: 3, collections: [{ ...invoices, dataVersion: 0, itemCount: 0 }] },
+      { ...sample.nodes[2], metadataVersion: 3, collections: [invoices] },
+    ];
+
+    await new Promise((resolve) => setTimeout(resolve));
+    http.expectOne('/api/mesh').flush({ ...sample, metadataVersion: 3, collections: [invoices], nodes });
+    await fixture.whenStable();
+
+    const cards = (fixture.nativeElement as HTMLElement).querySelectorAll('.node-card');
+    expect(cards[0].querySelector('.badge.synced')?.textContent).toContain('up to date');
+    expect(cards[1].querySelector('.badge.behind')?.textContent).toContain('syncing');
+    expect(cards[1].querySelector('.badge.synced')).toBeNull();
+    expect(cards[1].querySelector('.chips li.syncing')).toBeTruthy();
+    expect(cards[2].querySelector('.chips li.syncing')).toBeNull();
+    expect(cards[1].querySelector('.chips li')?.getAttribute('title')).toBe(
+      'master: 127.0.0.1:6100\ndata v0, 0 items\nsyncing: the master is at v7\n4 keys, unnamed',
+    );
     fixture.destroy();
   });
 

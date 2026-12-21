@@ -4,7 +4,7 @@ import { HttpClient } from '@angular/common/http';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { catchError, of, switchMap, timer } from 'rxjs';
 import { Logo } from './logo';
-import { MeshStatus, NodeStatus } from './mesh-status';
+import { Collection, MeshStatus, NodeStatus } from './mesh-status';
 
 export const REFRESH_INTERVAL_MS = 2000;
 
@@ -145,6 +145,60 @@ export class App {
     return !node.isSelf && node.outboundOnly && s.nodes.some((n) => n.isSelf && n.outboundOnly);
   }
 
+  /**
+   * The data version of each collection on its master (from the master's own card), or else the highest any node
+   * reports: a copy below it is still catching up.
+   */
+  protected readonly latestData = computed(() => {
+    const latest = new Map<string, number>();
+    const fromMaster = new Set<string>();
+    for (const node of this.status()?.nodes ?? []) {
+      for (const c of node.collections ?? []) {
+        if (c.dataVersion === null || fromMaster.has(c.name)) {
+          continue;
+        }
+
+        if (c.master === node.address) {
+          latest.set(c.name, c.dataVersion);
+          fromMaster.add(c.name);
+        } else {
+          latest.set(c.name, Math.max(latest.get(c.name) ?? 0, c.dataVersion));
+        }
+      }
+    }
+
+    return latest;
+  });
+
+  /** Whether this node's copy of the collection is behind its master's (or has no store yet). */
+  protected isSyncing(collection: Collection): boolean {
+    const latest = this.latestData().get(collection.name);
+    return latest !== undefined && (collection.dataVersion === null || collection.dataVersion < latest);
+  }
+
+  /** Whether any of the node's copies is still catching up. */
+  protected nodeSyncing(node: NodeStatus): boolean {
+    return node.collections?.some((c) => this.isSyncing(c)) ?? false;
+  }
+
+  /** The chip's tooltip: master, data, and the settings, keys named when the settings name them. */
+  protected collectionTitle(collection: Collection): string {
+    const lines = [`master: ${collection.master ?? 'none'}`];
+    if (collection.dataVersion !== null) {
+      lines.push(`data v${collection.dataVersion}, ${collection.itemCount} items`);
+    }
+
+    if (this.isSyncing(collection)) {
+      lines.push(`syncing: the master is at v${this.latestData().get(collection.name)}`);
+    }
+
+    if (collection.settings) {
+      lines.push(describeSettings(collection.settings));
+    }
+
+    return lines.join('\n');
+  }
+
   /** How many collections the node is master of, according to its own metadata. */
   protected masterCount(node: NodeStatus): number {
     return node.collections?.filter((c) => c.master === node.address).length ?? 0;
@@ -153,4 +207,22 @@ export class App {
   protected peers(nodes: NodeStatus[]): number {
     return nodes.length - 1;
   }
+}
+
+/** Settings as text: a cache's keys by name ({"keys":["id","customer"]}) or count ({"keys":4}), anything else as is. */
+export function describeSettings(settings: string): string {
+  try {
+    const keys = (JSON.parse(settings) as { keys?: unknown }).keys;
+    if (Array.isArray(keys) && keys.every((k) => typeof k === 'string')) {
+      return `keys: ${keys.join(', ')}`;
+    }
+
+    if (typeof keys === 'number') {
+      return `${keys} keys, unnamed`;
+    }
+  } catch {
+    // Not JSON: shown as is.
+  }
+
+  return `settings: ${settings}`;
 }
