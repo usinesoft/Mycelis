@@ -3,6 +3,8 @@
   <!-- Experiment: in-memory copy-on-write B+tree indexes for a memory-mapped cache (see Mycelis.Index.Benchmark). -->
   <PropertyGroup>
     <IsAotCompatible>true</IsAotCompatible>
+    <IsPackable>true</IsPackable>
+    <Description>Mycelis index: copy-on-write B+tree indexes with lock-free snapshot reads and node reuse (used by Mycelis.Cache).</Description>
   </PropertyGroup>
 
   <ItemGroup>

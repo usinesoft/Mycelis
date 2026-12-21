@@ -120,13 +120,13 @@ jobs:
           done
           ls -l ../dist
 
-      # The libraries for applications (Mycelis.Mesh, Mycelis.Config, Mycelis.Extensions.Configuration): once is enough.
+      # The libraries for applications (Mycelis.Mesh, Mycelis.Index, Mycelis.Cache, Mycelis.Config, Mycelis.Extensions.Configuration): once is enough.
       - name: Pack NuGet packages
         if: runner.os == 'Linux'
         working-directory: back
         run: |
-          for project in src/Mycelis.Mesh/Mycelis.Mesh.csproj src/Mycelis.Config/Mycelis.Config.csproj \
-                         src/Mycelis.Extensions.Configuration/Mycelis.Extensions.Configuration.csproj; do
+          for project in src/Mycelis.Mesh/Mycelis.Mesh.csproj src/Mycelis.Index/Mycelis.Index.csproj src/Mycelis.Cache/Mycelis.Cache.csproj \
+                         src/Mycelis.Config/Mycelis.Config.csproj src/Mycelis.Extensions.Configuration/Mycelis.Extensions.Configuration.csproj; do
             dotnet pack "$project" -c Release -p:Version=${{ steps.version.outputs.version }} -o "$GITHUB_WORKSPACE/dist"
           done
           ls -l "$GITHUB_WORKSPACE/dist"

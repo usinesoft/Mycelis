@@ -3,6 +3,8 @@
   <!-- Experiment: the cache product on the mesh (long keys + opaque values, B+tree indexes). Server hooks, store and client. -->
   <PropertyGroup>
     <IsAotCompatible>true</IsAotCompatible>
+    <IsPackable>true</IsPackable>
+    <Description>Mycelis cache: items with long keys (key 0 unique, the others indexed) and opaque values in memory-mapped files, on the mesh; product hooks, store and clients (typed collections, range queries, streamed reads and feeds).</Description>
     <!-- Values are read through pointers into memory-mapped files (MappedValueLog). -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
