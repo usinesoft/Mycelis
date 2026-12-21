@@ -69,10 +69,13 @@ public readonly record struct KeyRange(int KeyIndex, long From, long To)
     public KeyRange Intersect(KeyRange other) => new(KeyIndex, Math.Max(From, other.From), Math.Min(To, other.To));
 
     /// <summary>In the query syntax: <c>1=5</c>, <c>1=[5..9]</c>, <c>1=[5..)</c>, <c>1=(..9]</c>, <c>1=(..)</c>.</summary>
-    public override string ToString() =>
-        IsEmpty ? $"{KeyIndex}=(0..0)"
-        : From == To ? $"{KeyIndex}={From}"
-        : $"{KeyIndex}={(From == long.MinValue ? "(" : "[" + From.ToString(CultureInfo.InvariantCulture))}..{(To == long.MaxValue ? ")" : To.ToString(CultureInfo.InvariantCulture) + "]")}";
+    public override string ToString() => ToString(KeyIndex.ToString(CultureInfo.InvariantCulture));
+
+    /// <summary>In the query syntax, with <paramref name="key"/> for the key: <c>day=[5..9]</c>.</summary>
+    public string ToString(string key) =>
+        IsEmpty ? $"{key}=(0..0)"
+        : From == To ? $"{key}={From}"
+        : $"{key}={(From == long.MinValue ? "(" : "[" + From.ToString(CultureInfo.InvariantCulture))}..{(To == long.MaxValue ? ")" : To.ToString(CultureInfo.InvariantCulture) + "]")}";
 }
 
 /// <summary>
@@ -113,7 +116,12 @@ public sealed record CacheQuery(IReadOnlyList<KeyRange> Conditions, int Limit = 
     /// <summary>This query with at most <paramref name="limit"/> items (0 = all).</summary>
     public CacheQuery Take(int limit) => this with { Limit = limit };
 
-    public override string ToString() => string.Join(' ', Conditions) + (Limit > 0 ? $" limit {Limit}" : "");
+    public override string ToString() => ToString(null);
+
+    /// <summary>In the query syntax, keys named by <paramref name="keyNames"/> (by index) where it has them; "(all)" without conditions.</summary>
+    public string ToString(IReadOnlyList<string>? keyNames) =>
+        (Conditions.Count == 0 ? "(all)" : string.Join(' ', Conditions.Select(c => keyNames is not null && c.KeyIndex < keyNames.Count ? c.ToString(keyNames[c.KeyIndex]) : c.ToString())))
+        + (Limit > 0 ? $" limit {Limit}" : "");
 
     /// <summary>Reads the text form (see <see cref="CacheQuery"/>); throws <see cref="FormatException"/>.</summary>
     public static CacheQuery Parse(string text, int limit = 0) => Parse(text, limit, null);

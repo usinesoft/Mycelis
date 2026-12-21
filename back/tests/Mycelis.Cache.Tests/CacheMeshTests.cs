@@ -464,6 +464,94 @@ public class CacheMeshTests
             Enumerable.Range(start, count).Select(i => new Order(i, i % 13, 20_000 + (i * 7 % 3650), $"order {i}"));
     }
 
+    [Test, CancelAfter(60_000)]
+    public async Task The_cli_mocks_customers_and_invoices_shows_and_benchmarks_queries(CancellationToken cancellationToken)
+    {
+        var inventory = new StaticNodeInventory([.. FreePorts(3).Select(p => new NodeAddress(IPAddress.Loopback, p))]);
+        var product = new CacheProduct();
+        MeshNode[] nodes = [.. inventory.Nodes.Select(a => new MeshNode(a, inventory, Options, storeFactory: product.CreateStore, product: product))];
+        try
+        {
+            foreach (var node in nodes)
+            {
+                node.Start();
+            }
+
+            while (!(nodes[0].Role == NodeRole.Controller && nodes.Skip(1).All(n => n.Role == NodeRole.Slave)))
+            {
+                await Task.Delay(20, cancellationToken);
+            }
+
+            await using var mesh = new MeshClient(inventory.Nodes, new MeshClientOptions { HealthCheckInterval = TimeSpan.Zero });
+            var output = new StringWriter();
+            var shell = new Mycelis.Shell.CommandShell(mesh, new StringReader(""), output, interactive: false);
+            Mycelis.Cache.Cli.CacheCommands.Register(shell);
+
+            async Task<string> Run(string line)
+            {
+                output.GetStringBuilder().Clear();
+                Assert.That(await shell.ExecuteAsync(line, cancellationToken), Is.True, line);
+                return output.ToString();
+            }
+
+            var customers = await Run("mock customers 200");
+            var invoices = await Run("mock invoices 1000 --customers=200");
+            var upserted = await Run("mock invoice 10 put --start=1001 --customers=200");
+            var one = await Run("show invoices id=1005");
+            var three = await Run("show customers id=[1..3]");
+            var limited = await Run("show invoices date>=20220101 --limit=4");
+            var benchmark = await Run("query invoices customer=1 date=[20250101..) --seconds=1 --concurrency=2");
+            var streamed = await Run("query customers --stream --seconds=1 --concurrency=1");
+            var unknownKey = await Run("show invoices nope=1");
+            var unknownType = await Run("show orders");
+
+            var expected = new Mycelis.Cache.Cli.MockData().Invoice(1005, 200);
+            var shown = System.Text.Json.JsonDocument.Parse(one[..(one.LastIndexOf(']') + 1)]).RootElement;
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(customers, Does.StartWith("Fed 200 customers (ids 1-200)"));
+                Assert.That(invoices, Does.StartWith("Fed 1,000 invoices (ids 1-1,000)"));
+                Assert.That(upserted, Does.StartWith("Put 10 invoices (ids 1,001-1,010)"));
+                Assert.That(shown.GetArrayLength(), Is.EqualTo(1));
+                Assert.That(shown[0].GetProperty("number").GetString(), Is.EqualTo(expected.Number));
+                Assert.That(shown[0].GetProperty("customerId").GetInt64(), Is.EqualTo(expected.CustomerId));
+                Assert.That(shown[0].GetProperty("total").GetDecimal(), Is.EqualTo(expected.Total));
+                Assert.That(one, Does.EndWith("1 item." + Environment.NewLine));
+                Assert.That(three, Does.Contain("\"id\": 1,").And.Contain("\"id\": 3,").And.EndsWith("3 items." + Environment.NewLine));
+                Assert.That(limited, Does.EndWith("4 shown, more match (--limit=N or --all)." + Environment.NewLine));
+                Assert.That(benchmark, Does.StartWith("customer=1 date=[20250101..): "));
+                Assert.That(benchmark, Does.Contain("queries/s").And.Contain("errors 0."));
+                Assert.That(streamed, Does.StartWith("(all): 200 items").And.Contain("streamed"));
+                Assert.That(unknownKey, Does.StartWith("error: Unknown key 'nope'"));
+                Assert.That(unknownType, Does.StartWith("error: Unknown type 'orders'"));
+            }
+        }
+        finally
+        {
+            foreach (var node in nodes)
+            {
+                await node.DisposeAsync();
+            }
+        }
+    }
+
+    [Test]
+    public void Mock_data_is_the_same_for_the_same_seed()
+    {
+        var first = new Mycelis.Cache.Cli.MockData(7);
+        var second = new Mycelis.Cache.Cli.MockData(7);
+        var other = new Mycelis.Cache.Cli.MockData(8);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(second.Customer(12), Is.EqualTo(first.Customer(12)));
+            Assert.That(second.Invoice(12, 100).Number, Is.EqualTo(first.Invoice(12, 100).Number));
+            Assert.That(second.Invoice(12, 100).Lines, Is.EqualTo(first.Invoice(12, 100).Lines));
+            Assert.That(other.Customer(12), Is.Not.EqualTo(first.Customer(12)));
+            Assert.That(Enumerable.Range(1, 500).Select(i => first.Invoice(i, 100).CustomerId), Is.All.InRange(1L, 100L));
+        }
+    }
+
     private static int[] FreePorts(int count)
     {
         TcpListener[] listeners = [.. Enumerable.Range(0, count).Select(_ => new TcpListener(IPAddress.Loopback, 0))];

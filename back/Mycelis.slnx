@@ -11,6 +11,7 @@
     <Project Path="src/Mycelis.Extensions.Configuration/Mycelis.Extensions.Configuration.csproj" />
     <Project Path="src/Mycelis.Index/Mycelis.Index.csproj" />
     <Project Path="src/Mycelis.Cache/Mycelis.Cache.csproj" />
+    <Project Path="src/Mycelis.Cache.Cli/Mycelis.Cache.Cli.csproj" />
     <Project Path="src/Mycelis.Cache.Server/Mycelis.Cache.Server.csproj" />
   </Folder>
   <Folder Name="/benchmarks/">

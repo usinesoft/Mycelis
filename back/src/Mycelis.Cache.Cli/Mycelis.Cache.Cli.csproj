@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- mycelis-cache: the console client with the cache's commands, and two test types (customers, invoices) to mock. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>mycelis-cache</AssemblyName>
+    <RootNamespace>Mycelis.Cache.Cli</RootNamespace>
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- Same SDK-bundled ILCompiler advisory as Mycelis.csproj: remove once the .NET SDK is updated. -->
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1903</WarningsNotAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Mycelis.Cache\Mycelis.Cache.csproj" />
+    <ProjectReference Include="..\Mycelis.Shell\Mycelis.Shell.csproj" />
+  </ItemGroup>
+
+</Project>

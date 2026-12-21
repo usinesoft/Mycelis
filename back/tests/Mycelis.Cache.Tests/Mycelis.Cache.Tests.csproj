@@ -23,6 +23,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Mycelis.Cache\Mycelis.Cache.csproj" />
+    <ProjectReference Include="..\..\src\Mycelis.Cache.Cli\Mycelis.Cache.Cli.csproj" />
   </ItemGroup>
 
 </Project>
