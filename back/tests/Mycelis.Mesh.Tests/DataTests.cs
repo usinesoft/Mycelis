@@ -878,6 +878,30 @@ public class MeshDataReplicationTests
     }
 
     [Test]
+    public async Task A_replica_that_lost_a_change_catches_up_from_the_masters_heartbeats(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartWithCollectionAsync(3, "orders", cancellationToken);
+        var master = mesh.Nodes.Single(n => n.Self == mesh[0].Metadata.MasterOf("orders"));
+        var replica = mesh.Nodes.Last(n => n != master);
+        await master.PutAsync("orders", Item("a", "1"), cancellationToken);
+        await WaitForDataAsync(mesh, "orders", 1, cancellationToken);
+
+        // The change never reaches the replica, and nothing follows it: no further change, no notice.
+        replica.DropReplicatedChanges = true;
+        var put = await master.PutAsync("orders", Item("b", "1"), cancellationToken);
+        replica.DropReplicatedChanges = false;
+        var clock = Stopwatch.StartNew();
+        await WaitForDataAsync(mesh, "orders", 2, cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(put.Status, Is.EqualTo(DataChangeStatus.Done), "the other replica has it");
+            Assert.That(replica.GetItem("orders", "b"), Is.EqualTo(Item("b", "1")));
+            Assert.That(clock.Elapsed, Is.LessThan(TestMesh.Options.HeartbeatInterval * 20), "within a few heartbeats");
+        }
+    }
+
+    [Test]
     public async Task A_replica_behind_a_feed_gets_a_full_copy_then_only_changes(CancellationToken cancellationToken)
     {
         await using var mesh = await StartWithCollectionAsync(3, "orders", cancellationToken);

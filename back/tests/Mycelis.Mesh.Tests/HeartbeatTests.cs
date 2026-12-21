@@ -58,6 +58,25 @@ public class HeartbeatMessageTests
     }
 
     [Test]
+    public void Heartbeat_carries_the_collections_its_sender_masters()
+    {
+        var heartbeat = new HeartbeatMessage(NodeAddress.Parse("10.0.0.1:258"), 1, NodeRole.Controller, Collections: [new CollectionMark(2, 0x0102, 3)]);
+        var bytes = heartbeat.Serialize();
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(bytes[^22..], Is.EqualTo(new byte[] { 1, 0, 2, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0 }),
+                "count (uint16), index (uint32), version and segment start (int64)");
+            Assert.That(bytes[..^22], Is.EqualTo(new HeartbeatMessage(NodeAddress.Parse("10.0.0.1:258"), 1, NodeRole.Controller).Serialize()), "after the location");
+            Assert.That(HeartbeatMessage.TryParse(bytes, out var parsed) ? parsed : null, Is.EqualTo(heartbeat));
+            Assert.That(HeartbeatMessage.TryParse(bytes.AsSpan(..^1), out _), Is.False, "cut short");
+            Assert.That(HeartbeatMessage.TryParse([.. bytes[..^22], 0, 0], out _), Is.False, "an empty block is not written");
+            Assert.That(() => new HeartbeatMessage(NodeAddress.Parse("10.0.0.1:258"), 1, NodeRole.Controller,
+                Collections: [.. Enumerable.Range(0, HeartbeatMessage.MaxCollections + 1).Select(i => new CollectionMark((uint)i, 1, 1))]).Serialize(), Throws.ArgumentException);
+        }
+    }
+
+    [Test]
     public void Heartbeat_with_trailing_bytes_is_rejected()
     {
         var bytes = new HeartbeatMessage(NodeAddress.Parse("10.0.0.1:6100"), 1, NodeRole.Slave).Serialize();

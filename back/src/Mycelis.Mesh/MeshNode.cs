@@ -1347,7 +1347,9 @@ public sealed partial class MeshNode : IAsyncDisposable
 
         connection.Counters.OnHeartbeatReceived();
         RequestMetadataIfNewer(connection, heartbeat.MetadataVersion);
-        if (health.OnHeartbeat(connection.Remote, heartbeat.MetadataVersion, heartbeat.Role, heartbeat.Leader, heartbeat.Location))
+        var activated = health.OnHeartbeat(connection.Remote, heartbeat.MetadataVersion, heartbeat.Role, heartbeat.Leader, heartbeat.Location);
+        CheckCollectionMarks(connection, heartbeat);
+        if (activated)
         {
             logger.LogInformation("Node {Remote} is active (metadata version {Version})", connection.Remote, heartbeat.MetadataVersion);
             Raise(NodeStateChanged, new NodeStateChangedEventArgs(connection.Remote, NodeState.Active));
@@ -1456,6 +1458,7 @@ public sealed partial class MeshNode : IAsyncDisposable
                     RetryTakeOvers();
                 }
 
+                Interlocked.Increment(ref heartbeatRound);
                 ExpireSyncSessions();
                 ExpireFeeds();
                 PurgeOldMarkers();
@@ -1564,7 +1567,8 @@ public sealed partial class MeshNode : IAsyncDisposable
 
         try
         {
-            var heartbeat = new HeartbeatMessage(Self, Metadata.Version, Role, Volatile.Read(ref leader), Location).Serialize();
+            var metadata = Metadata;
+            var heartbeat = new HeartbeatMessage(Self, metadata.Version, Role, Volatile.Read(ref leader), Location, CollectionMarks(metadata)).Serialize();
             await connection.SendAsync(MessageKind.Heartbeat, heartbeat, lifetime.Token).ConfigureAwait(false);
             connection.Counters.OnHeartbeatSent();
         }

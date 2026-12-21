@@ -34,11 +34,17 @@ public sealed partial class MeshNode
     // Entries received in sync answers (changes or full copies), for tests.
     private long entriesSynced;
 
+    // Heartbeat cycles run: which slice of its collections a node that masters more than a heartbeat carries sends.
+    private int heartbeatRound;
+
     // The metadata the stores were last reconciled with (under storesSync).
     private MeshMetadata reconciled = MeshMetadata.Initial;
 
     private sealed class CollectionState(string name, CollectionStore store, LineageSegment[] lineage)
     {
+        /// <summary>The master's state in its last heartbeat that named this collection (replicas only), or null.</summary>
+        public volatile SeenMark? LastMark;
+
         /// <summary>The collection's current name (a rename moves the state), under <see cref="Sync"/>.</summary>
         public string Name { get; set; } = name;
 
@@ -871,6 +877,11 @@ public sealed partial class MeshNode
     /// </summary>
     private void OnDataReplicate(PeerConnection connection, ReadOnlySpan<byte> body)
     {
+        if (DropReplicatedChanges)
+        {
+            return;
+        }
+
         if (!DataMessages.TryParseReplicate(body, out var id, out var collection, out var version, out var lineage, out var change))
         {
             logger.LogWarning("Ignored invalid data change from {Remote}", connection.Remote);
@@ -1768,6 +1779,88 @@ public sealed partial class MeshNode
             if (stores.TryGetValue(collection, out var state) && state.Ready)
             {
                 _ = SendQuietlyAsync(connection, MessageKind.DataVersionNotice, DataMessages.SerializeNotice(collection, Read(state, s => s.Version)));
+            }
+        }
+    }
+
+    /// <summary>Tests only: ignore the changes masters replicate to this node (no ack), as if they were lost.</summary>
+    internal bool DropReplicatedChanges { get; set; }
+
+    /// <summary>A master's version and lineage segment of a collection, as its heartbeat gave them.</summary>
+    private sealed record SeenMark(NodeAddress Master, long Version, long SegmentStart);
+
+    /// <summary>
+    /// The collections this node is master of and Ready for, for its heartbeats (indexes in <paramref name="metadata"/>):
+    /// all of them, or a rotating slice of <see cref="HeartbeatMessage.MaxCollections"/> when there are more. Null if none.
+    /// </summary>
+    private List<CollectionMark>? CollectionMarks(MeshMetadata metadata)
+    {
+        List<CollectionMark>? marks = null;
+        for (var i = 0; i < metadata.Collections.Count; i++)
+        {
+            var name = metadata.Collections[i];
+            if (metadata.MasterOf(name) == Self && stores.TryGetValue(name, out var state) && state.Ready)
+            {
+                var (version, lineage) = ReadVersionAndLineage(state);
+                if (lineage.Length > 0 && lineage[^1].Master == Self)
+                {
+                    (marks ??= []).Add(new CollectionMark((uint)i, version, lineage[^1].Start));
+                }
+            }
+        }
+
+        if (marks is { Count: > HeartbeatMessage.MaxCollections })
+        {
+            var start = (int)((uint)Volatile.Read(ref heartbeatRound) * HeartbeatMessage.MaxCollections % (uint)marks.Count);
+            marks = [.. marks.Skip(start).Concat(marks).Take(HeartbeatMessage.MaxCollections)];
+        }
+
+        return marks;
+    }
+
+    /// <summary>
+    /// The safety net under change replication and version notices: a replica that is still behind what its master's
+    /// previous heartbeat announced (a full interval ago, so not a change in flight), or whose data does not end in that
+    /// master's segment, catches up. Marks count only when both nodes have the same metadata version.
+    /// </summary>
+    private void CheckCollectionMarks(PeerConnection connection, HeartbeatMessage heartbeat)
+    {
+        var metadata = Metadata;
+        if (heartbeat.Collections is not { Count: > 0 } marks || heartbeat.MetadataVersion != metadata.Version)
+        {
+            return;
+        }
+
+        foreach (var mark in marks)
+        {
+            if (mark.Index >= metadata.Collections.Count)
+            {
+                continue;
+            }
+
+            var collection = metadata.Collections[(int)mark.Index];
+            if (metadata.MasterOf(collection) != connection.Remote || !stores.TryGetValue(collection, out var state))
+            {
+                continue;
+            }
+
+            var previous = state.LastMark;
+            state.LastMark = new SeenMark(connection.Remote, mark.Version, mark.SegmentStart);
+            if (previous is null || previous.Master != connection.Remote || Volatile.Read(ref state.Syncing) == 1)
+            {
+                continue;
+            }
+
+            // Behind the version announced an interval ago, or not on the master's segment while it has not changed
+            // since then (a new segment, from a take-over, comes with a notice that may still be in flight).
+            var (local, lineage) = ReadVersionAndLineage(state);
+            if (local < previous.Version || lineage.Length == 0 || lineage[^1].Master != connection.Remote
+                || (lineage[^1].Start != mark.SegmentStart && previous.SegmentStart == mark.SegmentStart))
+            {
+                logger.LogInformation(
+                    "{Collection}: v{Local} behind its master {Master}'s heartbeat (v{Version}, segment from v{Start}); catching up",
+                    collection, local, connection.Remote, previous.Version, previous.SegmentStart);
+                _ = SyncAsync(state, collection, connection);
             }
         }
     }
