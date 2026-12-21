@@ -36,6 +36,20 @@ public class ProviderTests
         directory = Directory.CreateTempSubdirectory("mycelis-provider-").FullName;
     }
 
+    /// <summary>
+    /// Sets a value and waits until every node holds it: app's master reads common from its own copy, which may not
+    /// have the change yet when the set returns (one replica confirmed it).
+    /// </summary>
+    private async Task SetEverywhereAsync(string collection, string key, string value, CancellationToken cancellationToken)
+    {
+        var result = await config.SetAsync(collection, key, value, cancellationToken);
+        Assert.That(result.Status, Is.EqualTo(DataChangeStatus.Done));
+        while (cluster.Nodes.Any(n => n.GetDataVersion(collection) < result.Version))
+        {
+            await Task.Delay(10, cancellationToken);
+        }
+    }
+
     [TearDown]
     public async Task StopAsync()
     {
@@ -95,11 +109,11 @@ public class ProviderTests
         using var provider = Load(StoreOptions("app"));
 
         var nothingNew = await provider.CheckAsync(cancellationToken);
-        await config.SetAsync("other", "x", "2", cancellationToken);
+        await SetEverywhereAsync("other", "x", "2", cancellationToken);
         var otherChanged = await provider.CheckAsync(cancellationToken);
-        await config.SetAsync("common", "Unused", "1", cancellationToken);
+        await SetEverywhereAsync("common", "Unused", "1", cancellationToken);
         var unusedChanged = await provider.CheckAsync(cancellationToken);
-        await config.SetAsync("common", "Database", """{ "Host": "db2", "Port": 5432 }""", cancellationToken);
+        await SetEverywhereAsync("common", "Database", """{ "Host": "db2", "Port": 5432 }""", cancellationToken);
         var usedChanged = await provider.CheckAsync(cancellationToken);
 
         using (Assert.EnterMultipleScope())
