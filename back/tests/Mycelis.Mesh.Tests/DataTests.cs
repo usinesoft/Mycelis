@@ -281,12 +281,33 @@ public class DataMessagesTests
             Assert.That(DataMessages.TryParseResult(DataMessages.SerializeResult(result), out var parsed) ? parsed : null, Is.EqualTo(result));
             Assert.That(DataMessages.TryParseResult(DataMessages.SerializeResult(result with { Master = null }), out var noMaster) ? noMaster : null,
                 Is.EqualTo(result with { Master = null }));
-            Assert.That(DataMessages.TryParseAckBody(ack.AsSpan(sizeof(uint)), out var status, out var version, out var message), Is.True);
+            Assert.That(DataMessages.TryParseAckBody(ack.AsSpan(sizeof(uint)), out var status, out var version, out var message, out _), Is.True);
             Assert.That((status, version, message), Is.EqualTo((DataChangeStatus.Done, 7L, (string?)null)));
             var rejected = new DataChangeResult(DataChangeStatus.Rejected, 3, result.Master, "not JSON");
             Assert.That(DataMessages.TryParseResult(DataMessages.SerializeResult(rejected), out var parsedRejected) ? parsedRejected : null, Is.EqualTo(rejected));
             var rejectedAck = DataMessages.SerializeAck(1, DataChangeStatus.Rejected, 3, "not JSON");
-            Assert.That(DataMessages.TryParseAckBody(rejectedAck.AsSpan(sizeof(uint)), out _, out _, out var reason) ? reason : null, Is.EqualTo("not JSON"));
+            Assert.That(DataMessages.TryParseAckBody(rejectedAck.AsSpan(sizeof(uint)), out _, out _, out var reason, out _) ? reason : null, Is.EqualTo("not JSON"));
+            var conflict = new DataChangeResult(DataChangeStatus.Conflict, 9, result.Master, Conflict: new DataConflict("clé", 4));
+            Assert.That(DataMessages.TryParseResult(DataMessages.SerializeResult(conflict), out var parsedConflict) ? parsedConflict : null, Is.EqualTo(conflict));
+            var conflictAck = DataMessages.SerializeAck(1, DataChangeStatus.Conflict, 9, conflict: new DataConflict("k", 0));
+            Assert.That(DataMessages.TryParseAckBody(conflictAck.AsSpan(sizeof(uint)), out _, out _, out _, out var parsedAckConflict) ? parsedAckConflict : null,
+                Is.EqualTo(new DataConflict("k", 0)));
+        }
+    }
+
+    [Test]
+    public void Conditional_operations_round_trip_and_a_feed_carries_none()
+    {
+        DataOperation[] operations = [DataOperation.Put(Item, 5), DataOperation.Put(Item, DataOperation.Absent), DataOperation.Delete("k", 7), DataOperation.Delete("k")];
+        var forward = DataMessages.SerializeForward(2, "orders", DataChange.Apply(operations));
+        var conditionalFeed = DataMessages.SerializeForward(2, "orders", new DataChange(DataChangeKind.Feed, [DataOperation.Put(Item, 5)]));
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(DataMessages.TryParseForward(forward, out _, out _, out var change) ? change.Operations : null, Is.EqualTo(operations));
+            Assert.That(DataMessages.TryParseForward(conditionalFeed, out _, out _, out _), Is.False);
+            Assert.That(operations.Select(o => o.Unconditional().ExpectedVersion), Is.All.Null);
+            Assert.That(() => DataOperation.Put(Item, -1), Throws.InstanceOf<ArgumentOutOfRangeException>());
         }
     }
 
@@ -875,6 +896,57 @@ public class MeshDataReplicationTests
         var emptied = await router.FeedAsync("orders", [], cancellationToken);
         await WaitForDataAsync(mesh, "orders", 4, cancellationToken);
         Assert.That((emptied.Status, mesh.Nodes.Select(n => n.DataStatus.Single().Count)), Is.EqualTo((DataChangeStatus.Done, new[] { 0, 0, 0 })));
+    }
+
+    [Test]
+    public async Task Conditional_changes_apply_only_to_items_at_their_expected_version(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartWithCollectionAsync(3, "orders", cancellationToken);
+        var master = mesh.Nodes.Single(n => n.Self == mesh[0].Metadata.MasterOf("orders"));
+        var router = mesh.Nodes.First(n => n != master);
+        await using var client = new MeshClient([router.Self], new MeshClientOptions { HealthCheckInterval = TimeSpan.Zero });
+
+        var created = await client.ApplyAsync("orders", [DataOperation.Put(Item("a", "1"), DataOperation.Absent)], cancellationToken);
+        var createdAgain = await client.ApplyAsync("orders", [DataOperation.Put(Item("a", "x"), DataOperation.Absent)], cancellationToken);
+        var read = await client.GetOneAsync("orders", "a", cancellationToken);
+        var updated = await client.ApplyAsync("orders", [DataOperation.Put(Item("a", "2"), read.Entries.Single().Version)], cancellationToken);
+        var stale = await client.ApplyAsync("orders", [DataOperation.Put(Item("a", "3"), read.Entries.Single().Version)], cancellationToken);
+
+        // All or nothing: one failed condition, nothing of the change applies (b is not created).
+        var mixed = await client.ApplyAsync("orders", [DataOperation.Put(Item("b", "1"), DataOperation.Absent), DataOperation.Delete("a", 1)], cancellationToken);
+        var deleted = await client.ApplyAsync("orders", [DataOperation.Delete("a", updated.Version)], cancellationToken);
+        var recreated = await router.ApplyAsync("orders", [DataOperation.Put(Item("a", "4"), DataOperation.Absent)], cancellationToken);
+        await WaitForDataAsync(mesh, "orders", recreated.Version, cancellationToken);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((created.Status, createdAgain.Status), Is.EqualTo((DataChangeStatus.Done, DataChangeStatus.Conflict)));
+            Assert.That(createdAgain.Conflict, Is.EqualTo(new DataConflict("a", created.Version)), "it exists, at the version that created it");
+            Assert.That(updated.Status, Is.EqualTo(DataChangeStatus.Done));
+            Assert.That((stale.Status, stale.Conflict), Is.EqualTo((DataChangeStatus.Conflict, new DataConflict("a", updated.Version))));
+            Assert.That((mixed.Status, mixed.Conflict), Is.EqualTo((DataChangeStatus.Conflict, new DataConflict("a", updated.Version))));
+            Assert.That(mesh.Nodes.Select(n => n.GetItem("orders", "b")), Is.All.Null);
+            Assert.That(deleted.Status, Is.EqualTo(DataChangeStatus.Done));
+            Assert.That(recreated.Status, Is.EqualTo(DataChangeStatus.Done), "a delete marker counts as absent");
+            Assert.That(mesh.Nodes.Select(n => n.GetEntry("orders", "a")), Is.All.EqualTo(new DataEntry("a", recreated.Version, Item("a", "4"))));
+        }
+    }
+
+    [Test]
+    public async Task In_one_group_commit_a_condition_on_a_key_written_just_before_fails(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartWithCollectionAsync(3, "orders", cancellationToken);
+        var master = mesh.Nodes.Single(n => n.Self == mesh[0].Metadata.MasterOf("orders"));
+
+        // Many concurrent creations of the same key: whatever the grouping, exactly one wins.
+        var results = await Task.WhenAll(Enumerable.Range(0, 50).Select(i =>
+            master.ApplyAsync("orders", [DataOperation.Put(Item("only", $"{i}"), DataOperation.Absent)], cancellationToken)));
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(results.Count(r => r.Status == DataChangeStatus.Done), Is.EqualTo(1));
+            Assert.That(results.Count(r => r.Status == DataChangeStatus.Conflict), Is.EqualTo(49));
+        }
     }
 
     [Test]

@@ -82,6 +82,9 @@ public sealed class CacheSchema<T>
     public CacheQuery Parse(string query, int limit = 0) => CacheQuery.Parse(query, limit, IndexOf);
 }
 
+/// <summary>An object and its version (of the change that put it): what a conditional put or delete expects.</summary>
+public sealed record CacheVersioned<T>(T Item, long Version);
+
 /// <summary>Builders of <see cref="CacheSchema{T}"/>.</summary>
 public static class CacheSchema
 {
@@ -205,6 +208,57 @@ public sealed class CacheCollection<T>(CacheClient client, string name, CacheSch
 
     /// <summary>Deletes the object whose id is <paramref name="id"/>; returns the version.</summary>
     public Task<long> DeleteAsync(long id, CancellationToken cancellationToken = default) => Client.DeleteAsync(Name, id, cancellationToken);
+
+    /// <summary>Deletes the object if it is still at <paramref name="expectedVersion"/>; else <see cref="CacheConflictException"/>.</summary>
+    public Task<long> DeleteAsync(long id, long? expectedVersion, CancellationToken cancellationToken = default) =>
+        Client.DeleteAsync(Name, id, expectedVersion, cancellationToken);
+
+    /// <summary>
+    /// Puts the object if the stored one is still at <paramref name="expectedVersion"/> (as <see cref="GetVersionedAsync"/>
+    /// gave it; <see cref="DataOperation.Absent"/>: only if there is none); returns the new version, or throws
+    /// <see cref="CacheConflictException"/>: read again and retry.
+    /// </summary>
+    public Task<long> PutAsync(T item, long? expectedVersion, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        return Client.PutManyAsync(Name, [Schema.ToItem(item) with { ExpectedVersion = expectedVersion }], cancellationToken);
+    }
+
+    /// <summary>
+    /// Puts every object as one change if each stored one is still at its expected version (all or nothing: an
+    /// optimistic transaction); else <see cref="CacheConflictException"/> names the first that is not.
+    /// </summary>
+    public Task<long> PutManyAsync(IReadOnlyList<(T Item, long? ExpectedVersion)> items, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        return Client.PutManyAsync(Name, [.. items.Select(i => Schema.ToItem(i.Item) with { ExpectedVersion = i.ExpectedVersion })], cancellationToken);
+    }
+
+    /// <summary>The object whose id is <paramref name="id"/> and its version (what a conditional change expects), or null.</summary>
+    public async Task<CacheVersioned<T>?> GetVersionedAsync(long id, CancellationToken cancellationToken = default) =>
+        (await GetManyVersionedAsync([id], cancellationToken).ConfigureAwait(false))[0];
+
+    /// <summary>The objects whose ids are <paramref name="ids"/> with their versions, in that order, null where absent; one request.</summary>
+    public async Task<IReadOnlyList<CacheVersioned<T>?>> GetManyVersionedAsync(IEnumerable<long> ids, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+        long[] keys = [.. ids];
+        var answer = await Client.GetRawAsync(Name, keys, cancellationToken, versioned: true).ConfigureAwait(false);
+        var items = new CacheVersioned<T>?[keys.Length];
+        var at = 0;
+        for (var i = 0; i < keys.Length; i++)
+        {
+            var length = BinaryPrimitives.ReadInt32LittleEndian(answer.AsSpan(at));
+            at += 4;
+            if (length >= 0)
+            {
+                items[i] = new CacheVersioned<T>(Schema.Deserialize(answer.AsSpan(at + 8, length)), BinaryPrimitives.ReadInt64LittleEndian(answer.AsSpan(at)));
+                at += 8 + length;
+            }
+        }
+
+        return items;
+    }
 
     /// <summary>The object whose id is <paramref name="id"/>, or null.</summary>
     public async Task<T?> GetAsync(long id, CancellationToken cancellationToken = default)

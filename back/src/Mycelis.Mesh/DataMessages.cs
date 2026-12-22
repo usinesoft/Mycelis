@@ -46,7 +46,17 @@ public enum DataChangeStatus : byte
     /// feed again from the start.
     /// </summary>
     Interrupted = 10,
+
+    /// <summary>
+    /// An operation's <see cref="DataOperation.ExpectedVersion"/> did not match (the item changed since it was read, or
+    /// a request committed just before in the same group wrote it): nothing changed. <see cref="DataChangeResult.Conflict"/>
+    /// names the first such key and its current version. Read again and retry.
+    /// </summary>
+    Conflict = 11,
 }
+
+/// <summary>The key whose expected version did not match, and its version on the master (<see cref="DataOperation.Absent"/> if none).</summary>
+public sealed record DataConflict(string Key, long Version);
 
 /// <summary>What a data change does to a collection's content.</summary>
 public enum DataChangeKind : byte
@@ -85,11 +95,11 @@ public sealed record DataChange(DataChangeKind Kind, IReadOnlyList<DataOperation
 {
     public static DataChange Apply(IReadOnlyList<DataOperation> operations) => new(DataChangeKind.Apply, operations);
 
-    public static DataChange Feed(IReadOnlyList<DataItem> items) => new(DataChangeKind.Feed, [.. items.Select(DataOperation.Put)]);
+    public static DataChange Feed(IReadOnlyList<DataItem> items) => new(DataChangeKind.Feed, [.. items.Select(item => DataOperation.Put(item))]);
 
     /// <summary>A page of a streamed feed (<see cref="DataChangeKind.FeedPage"/>).</summary>
     public static DataChange FeedPage(FeedStream stream, IReadOnlyList<DataItem> items) =>
-        new(DataChangeKind.FeedPage, [.. items.Select(DataOperation.Put)]) { Stream = stream };
+        new(DataChangeKind.FeedPage, [.. items.Select(item => DataOperation.Put(item))]) { Stream = stream };
 
     /// <summary>For a <see cref="DataChangeKind.FeedPage"/>: the feed and page.</summary>
     public FeedStream Stream { get; init; }
@@ -114,7 +124,8 @@ public enum DataQuery : byte
 /// <param name="Version">The collection's data version after the change, or the master's current one if not applied.</param>
 /// <param name="Master">The collection's master as seen by the node that received the change, when known.</param>
 /// <param name="Message">Why the product rejected the change (<see cref="DataChangeStatus.Rejected"/> only).</param>
-public sealed record DataChangeResult(DataChangeStatus Status, long Version, NodeAddress? Master, string? Message = null);
+/// <param name="Conflict">The key that did not have its expected version (<see cref="DataChangeStatus.Conflict"/> only).</param>
+public sealed record DataChangeResult(DataChangeStatus Status, long Version, NodeAddress? Master, string? Message = null, DataConflict? Conflict = null);
 
 /// <param name="Version">The master's data version the items were read at.</param>
 /// <param name="Master">The collection's master as seen by the node that received the request, when known.</param>
@@ -309,23 +320,37 @@ internal static class DataMessages
             Int32(operations.Count);
             foreach (var operation in operations)
             {
-                if (operation.IsDelete)
+                // Kind 0 put, 1 delete; ConditionFlag set: the expected version (int64) follows.
+                var kind = (byte)(operation.IsDelete ? 1 : 0);
+                if (operation.ExpectedVersion is { } expected)
                 {
-                    Byte(1).Key(operation.DeletedKey!);
+                    Byte((byte)(kind | ConditionFlag)).Int64(expected);
                 }
                 else
                 {
-                    Byte(0).Item(operation.Item!);
+                    Byte(kind);
+                }
+
+                if (operation.IsDelete)
+                {
+                    Key(operation.DeletedKey!);
+                }
+                else
+                {
+                    Item(operation.Item!);
                 }
             }
 
             return this;
         }
 
-        public Writer Message(DataChangeStatus status, string? message) =>
-            status == DataChangeStatus.Rejected
-                ? Key(message is { Length: > MaxMessageChars } ? message[..MaxMessageChars] : message ?? string.Empty)
-                : this;
+        public Writer Message(DataChangeStatus status, string? message, DataConflict? conflict = null) =>
+            status switch
+            {
+                DataChangeStatus.Rejected => Key(message is { Length: > MaxMessageChars } ? message[..MaxMessageChars] : message ?? string.Empty),
+                DataChangeStatus.Conflict => Key(conflict?.Key ?? string.Empty).Int64(conflict?.Version ?? 0),
+                _ => this,
+            };
 
         public Writer Change(DataChange change)
         {
@@ -401,14 +426,17 @@ internal static class DataMessages
     public static byte[] SerializeForward(uint id, string collection, DataChange change) =>
         Build(w => w.Id(id).Name(collection).Change(change));
 
+    // On an operation's kind byte: an expected version (int64) follows.
+    private const byte ConditionFlag = 0x80;
+
     // A rejection carries its reason, cut to MaxMessageChars characters.
     private const int MaxMessageChars = 4096;
 
     public static byte[] SerializeResult(DataChangeResult result) =>
-        Build(w => w.Byte((byte)result.Status).Int64(result.Version).Address(result.Master).Message(result.Status, result.Message));
+        Build(w => w.Byte((byte)result.Status).Int64(result.Version).Address(result.Master).Message(result.Status, result.Message, result.Conflict));
 
-    public static byte[] SerializeAck(uint id, DataChangeStatus status, long version, string? message = null) =>
-        Build(w => w.Id(id).Byte((byte)status).Int64(version).Message(status, message));
+    public static byte[] SerializeAck(uint id, DataChangeStatus status, long version, string? message = null, DataConflict? conflict = null) =>
+        Build(w => w.Id(id).Byte((byte)status).Int64(version).Message(status, message, conflict));
 
     public static byte[] SerializeProductRequest(ProductRequest request) => SerializeProductRequest(request.Collection, request);
 
@@ -637,10 +665,27 @@ internal static class DataMessages
             return bytes;
         }
 
-        public bool Message(DataChangeStatus status, out string? message)
+        public bool Message(DataChangeStatus status, out string? message, out DataConflict? conflict)
         {
             message = null;
-            return status != DataChangeStatus.Rejected || Key(out message);
+            conflict = null;
+            switch (status)
+            {
+                case DataChangeStatus.Rejected:
+                    return Key(out message);
+
+                case DataChangeStatus.Conflict:
+                    if (!Key(out var key) || !Int64(out var version) || version < 0)
+                    {
+                        return false;
+                    }
+
+                    conflict = new DataConflict(key, version);
+                    return true;
+
+                default:
+                    return true;
+            }
         }
 
         public bool ProductStatus(out ProductStatus status)
@@ -729,13 +774,25 @@ internal static class DataMessages
                     return false;
                 }
 
+                long? expected = null;
+                if ((kind & ConditionFlag) != 0)
+                {
+                    if (!Int64(out var version) || version < 0)
+                    {
+                        return false;
+                    }
+
+                    expected = version;
+                    kind = (byte)(kind & ~ConditionFlag);
+                }
+
                 if (kind == 0 && Item(out var item))
                 {
-                    list.Add(DataOperation.Put(item));
+                    list.Add(DataOperation.Put(item, expected));
                 }
                 else if (kind == 1 && Key(out var key))
                 {
-                    list.Add(DataOperation.Delete(key));
+                    list.Add(DataOperation.Delete(key, expected));
                 }
                 else
                 {
@@ -766,7 +823,9 @@ internal static class DataMessages
                 stream = new FeedStream((ulong)id, page, (FeedStep)step);
             }
 
-            if (!Operations(out var operations) || (kind != (byte)DataChangeKind.Apply && operations.Any(o => o.IsDelete)))
+            // A feed holds unconditional puts only: it replaces everything.
+            if (!Operations(out var operations)
+                || (kind != (byte)DataChangeKind.Apply && operations.Any(o => o.IsDelete || o.ExpectedVersion is not null)))
             {
                 return false;
             }
@@ -835,7 +894,7 @@ internal static class DataMessages
         public bool Status(out DataChangeStatus status)
         {
             status = default;
-            if (!Byte(out var value) || value > (byte)DataChangeStatus.Interrupted)
+            if (!Byte(out var value) || value > (byte)DataChangeStatus.Conflict)
             {
                 return false;
             }
@@ -866,22 +925,23 @@ internal static class DataMessages
         var reader = new Reader(body);
         result = null;
         if (!reader.Status(out var status) || !reader.Int64(out var version) || !reader.Address(out var master)
-            || !reader.Message(status, out var message) || !reader.End)
+            || !reader.Message(status, out var message, out var conflict) || !reader.End)
         {
             return false;
         }
 
-        result = new DataChangeResult(status, version, master, message);
+        result = new DataChangeResult(status, version, master, message, conflict);
         return true;
     }
 
     /// <summary>Parses a change ack body without its request id.</summary>
-    public static bool TryParseAckBody(ReadOnlySpan<byte> body, out DataChangeStatus status, out long version, out string? message)
+    public static bool TryParseAckBody(ReadOnlySpan<byte> body, out DataChangeStatus status, out long version, out string? message, out DataConflict? conflict)
     {
         var reader = new Reader(body);
         version = 0;
         message = null;
-        return reader.Status(out status) && reader.Int64(out version) && reader.Message(status, out message) && reader.End;
+        conflict = null;
+        return reader.Status(out status) && reader.Int64(out version) && reader.Message(status, out message, out conflict) && reader.End;
     }
 
     public static bool TryParseProductRequest(ReadOnlySpan<byte> body, [NotNullWhen(true)] out ProductRequest? request)

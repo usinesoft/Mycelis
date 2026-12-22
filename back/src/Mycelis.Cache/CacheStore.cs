@@ -183,6 +183,18 @@ public sealed class CacheStore : CollectionStore
         return markers.TryGetValue(primaryKey, out var deleted) ? new DataEntry(key, deleted, null) : null;
     }
 
+    /// <summary>From the index only: the value is not read.</summary>
+    public override long? VersionOf(string key)
+    {
+        if (!TryParseKey(key, out var primaryKey))
+        {
+            return null;
+        }
+
+        using var read = Read();
+        return read.View.TryGet(primaryKey, out var doc) ? read.View.GetLocation(doc).Version : null;
+    }
+
     public override bool HasMarkersUpTo(long version) => markers.Values.Any(v => v <= version);
 
     public override bool CanPut(DataItem item) =>
@@ -934,6 +946,21 @@ public readonly struct CacheRead : IDisposable
     public CollectionView View => lease.View;
 
     public int Count => lease.View.Count;
+
+    /// <summary>The value and version (of the change that put it) of the item whose key 0 is <paramref name="primaryKey"/>.</summary>
+    public bool TryGet(long primaryKey, out ReadOnlySpan<byte> value, out long version)
+    {
+        if (lease.View.TryGet(primaryKey, out var doc))
+        {
+            value = GetValue(doc);
+            version = lease.View.GetLocation(doc).Version;
+            return true;
+        }
+
+        value = default;
+        version = 0;
+        return false;
+    }
 
     public bool TryGet(long primaryKey, out ReadOnlySpan<byte> value)
     {

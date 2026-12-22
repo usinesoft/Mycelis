@@ -12,6 +12,9 @@ namespace Mycelis.Cache;
 /// <list type="bullet">
 /// <item><c>get</c>: body = key 0 of each item wanted (int64 LE each); answer = for each, its value length (int32 LE,
 /// -1 if absent) and value.</item>
+/// <item><c>getv</c>: the same with versions: answer = for each, its value length (int32 LE, -1 if absent), then if
+/// present its version (int64 LE, of the change that put it: what <see cref="DataOperation.ExpectedVersion"/> takes) and
+/// value.</item>
 /// <item><c>query</c> (<see cref="CacheQuery"/>): body = format 1 (byte), limit (int32 LE, 0 = none), condition count
 /// (byte), then per condition key index (byte), from and to (int64 LE each, inclusive); the first format, key index,
 /// from, to and limit (21 bytes), is still read. Answer = count (int32 LE), then per item key 0 (int64 LE), value
@@ -30,6 +33,7 @@ namespace Mycelis.Cache;
 public sealed class CacheProduct(int keyCount = 3, string? directory = null, bool flushToDisk = true) : MeshProduct
 {
     public const string GetOperation = "get";
+    public const string GetVersionedOperation = "getv";
     public const string QueryOperation = "query";
 
     /// <summary>The settings of a collection added without settings.</summary>
@@ -50,7 +54,7 @@ public sealed class CacheProduct(int keyCount = 3, string? directory = null, boo
         CacheSettings.Parse(settings, Defaults).ToJson();
 
     /// <summary>Both reads run on any node's copy: they only read the local store, lock-free.</summary>
-    public override bool CanServeFromReplica(string operation) => operation is GetOperation or QueryOperation;
+    public override bool CanServeFromReplica(string operation) => operation is GetOperation or GetVersionedOperation or QueryOperation;
 
     public override Task<ProductReply> HandleRequestAsync(MeshNode node, ProductRequest request, CancellationToken cancellationToken)
     {
@@ -64,6 +68,7 @@ public sealed class CacheProduct(int keyCount = 3, string? directory = null, boo
         return Task.FromResult(request.Operation switch
         {
             GetOperation => Get(store, request.Body),
+            GetVersionedOperation => GetVersioned(store, request.Body),
             QueryOperation => Query(store, request.Body),
             _ => ProductReply.UnknownOperation,
         });
@@ -101,6 +106,35 @@ public sealed class CacheProduct(int keyCount = 3, string? directory = null, boo
                 if (read.TryGet(BinaryPrimitives.ReadInt64LittleEndian(body.AsSpan(at)), out var value))
                 {
                     WriteInt32(answer, value.Length);
+                    answer.Write(value);
+                }
+                else
+                {
+                    WriteInt32(answer, -1);
+                }
+            }
+        }
+
+        return ProductReply.Done(answer.WrittenSpan.ToArray());
+    }
+
+    private static ProductReply GetVersioned(CacheStore store, byte[] body)
+    {
+        if (body.Length % 8 != 0)
+        {
+            return ProductReply.Failed("A get needs whole int64 keys.");
+        }
+
+        var answer = new ArrayBufferWriter<byte>(body.Length / 8 * 256);
+        using (var read = store.Read())
+        {
+            for (var at = 0; at < body.Length; at += 8)
+            {
+                if (read.TryGet(BinaryPrimitives.ReadInt64LittleEndian(body.AsSpan(at)), out var value, out var version))
+                {
+                    WriteInt32(answer, value.Length);
+                    BinaryPrimitives.WriteInt64LittleEndian(answer.GetSpan(sizeof(long)), version);
+                    answer.Advance(sizeof(long));
                     answer.Write(value);
                 }
                 else

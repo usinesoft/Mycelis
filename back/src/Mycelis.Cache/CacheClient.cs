@@ -5,11 +5,33 @@ using Mycelis.Mesh;
 
 namespace Mycelis.Cache;
 
-/// <summary>An item of a cache collection: its keys (key 0 unique) and value.</summary>
-public sealed record CacheItem(long[] Keys, byte[] Value);
+/// <summary>
+/// An item of a cache collection: its keys (key 0 unique) and value; with <see cref="ExpectedVersion"/>, put only if the
+/// stored item is still at that version (<see cref="DataOperation.Absent"/>: only if there is none).
+/// </summary>
+public sealed record CacheItem(long[] Keys, byte[] Value)
+{
+    /// <summary>Null: unconditional. Otherwise the version a versioned get gave, or <see cref="DataOperation.Absent"/>.</summary>
+    public long? ExpectedVersion { get; init; }
+}
+
+/// <summary>A value and its version (of the change that put it): what a conditional put or delete expects.</summary>
+public sealed record CacheVersioned(byte[] Value, long Version);
 
 /// <summary>A cache operation the mesh did not carry out.</summary>
-public sealed class CacheException(string message) : Exception(message);
+public class CacheException(string message) : Exception(message);
+
+/// <summary>
+/// A conditional change found an item that was not at its expected version: nothing changed. <see cref="Version"/> is
+/// the item's current one (<see cref="DataOperation.Absent"/> if there is none): read again and retry.
+/// </summary>
+public sealed class CacheConflictException(string collection, long key, long version)
+    : CacheException($"Change to {collection} failed: item {key} is {(version == DataOperation.Absent ? "absent" : $"at version {version}")}, not as expected.")
+{
+    public long Key { get; } = key;
+
+    public long Version { get; } = version;
+}
 
 /// <summary>
 /// The cache's client, over any <see cref="IMeshClient"/>: puts and deletes are mesh changes (confirmed once a
@@ -91,11 +113,24 @@ public sealed class CacheClient(IMeshClient client, bool readFromReplicas = fals
     public Task<long> PutAsync(string collection, long[] keys, byte[] value, CancellationToken cancellationToken = default) =>
         PutManyAsync(collection, [new CacheItem(keys, value)], cancellationToken);
 
-    /// <summary>Inserts or replaces (by key 0) every item, as one change; returns its version.</summary>
+    /// <summary>
+    /// Puts the item if the stored one is at <paramref name="expectedVersion"/> (<see cref="DataOperation.Absent"/>: only
+    /// if there is none; null: always); returns the new version, or throws <see cref="CacheConflictException"/>.
+    /// </summary>
+    public Task<long> PutAsync(string collection, long[] keys, byte[] value, long? expectedVersion, CancellationToken cancellationToken = default) =>
+        PutManyAsync(collection, [new CacheItem(keys, value) { ExpectedVersion = expectedVersion }], cancellationToken);
+
+    /// <summary>
+    /// Inserts or replaces (by key 0) every item, as one change; returns its version. Items with an
+    /// <see cref="CacheItem.ExpectedVersion"/> make it conditional, all or nothing: if any is not at its expected version,
+    /// nothing changes and <see cref="CacheConflictException"/> names it (an optimistic transaction).
+    /// </summary>
     public async Task<long> PutManyAsync(string collection, IReadOnlyList<CacheItem> items, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(items);
-        var result = await client.PutManyAsync(collection, [.. items.Select(ToDataItem)], cancellationToken).ConfigureAwait(false);
+        var result = items.Any(i => i.ExpectedVersion is not null)
+            ? await client.ApplyAsync(collection, [.. items.Select(i => DataOperation.Put(ToDataItem(i), i.ExpectedVersion))], cancellationToken).ConfigureAwait(false)
+            : await client.PutManyAsync(collection, [.. items.Select(ToDataItem)], cancellationToken).ConfigureAwait(false);
         return Checked(result, collection);
     }
 
@@ -113,6 +148,37 @@ public sealed class CacheClient(IMeshClient client, bool readFromReplicas = fals
 
     public async Task<long> DeleteAsync(string collection, long key, CancellationToken cancellationToken = default) =>
         Checked(await client.DeleteAsync(collection, CacheStore.KeyOf(key), cancellationToken).ConfigureAwait(false), collection);
+
+    /// <summary>Deletes the item if it is at <paramref name="expectedVersion"/> (null: always); else <see cref="CacheConflictException"/>.</summary>
+    public async Task<long> DeleteAsync(string collection, long key, long? expectedVersion, CancellationToken cancellationToken = default) =>
+        Checked(
+            await client.ApplyAsync(collection, [DataOperation.Delete(CacheStore.KeyOf(key), expectedVersion)], cancellationToken).ConfigureAwait(false),
+            collection);
+
+    /// <summary>The value and version of the item whose key 0 is <paramref name="key"/>, or null: what a conditional change expects.</summary>
+    public async Task<CacheVersioned?> GetVersionedAsync(string collection, long key, CancellationToken cancellationToken = default) =>
+        (await GetManyVersionedAsync(collection, [key], cancellationToken).ConfigureAwait(false))[0];
+
+    /// <summary>The values and versions of the items whose key 0 are <paramref name="keys"/>, null where absent, read together.</summary>
+    public async Task<CacheVersioned?[]> GetManyVersionedAsync(string collection, long[] keys, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        var answer = await GetRawAsync(collection, keys, cancellationToken, versioned: true).ConfigureAwait(false);
+        var values = new CacheVersioned?[keys.Length];
+        var at = 0;
+        for (var i = 0; i < keys.Length; i++)
+        {
+            var length = BinaryPrimitives.ReadInt32LittleEndian(answer.AsSpan(at));
+            at += 4;
+            if (length >= 0)
+            {
+                values[i] = new CacheVersioned(answer.AsSpan(at + 8, length).ToArray(), BinaryPrimitives.ReadInt64LittleEndian(answer.AsSpan(at)));
+                at += 8 + length;
+            }
+        }
+
+        return values;
+    }
 
     /// <summary>The value of the item whose key 0 is <paramref name="key"/>, or null.</summary>
     public async Task<byte[]?> GetAsync(string collection, long key, CancellationToken cancellationToken = default)
@@ -228,8 +294,8 @@ public sealed class CacheClient(IMeshClient client, bool readFromReplicas = fals
     internal Task<byte[]> QueryRawAsync(string collection, CacheQuery query, CancellationToken cancellationToken) =>
         RequestAsync(collection, CacheProduct.QueryOperation, query.ToBody(), cancellationToken);
 
-    /// <summary>The get answer (per key, value length or -1, and value).</summary>
-    internal Task<byte[]> GetRawAsync(string collection, ReadOnlySpan<long> keys, CancellationToken cancellationToken)
+    /// <summary>The get answer (per key, value length or -1, then with <paramref name="versioned"/> the version, and value).</summary>
+    internal Task<byte[]> GetRawAsync(string collection, ReadOnlySpan<long> keys, CancellationToken cancellationToken, bool versioned = false)
     {
         var body = new byte[keys.Length * 8];
         for (var i = 0; i < keys.Length; i++)
@@ -237,7 +303,7 @@ public sealed class CacheClient(IMeshClient client, bool readFromReplicas = fals
             BinaryPrimitives.WriteInt64LittleEndian(body.AsSpan(i * 8), keys[i]);
         }
 
-        return RequestAsync(collection, CacheProduct.GetOperation, body, cancellationToken);
+        return RequestAsync(collection, versioned ? CacheProduct.GetVersionedOperation : CacheProduct.GetOperation, body, cancellationToken);
     }
 
     /// <summary>Reads a page's end at <paramref name="at"/>: whether more may follow, and the cursor to ask from.</summary>
@@ -258,6 +324,11 @@ public sealed class CacheClient(IMeshClient client, bool readFromReplicas = fals
 
     private long Checked(DataChangeResult result, string collection)
     {
+        if (result is { Status: DataChangeStatus.Conflict, Conflict: { } conflict })
+        {
+            throw new CacheConflictException(collection, long.TryParse(conflict.Key, System.Globalization.CultureInfo.InvariantCulture, out var key) ? key : 0, conflict.Version);
+        }
+
         if (result.Status is not (DataChangeStatus.Done or DataChangeStatus.Unchanged))
         {
             throw new CacheException($"Change to {collection} failed: {result.Status}.");

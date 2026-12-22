@@ -382,6 +382,68 @@ public class CacheMeshTests
     }
 
     [Test, CancelAfter(30_000)]
+    public async Task Conditional_changes_use_the_versions_reads_give(CancellationToken cancellationToken)
+    {
+        var inventory = new StaticNodeInventory([.. FreePorts(3).Select(p => new NodeAddress(IPAddress.Loopback, p))]);
+        var product = new CacheProduct();
+        MeshNode[] nodes = [.. inventory.Nodes.Select(a => new MeshNode(a, inventory, Options, storeFactory: product.CreateStore, product: product))];
+        try
+        {
+            foreach (var node in nodes)
+            {
+                node.Start();
+            }
+
+            while (!(nodes[0].Role == NodeRole.Controller && nodes.Skip(1).All(n => n.Role == NodeRole.Slave)))
+            {
+                await Task.Delay(20, cancellationToken);
+            }
+
+            await using var mesh = new MeshClient(inventory.Nodes, new MeshClientOptions { HealthCheckInterval = TimeSpan.Zero });
+            var schema = CacheSchema.Json(TestJson.Default.Order, ("id", o => o.Id), ("customer", o => o.Customer), ("day", o => o.Day));
+            var orders = new CacheCollection<Order>(new CacheClient(mesh, readFromReplicas: true), "orders", schema);
+            await orders.EnsureCreatedAsync(cancellationToken);
+
+            var created = await orders.PutAsync(new Order(1, 7, 20_000, "new"), DataOperation.Absent, cancellationToken);
+            var twice = await Assert.ThrowsAsync<CacheConflictException>(() => orders.PutAsync(new Order(1, 7, 20_000, "again"), DataOperation.Absent, cancellationToken));
+            await orders.PutAsync(new Order(2, 7, 20_001, "other"), cancellationToken);
+
+            // Read, change, write back: the first writer wins, the second learns the new version.
+            var read = await orders.GetVersionedAsync(1, cancellationToken);
+            var updated = await orders.PutAsync(read!.Item with { Note = "paid" }, read.Version, cancellationToken);
+            var stale = await Assert.ThrowsAsync<CacheConflictException>(() => orders.PutAsync(read.Item with { Note = "lost" }, read.Version, cancellationToken));
+
+            // Both or neither: 2's version is stale, so 1 is not changed either.
+            var both = await orders.GetManyVersionedAsync([1, 2, 3], cancellationToken);
+            await orders.PutAsync(new Order(2, 7, 20_001, "changed meanwhile"), cancellationToken);
+            var transaction = await Assert.ThrowsAsync<CacheConflictException>(() => orders.PutManyAsync(
+                [(both[0]!.Item with { Note = "t" }, both[0]!.Version), (both[1]!.Item with { Note = "t" }, both[1]!.Version)], cancellationToken));
+
+            var deleteStale = await Assert.ThrowsAsync<CacheConflictException>(() => orders.DeleteAsync(1, read.Version, cancellationToken));
+            await orders.DeleteAsync(1, updated, cancellationToken);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That((twice!.Key, twice.Version), Is.EqualTo((1L, created)));
+                Assert.That(read.Version, Is.EqualTo(created));
+                Assert.That((stale!.Key, stale.Version), Is.EqualTo((1L, updated)));
+                Assert.That(both[2], Is.Null);
+                Assert.That(transaction!.Key, Is.EqualTo(2));
+                Assert.That((await orders.GetAsync(1, cancellationToken))?.Note, Is.Null, "deleted");
+                Assert.That(deleteStale!.Version, Is.EqualTo(updated));
+                Assert.That((await orders.GetVersionedAsync(2, cancellationToken))?.Item.Note, Is.EqualTo("changed meanwhile"));
+            }
+        }
+        finally
+        {
+            foreach (var node in nodes)
+            {
+                await node.DisposeAsync();
+            }
+        }
+    }
+
+    [Test, CancelAfter(30_000)]
     public async Task Typed_objects_go_in_and_come_out_by_id_query_and_stream(CancellationToken cancellationToken)
     {
         var inventory = new StaticNodeInventory([.. FreePorts(3).Select(p => new NodeAddress(IPAddress.Loopback, p))]);

@@ -195,7 +195,7 @@ public sealed partial class MeshNode
     public Task<DataChangeResult> PutManyAsync(string collection, IReadOnlyList<DataItem> items, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(items);
-        return ApplyAsync(collection, [.. items.Select(DataOperation.Put)], cancellationToken);
+        return ApplyAsync(collection, [.. items.Select(item => DataOperation.Put(item))], cancellationToken);
     }
 
     /// <summary>Deletes the item stored under <paramref name="key"/> (a delete marker records it); see <see cref="ApplyAsync"/>.</summary>
@@ -246,8 +246,8 @@ public sealed partial class MeshNode
                 .ConfigureAwait(false)
             : null;
 
-        return ack is not null && DataMessages.TryParseAckBody(ack, out var status, out var version, out var message)
-            ? new DataChangeResult(status, version, master, message)
+        return ack is not null && DataMessages.TryParseAckBody(ack, out var status, out var version, out var message, out var conflict)
+            ? new DataChangeResult(status, version, master, message, conflict)
             : new DataChangeResult(DataChangeStatus.Unreachable, GetDataVersion(collection) ?? 0, master);
     }
 
@@ -394,15 +394,34 @@ public sealed partial class MeshNode
         {
             current = state.Store.Version;
             lineage = state.Lineage;
+
+            // Keys written by the requests accepted before in this group: their version is about to change, so a
+            // condition on one of them fails (conservative if that request is then rejected by the product).
+            HashSet<string>? written = null;
             foreach (var request in group)
             {
-                if (request.Change.Operations.Count > 0 && request.Change.Operations.All(state.Store.CanApply))
+                if (request.Change.Operations.Count == 0 || !request.Change.Operations.All(state.Store.CanApply))
                 {
-                    accepted.Add(request);
+                    request.Result.TrySetResult(new DataChangeResult(DataChangeStatus.InvalidItem, current, Self));
+                }
+                else if (FailedCondition(state.Store, request.Change.Operations, written) is { } conflict)
+                {
+                    request.Result.TrySetResult(new DataChangeResult(DataChangeStatus.Conflict, current, Self, Conflict: conflict));
                 }
                 else
                 {
-                    request.Result.TrySetResult(new DataChangeResult(DataChangeStatus.InvalidItem, current, Self));
+                    accepted.Add(request);
+                    if (group.Count > 1)
+                    {
+                        written ??= new HashSet<string>(StringComparer.Ordinal);
+                        foreach (var operation in request.Change.Operations)
+                        {
+                            if (operation.Key is { } key)
+                            {
+                                written.Add(key);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -441,7 +460,7 @@ public sealed partial class MeshNode
                 }
 
                 accepted.RemoveRange(1, accepted.Count - 1);
-                change = accepted[0].Change;
+                change = Merged(accepted);
                 replicate.Dispose();
                 replicate = DataMessages.RentReplicateBody(collection, version, lineage, change);
             }
@@ -493,8 +512,34 @@ public sealed partial class MeshNode
         accepted.ForEach(r => r.Result.TrySetResult(outcome));
     }
 
+    /// <summary>The group's requests as one change, without their conditions (checked here; replicas apply as told).</summary>
     private static DataChange Merged(List<PendingChange> requests) =>
-        requests.Count == 1 ? requests[0].Change : DataChange.Apply([.. requests.SelectMany(r => r.Change.Operations)]);
+        requests.Count == 1 && requests[0].Change.Operations.All(o => o.ExpectedVersion is null)
+            ? requests[0].Change
+            : DataChange.Apply([.. requests.SelectMany(r => r.Change.Operations).Select(o => o.Unconditional())]);
+
+    /// <summary>
+    /// The first operation whose expected version is not the stored item's (a key in <paramref name="written"/> never
+    /// matches: an earlier request of the group changes it), or null if every condition holds. Under <c>Sync</c>.
+    /// </summary>
+    private static DataConflict? FailedCondition(CollectionStore store, IReadOnlyList<DataOperation> operations, HashSet<string>? written)
+    {
+        foreach (var operation in operations)
+        {
+            if (operation.ExpectedVersion is not { } expected || operation.Key is not { } key)
+            {
+                continue;
+            }
+
+            var actual = store.VersionOf(key) ?? DataOperation.Absent;
+            if (written?.Contains(key) == true || actual != expected)
+            {
+                return new DataConflict(key, actual);
+            }
+        }
+
+        return null;
+    }
 
     /// <summary>Whether the replicated change fits a frame: kind byte, request id, body.</summary>
     private bool FitsFrame(PooledBufferStream replicate) => 1L + sizeof(uint) + replicate.Length <= options.MaxMessageSize;
@@ -862,7 +907,7 @@ public sealed partial class MeshNode
         try
         {
             var result = await ApplyAsMasterAsync(collection, change, lifetime.Token).ConfigureAwait(false);
-            await SendQuietlyAsync(connection, MessageKind.DataPutAck, DataMessages.SerializeAck(id, result.Status, result.Version, result.Message)).ConfigureAwait(false);
+            await SendQuietlyAsync(connection, MessageKind.DataPutAck, DataMessages.SerializeAck(id, result.Status, result.Version, result.Message, result.Conflict)).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

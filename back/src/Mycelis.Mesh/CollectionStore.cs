@@ -18,27 +18,57 @@ public sealed record DataItem(string? Key, long[] Indexes, byte[] Value)
     public override int GetHashCode() => HashCode.Combine(Key, Indexes.Length, Value.Length);
 }
 
-/// <summary>One operation of a change: put <see cref="Item"/>, or delete the item stored under <see cref="DeletedKey"/>.</summary>
+/// <summary>
+/// One operation of a change: put <see cref="Item"/>, or delete the item stored under <see cref="DeletedKey"/>; with an
+/// <see cref="ExpectedVersion"/>, only if the item is still at that version (optimistic concurrency).
+/// </summary>
 public sealed record DataOperation
 {
-    private DataOperation(DataItem? item, string? deletedKey)
+    /// <summary>The <see cref="ExpectedVersion"/> of an item that must not exist (never put, or deleted): versions start at 1.</summary>
+    public const long Absent = 0;
+
+    private DataOperation(DataItem? item, string? deletedKey, long? expectedVersion)
     {
+        if (expectedVersion < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(expectedVersion), "An expected version is 0 (absent) or a version.");
+        }
+
         Item = item;
         DeletedKey = deletedKey;
+        ExpectedVersion = expectedVersion;
     }
 
     public DataItem? Item { get; }
 
     public string? DeletedKey { get; }
 
+    /// <summary>
+    /// Null: unconditional. Otherwise the master applies the change only if the item's version is this one (the version
+    /// of the change that last put it, as reads give it), or <see cref="Absent"/> if no item is stored under the key;
+    /// else the whole change fails with <see cref="DataChangeStatus.Conflict"/>. Only the master checks it.
+    /// </summary>
+    public long? ExpectedVersion { get; }
+
     public bool IsDelete => Item is null;
 
     /// <summary>The key the operation applies to.</summary>
     public string? Key => Item?.Key ?? DeletedKey;
 
-    public static DataOperation Put(DataItem item) => new(item ?? throw new ArgumentNullException(nameof(item)), null);
+    public static DataOperation Put(DataItem item) => Put(item, null);
 
-    public static DataOperation Delete(string key) => new(null, key ?? throw new ArgumentNullException(nameof(key)));
+    /// <summary>Puts <paramref name="item"/> if the stored one is at <paramref name="expectedVersion"/> (null: always).</summary>
+    public static DataOperation Put(DataItem item, long? expectedVersion) =>
+        new(item ?? throw new ArgumentNullException(nameof(item)), null, expectedVersion);
+
+    public static DataOperation Delete(string key) => Delete(key, null);
+
+    /// <summary>Deletes the item stored under <paramref name="key"/> if it is at <paramref name="expectedVersion"/> (null: always).</summary>
+    public static DataOperation Delete(string key, long? expectedVersion) =>
+        new(null, key ?? throw new ArgumentNullException(nameof(key)), expectedVersion);
+
+    /// <summary>The same operation, unconditional: what replicas receive (the master checked the condition).</summary>
+    public DataOperation Unconditional() => ExpectedVersion is null ? this : new(Item, DeletedKey, null);
 }
 
 /// <summary>
@@ -153,6 +183,12 @@ public abstract class CollectionStore : IDisposable
 
     /// <summary>The entry stored under <paramref name="key"/>, delete marker included, or null.</summary>
     public abstract DataEntry? GetEntry(string key);
+
+    /// <summary>
+    /// The version of the item stored under <paramref name="key"/>, or null if there is none (never put, or deleted):
+    /// what conditional operations are checked against. Override to avoid reading the value.
+    /// </summary>
+    public virtual long? VersionOf(string key) => Get(key)?.Version;
 
     /// <summary>Whether this store can hold <paramref name="item"/> (a store indexed by key needs a key).</summary>
     public abstract bool CanPut(DataItem item);

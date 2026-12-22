@@ -416,7 +416,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
     public Task<DataChangeResult> PutManyAsync(string collection, IReadOnlyList<DataItem> items, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(items);
-        return ApplyAsync(collection, [.. items.Select(DataOperation.Put)], cancellationToken);
+        return ApplyAsync(collection, [.. items.Select(item => DataOperation.Put(item))], cancellationToken);
     }
 
     public Task<DataChangeResult> DeleteAsync(string collection, string key, CancellationToken cancellationToken = default)
