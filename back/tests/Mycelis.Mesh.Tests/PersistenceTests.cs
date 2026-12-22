@@ -239,7 +239,10 @@ public class MeshPersistenceTests(bool log)
             await TestMesh.WaitUntilAsync(() =>
             {
                 lowest = Math.Min(lowest, collections.SelectMany(c => live.Select(n => n.GetItems(c)?.Count ?? 0)).Min());
+                // Every node with the controller's metadata: a node still on the one before the move routes to the
+                // old master, which answers NotMaster.
                 return mesh[0].Metadata.CollectionsOf(returning).Count == 1
+                    && mesh.Nodes.All(n => n.Metadata.Version == mesh[0].Metadata.Version)
                     && collections.All(c => mesh.Nodes.All(n => n.GetDataVersion(c) == mesh[0].GetDataVersion(c) && n.GetItems(c)?.Count == 15_000));
             }, cancellationToken);
         }
