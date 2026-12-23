@@ -62,12 +62,27 @@ internal sealed class FrozenCacheTarget(Aggregator aggregator, int keys) : IFeed
 
     public bool SupportsPuts => false;
 
-    public static async Task<FrozenCacheTarget> ConnectAsync(IEnumerable<string> endpoints, int connections, int keys)
+    /// <param name="multiplexed">
+    /// Multiplexed connections per server for gets (a client built from source, see the project file), or null for
+    /// the client's default.
+    /// </param>
+    public static async Task<FrozenCacheTarget> ConnectAsync(IEnumerable<string> endpoints, int connections, int keys, int? multiplexed = null)
     {
         var servers = endpoints.Select(e => e.Split(':') is [var host, var port]
             ? (host, int.Parse(port, CultureInfo.InvariantCulture))
             : throw new ArgumentException($"{e}: host:port expected")).ToArray();
         var aggregator = new Aggregator(connections, servers);
+#if FROZENCACHE_SOURCE
+        if (multiplexed is { } count)
+        {
+            aggregator.MultiplexedConnections = count;
+        }
+#else
+        if (multiplexed is not null)
+        {
+            throw new ArgumentException("--fc-multiplexed needs the client built from source (-p:FrozenCacheRoot=...)");
+        }
+#endif
         string[] secondary = keys == 2 ? ["customer"] : ["customer", "day"];
         await aggregator.DeclareCollection(Collection, "id", secondary).ConfigureAwait(false);
         Func<Item, long>[] generators = keys == 2 ? [i => i.Id, i => i.Customer] : [i => i.Id, i => i.Customer, i => i.Day];
@@ -83,6 +98,10 @@ internal sealed class FrozenCacheTarget(Aggregator aggregator, int keys) : IFeed
 
     public async Task<int> GetAsync(long id) =>
         (await aggregator.QueryRawDataByPrimaryKey(Collection, id).ConfigureAwait(false)) is [var value, ..] ? value.Length : -1;
+
+    /// <summary>One request for all the ids, as the other targets do.</summary>
+    public async Task<int> GetManyAsync(long[] ids) =>
+        (await aggregator.QueryRawDataByPrimaryKey(Collection, ids).ConfigureAwait(false)).Count;
 
     public async Task<int> QueryAsync(long customer) =>
         (await aggregator.QueryBySecondaryKey<Item>(Collection, "customer", customer).ConfigureAwait(false)).Count;

@@ -19,6 +19,8 @@
 //   --get-many N      ids per call in the "get many" run (default 100, 0 skips it): Mycelis GetManyAsync, Redis MGET, one request each
 //   --feed            Mycelis: load by one streamed feed of the whole data set (pages of 4 MiB, switched in at the end), not by batches
 //   --no-ranges       skip the range runs (Redis: no day sorted sets at load, as before they existed)
+//   --fc-multiplexed N   FrozenCache: multiplexed connections per server for gets (0 = classic connections only; needs
+//                     the client built from source: -p:FrozenCacheRoot=<FrozenCache repository>)
 //
 // Range runs (3 keys; FrozenCache has no range reads, so they are skipped there): "days from d, first 100" (day >= d,
 // no upper bound, in day order) and "customer + 365 days" (the customer of a random item and a 365-day window).
@@ -39,16 +41,21 @@ using Mycelis.Mesh;
 // setup to ~90K gets/s here; the servers need the same (see results/).
 PowerThrottling.Disable();
 
-// Linux: socket continuations on the polling thread, as the Mycelis servers do (DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=0 to compare).
-SocketTuning.EnableInlineCompletions();
-
 var options = Options.Parse(args);
+
+// Linux: socket continuations on the polling thread, as the Mycelis servers do (DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=0 to compare).
+// Not for FrozenCache: its client reads and writes sockets synchronously (feeds, connection setup), which stalls for good
+// on a polling thread (a 20M-item feed hung on Linux).
+if (options.Target != "frozencache")
+{
+    SocketTuning.EnableInlineCompletions();
+}
 await using ITarget target = options.Target switch
 {
     "mycelis" => await MycelisTarget.ConnectAsync(await ResolveAsync(options.Endpoints), options.Connections, options.ReplicaReads, options.Keys),
     "redis" => await RedisTarget.ConnectAsync(
         options.Endpoints, Environment.GetEnvironmentVariable("REDIS_PASSWORD"), options.RedisWait, options.ReplicaReads, options.RedisConnections, options.Ranges),
-    "frozencache" => await FrozenCacheTarget.ConnectAsync(options.Endpoints, options.Concurrency, options.Keys),
+    "frozencache" => await FrozenCacheTarget.ConnectAsync(options.Endpoints, options.Concurrency, options.Keys, options.FrozenCacheMultiplexed),
     _ => throw new ArgumentException("--target mycelis | redis | frozencache"),
 };
 
@@ -266,7 +273,7 @@ internal sealed class Data(int items, int valueSize)
 
 internal sealed record Options(
     string Target, string[] Endpoints, int Items, int ValueSize, int Concurrency, int Seconds, int Batch, bool Load, bool ReplicaReads, int Keys, bool Feed,
-    int RedisWait, int RedisConnections, int GetMany, int Connections, bool Ranges = true)
+    int RedisWait, int RedisConnections, int GetMany, int Connections, bool Ranges = true, int? FrozenCacheMultiplexed = null)
 {
     public static Options Parse(string[] args)
     {
@@ -290,6 +297,7 @@ internal sealed record Options(
                 "--no-ranges" => options with { Ranges = false },
                 "--redis-wait" => options with { RedisWait = Int() },
                 "--connections" => options with { Connections = Int() },
+                "--fc-multiplexed" => options with { FrozenCacheMultiplexed = Int() },
                 "--get-many" => options with { GetMany = Int() },
                 "--redis-connections" => options with { RedisConnections = Int() },
                 "--keys" => options with { Keys = Int() is var keys and (2 or 3) ? keys : throw new ArgumentException("--keys is 2 or 3") },

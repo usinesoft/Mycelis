@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    FrozenCache's OrderedIndex (the real class, from a FrozenCache checkout next to this repository) against the
+    Mycelis B+tree, index against index. Not in Mycelis.slnx: it needs ../FrozenCache. Run in Release, see Program.cs.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TieredPGO>true</TieredPGO>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <FrozenCacheRoot Condition="'$(FrozenCacheRoot)' == ''">$(MSBuildThisFileDirectory)..\..\..\..\FrozenCache</FrozenCacheRoot>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Mycelis.Index\Mycelis.Index.csproj" />
+    <ProjectReference Include="$(FrozenCacheRoot)\FrozenCache\PersistentStore\PersistentStore.csproj" />
+  </ItemGroup>
+
+</Project>

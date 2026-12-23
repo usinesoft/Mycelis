@@ -13,8 +13,23 @@
 
   <ItemGroup>
     <PackageReference Include="StackExchange.Redis" />
+  </ItemGroup>
+
+  <!-- FrozenCache client: the package, or with -p:FrozenCacheRoot=<FrozenCache repository> the client built from that
+       source (for servers built from the same source; needed by the fc-multiplexed option). -->
+  <ItemGroup Condition="'$(FrozenCacheRoot)' == ''">
     <PackageReference Include="FrozenCache.Client" />
   </ItemGroup>
+
+  <ItemGroup Condition="'$(FrozenCacheRoot)' != ''">
+    <ProjectReference Include="$(FrozenCacheRoot)\FrozenCache\CacheClient\CacheClient.csproj" />
+    <!-- inside the client package, but a private project reference of the client project -->
+    <ProjectReference Include="$(FrozenCacheRoot)\FrozenCache\Messages\Messages.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup Condition="'$(FrozenCacheRoot)' != ''">
+    <DefineConstants>$(DefineConstants);FROZENCACHE_SOURCE</DefineConstants>
+  </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Mycelis.Cache\Mycelis.Cache.csproj" />
