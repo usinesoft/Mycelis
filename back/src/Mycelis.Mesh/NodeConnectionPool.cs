@@ -30,6 +30,7 @@ internal sealed class NodeConnectionPool : IDisposable
     private volatile bool down;
     private volatile bool disposed;
     private long lastFailedRecovery;
+    private int inFlight;
 
     /// <summary>
     /// The connections opened since the node was last marked up. Marking it down replaces it, and retires its connections.
@@ -59,6 +60,9 @@ internal sealed class NodeConnectionPool : IDisposable
     /// inactive node still answers, but sees no controller and has a stale view of the mesh.
     /// </summary>
     public bool? IsActive { get; set; }
+
+    /// <summary>Requests sent through <see cref="ExchangeAsync"/> and not answered yet (cheap to read).</summary>
+    public int InFlight => Volatile.Read(ref inFlight);
 
     /// <summary>Why the node was last marked down, or could not be reached again.</summary>
     public string? LastError { get; private set; }
@@ -98,21 +102,30 @@ internal sealed class NodeConnectionPool : IDisposable
     public async ValueTask<byte[]> ExchangeAsync(
         MessageKind request, ReadOnlyMemory<byte> body, MessageKind expected, TimeSpan timeout, CancellationToken cancellationToken)
     {
-        var connection = await GetAsync(cancellationToken).ConfigureAwait(false);
+        Interlocked.Increment(ref inFlight);
         try
         {
-            return await connection.ExchangeAsync(request, body, expected, timeout, cancellationToken).ConfigureAwait(false);
+            var connection = await GetAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await connection.ExchangeAsync(request, body, expected, timeout, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (WireFormat.IsConnectionError(ex) && !cancellationToken.IsCancellationRequested)
+            {
+                MarkDown((Generation)connection.Generation, ex.Message);
+                throw new NodeUnavailableException(Node, ex.Message, ex);
+            }
         }
-        catch (Exception ex) when (WireFormat.IsConnectionError(ex) && !cancellationToken.IsCancellationRequested)
+        finally
         {
-            MarkDown((Generation)connection.Generation, ex.Message);
-            throw new NodeUnavailableException(Node, ex.Message, ex);
+            Interlocked.Decrement(ref inFlight);
         }
     }
 
     /// <summary>
-    /// The connection for the next request: an idle one, else a new one while fewer than
-    /// <see cref="MeshClientOptions.PoolSize"/> exist, else the least busy.
+    /// The connection for the next request: the one whose answer resumed the caller together with others
+    /// (<see cref="MeshConnection.Resuming"/>) unless it is busier than the average plus one, else an idle one, else
+    /// a new one while fewer than <see cref="MeshClientOptions.PoolSize"/> exist, else the least busy.
     /// </summary>
     /// <exception cref="NodeUnavailableException">The node is down, or could not be reached.</exception>
     public ValueTask<MeshConnection> GetAsync(CancellationToken cancellationToken)
@@ -129,12 +142,25 @@ internal sealed class NodeConnectionPool : IDisposable
             var generation = current;
             generation.Connections.RemoveAll(static c => c.IsBroken);
             MeshConnection? best = null;
+            var resumed = MeshConnection.Resuming;
+            var mine = false;
+            var total = 0;
             foreach (var connection in generation.Connections)
             {
+                total += connection.Pending;
+                mine |= connection == resumed;
                 if (best is null || connection.Pending < best.Pending)
                 {
                     best = connection;
                 }
+            }
+
+            // The connection whose answer resumed this caller with others: the request joins their write, unless it is
+            // busier than the average connection plus one (callers would gather on the busiest connections).
+            var count = generation.Connections.Count;
+            if (mine && resumed!.Pending <= (total + count - 1) / count + 1)
+            {
+                return ValueTask.FromResult(resumed);
             }
 
             var full = generation.Connections.Count + generation.Opening.Count >= options.PoolSize;

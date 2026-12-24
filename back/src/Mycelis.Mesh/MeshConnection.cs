@@ -32,6 +32,17 @@ internal sealed class MeshConnection : IDisposable
     /// </summary>
     internal static readonly TimeSpan InlineBatchTime = TimeSpan.FromMicroseconds(50);
 
+    [ThreadStatic]
+    private static MeshConnection? resuming;
+
+    /// <summary>
+    /// The connection whose answer is resuming the current caller on this thread, when that answer came together with
+    /// others: its read loop holds the writer, so the requests their callers send now on it go out in one write. Null
+    /// otherwise. The pool reuses it for the caller's next request to that node (<see cref="NodeConnectionPool.GetAsync"/>),
+    /// and replica reads stay on its node (<see cref="MeshClient"/>), both while it is not busier than its peers.
+    /// </summary>
+    internal static MeshConnection? Resuming => resuming;
+
     /// <summary>
     /// A request in flight: completed by its answer, by the sweep at its deadline, by its caller's cancellation, or by
     /// a failure of the connection. Its continuation runs on the thread that completes it (<see cref="TrySetResult"/>:
@@ -227,11 +238,20 @@ internal sealed class MeshConnection : IDisposable
                 var started = Stopwatch.GetTimestamp();
                 try
                 {
-                    do
+                    // The next frame is read before the current one resumes its caller: whether it came alone is known.
+                    var more = input.TryReadTaggedBuffered(limit, out var next);
+                    var together = more;
+                    while (true)
                     {
-                        Complete(frame, inline: Stopwatch.GetElapsedTime(started) < InlineBatchTime);
+                        Complete(frame, inline: Stopwatch.GetElapsedTime(started) < InlineBatchTime, together);
+                        if (!more)
+                        {
+                            break;
+                        }
+
+                        frame = next;
+                        more = input.TryReadTaggedBuffered(limit, out next);
                     }
-                    while (input.TryReadTaggedBuffered(limit, out frame));
                 }
                 finally
                 {
@@ -245,7 +265,7 @@ internal sealed class MeshConnection : IDisposable
         }
     }
 
-    private void Complete((byte Kind, uint Id, byte[] Body) frame, bool inline)
+    private void Complete((byte Kind, uint Id, byte[] Body) frame, bool inline, bool together = false)
     {
         if (!waiters.TryGetValue(frame.Id, out var waiter))
         {
@@ -258,7 +278,16 @@ internal sealed class MeshConnection : IDisposable
         }
         else if (inline)
         {
-            waiter.TrySetResult(frame.Body);
+            var previous = resuming;
+            resuming = together ? this : null;
+            try
+            {
+                waiter.TrySetResult(frame.Body);
+            }
+            finally
+            {
+                resuming = previous;
+            }
         }
         else
         {

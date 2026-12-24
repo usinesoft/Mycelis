@@ -570,6 +570,25 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
     private async Task<ProductResult> RequestFromReplicaAsync(string name, byte[] body, CancellationToken cancellationToken)
     {
         await LocateAsync(cancellationToken).ConfigureAwait(false);
+        if (ReplicaPool() is { } pool)
+        {
+            try
+            {
+                // Straight to its pool, as a read from a known master: no node lists per request.
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) == 1, this);
+                StartWatchdog();
+                var answer = await pool.ExchangeAsync(MessageKind.ProductRequest, body, MessageKind.ProductResponse, options.RequestTimeout, cancellationToken)
+                    .ConfigureAwait(false);
+                var direct = ParseProduct(pool.Node, answer);
+                LearnMaster(name, (AsDataStatus(direct.Status), direct.Master));
+                return direct;
+            }
+            catch (Exception ex) when (ex is TimeoutException or NodeUnavailableException or MeshClientException)
+            {
+                logger.LogDebug("Replica read from {Node} failed ({Reason}); trying the nodes in turn", pool.Node, ex.Message);
+            }
+        }
+
         var (node, response) = await SendAsync(ReplicaOrder(), MessageKind.ProductRequest, body, MessageKind.ProductResponse, cancellationToken)
             .ConfigureAwait(false);
         var result = ParseProduct(node, response);
@@ -579,20 +598,105 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
 
     private int nextReplica;
 
+    /// <summary>Changes with every topology the client learns (<see cref="Learn"/>): node states and locations.</summary>
+    private int viewVersion;
+
+    /// <summary>The nearest usable nodes, kept until the known nodes or their view change (<see cref="Replicas"/>).</summary>
+    private ReplicaSet? replicas;
+
+    private sealed record ReplicaSet(IReadOnlyList<NodeAddress> Known, int Version, NodeConnectionPool[] Pools);
+
+    /// <summary>The nearest usable nodes (see <see cref="Nearest"/>), computed again only when the view changed.</summary>
+    private ReplicaSet Replicas()
+    {
+        var version = Volatile.Read(ref viewVersion); // Read first: a view learned meanwhile makes the next call compute again.
+        var known = KnownNodes;
+        if (Volatile.Read(ref replicas) is { } set && ReferenceEquals(set.Known, known) && set.Version == version)
+        {
+            return set;
+        }
+
+        set = new ReplicaSet(known, version, [.. Nearest(HomeOrder()).Select(PoolFor)]);
+        Volatile.Write(ref replicas, set);
+        return set;
+    }
+
     /// <summary>
-    /// For reads from replicas: the usable nodes of the best closeness, starting at the next one in turn so that reads
-    /// spread over them, then every other node as <see cref="HomeOrder"/> has them.
+    /// The pool for a read from a replica, among the nearest usable nodes: the node whose answer resumed this caller
+    /// together with others (<see cref="MeshConnection.Resuming"/>: its request then joins theirs in one write),
+    /// unless it has more requests in flight than the average of those nodes plus one; else the next one in turn.
+    /// Null when none is usable now (down, or inactive in its last topology).
+    /// </summary>
+    private NodeConnectionPool? ReplicaPool()
+    {
+        var pools = Replicas().Pools;
+        if (pools.Length == 0)
+        {
+            return null;
+        }
+
+        if (MeshConnection.Resuming?.Node is { } resumed)
+        {
+            var total = 0;
+            NodeConnectionPool? same = null;
+            foreach (var pool in pools)
+            {
+                total += pool.InFlight;
+                if (pool.Node == resumed)
+                {
+                    same = pool;
+                }
+            }
+
+            if (same is not null && IsUsable(same) && same.InFlight <= (total + pools.Length - 1) / pools.Length + 1)
+            {
+                return same;
+            }
+        }
+
+        var start = (int)((uint)Interlocked.Increment(ref nextReplica) % (uint)pools.Length);
+        for (var i = 0; i < pools.Length; i++)
+        {
+            var pool = pools[(start + i) % pools.Length];
+            if (IsUsable(pool))
+            {
+                return pool;
+            }
+        }
+
+        return null;
+
+        static bool IsUsable(NodeConnectionPool pool) => !pool.IsDown && pool.IsActive != false;
+    }
+
+    /// <summary>
+    /// The usable nodes of the best closeness, in address order, from <paramref name="order"/> (<see cref="HomeOrder"/>);
+    /// none when its first node is unusable.
+    /// </summary>
+    private NodeAddress[] Nearest(NodeAddress[] order)
+    {
+        if (order.Length == 0 || IsUnusable(order[0]))
+        {
+            return [];
+        }
+
+        var best = Closeness(order[0]);
+        return [.. order.TakeWhile(n => !IsUnusable(n) && Closeness(n) == best).Order()];
+    }
+
+    /// <summary>
+    /// For reads from replicas when the direct way failed: the usable nodes of the best closeness, starting at the next
+    /// one in turn so that reads spread over them, then every other node as <see cref="HomeOrder"/> has them.
     /// </summary>
     private NodeAddress[] ReplicaOrder()
     {
         var order = HomeOrder();
-        if (order.Length == 0 || IsUnusable(order[0]))
+        var nearest = Nearest(order);
+        if (nearest.Length == 0)
         {
             return order;
         }
 
-        var best = Closeness(order[0]);
-        var nearest = order.TakeWhile(n => !IsUnusable(n) && Closeness(n) == best).Order().ToArray();
         var start = (int)((uint)Interlocked.Increment(ref nextReplica) % (uint)nearest.Length);
         return [.. nearest[start..], .. nearest[..start], .. order.Except(nearest)];
     }
@@ -854,6 +958,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
         }
 
         Volatile.Write(ref located, 1);
+        Interlocked.Increment(ref viewVersion);
     }
 
     private void AddKnown(IEnumerable<NodeAddress> learned)

@@ -212,4 +212,33 @@ public class MeshProductTests
             Assert.That(inactive, Is.All.EqualTo($"{master.Self} 2"), "an inactive node gets no changes: it routes to the master");
         }
     }
+
+    [Test]
+    [CancelAfter(30_000)]
+    public async Task Concurrent_reads_from_replicas_stay_spread_over_the_nodes(CancellationToken cancellationToken)
+    {
+        // A caller resumed with other answers sends its next read to the same node (one write for all of them), as long
+        // as that node is not busier than the others: callers must not gather on one node.
+        await using var mesh = await StartAsync(new TestProduct(), cancellationToken, "orders");
+        var master = mesh.Nodes.Single(n => n.Self == mesh[0].Metadata.MasterOf("orders"));
+        await master.PutManyAsync("orders", [Item("a", "1")], cancellationToken);
+        await TestMesh.WaitUntilAsync(() => mesh.Nodes.All(n => n.GetDataVersion("orders") == 1), cancellationToken);
+        await using var client = new MeshClient([.. mesh.Nodes.Select(n => n.Self)], new MeshClientOptions { HealthCheckInterval = TimeSpan.Zero });
+        var count = new ProductRequest("orders", "count", []) { ReadFrom = ReadFrom.Replica };
+        var served = new ConcurrentDictionary<string, int>();
+
+        // On the thread pool, without the test's synchronization context: callers resume on the read loops, as in an application.
+        await Task.WhenAll(Enumerable.Range(0, 24).Select(_ => Task.Run(async () =>
+        {
+            for (var i = 0; i < 200; i++)
+            {
+                var result = await client.RequestAsync(count, cancellationToken);
+                Assert.That(result.Status, Is.EqualTo(ProductStatus.Done));
+                served.AddOrUpdate(Encoding.UTF8.GetString(result.Body).Split(' ')[0], 1, (_, n) => n + 1);
+            }
+        }, cancellationToken)));
+
+        Assert.That(mesh.Nodes.Select(n => served.GetValueOrDefault(n.Self.ToString())), Is.All.GreaterThan(24 * 200 / 5),
+            $"every node served a fair share: {string.Join(", ", served.Select(p => $"{p.Key} {p.Value}"))}");
+    }
 }
