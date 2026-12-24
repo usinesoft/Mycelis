@@ -22,6 +22,8 @@
 //   --no-ranges       skip the range runs (Redis: no day sorted sets at load, as before they existed)
 //   --fc-multiplexed N   FrozenCache: multiplexed connections per server for gets (0 = classic connections only; needs
 //                     the client built from source: -p:FrozenCacheRoot=<FrozenCache repository>)
+//   --fc-inline       FrozenCache: callers of multiplexed gets resume on the connection's read loop (Aggregator.InlineCompletions;
+//                     a client built from source)
 //
 // Range runs (3 keys; FrozenCache has no range reads, so they are skipped there): "days from d, first 100" (day >= d,
 // no upper bound, in day order) and "customer + 365 days" (the customer of a random item and a 365-day window).
@@ -56,7 +58,7 @@ await using ITarget target = options.Target switch
     "mycelis" => await MycelisTarget.ConnectAsync(await ResolveAsync(options.Endpoints), options.Connections, options.ReplicaReads, options.Keys, options.Tls),
     "redis" => await RedisTarget.ConnectAsync(
         options.Endpoints, Environment.GetEnvironmentVariable("REDIS_PASSWORD"), options.RedisWait, options.ReplicaReads, options.RedisConnections, options.Ranges),
-    "frozencache" => await FrozenCacheTarget.ConnectAsync(options.Endpoints, options.Concurrency, options.Keys, options.FrozenCacheMultiplexed),
+    "frozencache" => await FrozenCacheTarget.ConnectAsync(options.Endpoints, options.Concurrency, options.Keys, options.FrozenCacheMultiplexed, options.FrozenCacheInline),
     _ => throw new ArgumentException("--target mycelis | redis | frozencache"),
 };
 
@@ -274,7 +276,8 @@ internal sealed class Data(int items, int valueSize)
 
 internal sealed record Options(
     string Target, string[] Endpoints, int Items, int ValueSize, int Concurrency, int Seconds, int Batch, bool Load, bool ReplicaReads, int Keys, bool Feed,
-    int RedisWait, int RedisConnections, int GetMany, int Connections, bool Ranges = true, int? FrozenCacheMultiplexed = null, bool Tls = false)
+    int RedisWait, int RedisConnections, int GetMany, int Connections, bool Ranges = true, int? FrozenCacheMultiplexed = null, bool Tls = false,
+    bool FrozenCacheInline = false)
 {
     public static Options Parse(string[] args)
     {
@@ -300,6 +303,7 @@ internal sealed record Options(
                 "--redis-wait" => options with { RedisWait = Int() },
                 "--connections" => options with { Connections = Int() },
                 "--fc-multiplexed" => options with { FrozenCacheMultiplexed = Int() },
+                "--fc-inline" => options with { FrozenCacheInline = true },
                 "--get-many" => options with { GetMany = Int() },
                 "--redis-connections" => options with { RedisConnections = Int() },
                 "--keys" => options with { Keys = Int() is var keys and (2 or 3) ? keys : throw new ArgumentException("--keys is 2 or 3") },

@@ -66,7 +66,9 @@ internal sealed class FrozenCacheTarget(Aggregator aggregator, int keys) : IFeed
     /// Multiplexed connections per server for gets (a client built from source, see the project file), or null for
     /// the client's default.
     /// </param>
-    public static async Task<FrozenCacheTarget> ConnectAsync(IEnumerable<string> endpoints, int connections, int keys, int? multiplexed = null)
+    /// <param name="inline">Callers of multiplexed gets resume on the read loop (a client built from source).</param>
+    public static async Task<FrozenCacheTarget> ConnectAsync(IEnumerable<string> endpoints, int connections, int keys, int? multiplexed = null,
+        bool inline = false)
     {
         var servers = endpoints.Select(e => e.Split(':') is [var host, var port]
             ? (host, int.Parse(port, CultureInfo.InvariantCulture))
@@ -77,10 +79,17 @@ internal sealed class FrozenCacheTarget(Aggregator aggregator, int keys) : IFeed
         {
             aggregator.MultiplexedConnections = count;
         }
+
+        aggregator.InlineCompletions = inline;
 #else
         if (multiplexed is not null)
         {
             throw new ArgumentException("--fc-multiplexed needs the client built from source (-p:FrozenCacheRoot=...)");
+        }
+
+        if (inline)
+        {
+            throw new ArgumentException("--fc-inline needs the client built from source (-p:FrozenCacheRoot=...)");
         }
 #endif
         string[] secondary = keys == 2 ? ["customer"] : ["customer", "day"];
