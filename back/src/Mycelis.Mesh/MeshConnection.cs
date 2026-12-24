@@ -13,7 +13,7 @@ namespace Mycelis.Mesh;
 internal sealed class MeshConnection : IDisposable
 {
     private readonly TcpClient client;
-    private readonly NetworkStream stream;
+    private readonly Stream stream;
     private readonly FrameWriter writer;
     private readonly MeshClientOptions options;
     private readonly ConcurrentDictionary<uint, Waiter> waiters = new();
@@ -101,12 +101,12 @@ internal sealed class MeshConnection : IDisposable
         }
     }
 
-    private MeshConnection(NodeAddress node, TcpClient client, object generation, MeshClientOptions options)
+    private MeshConnection(NodeAddress node, TcpClient client, Stream stream, object generation, MeshClientOptions options)
     {
         Node = node;
         this.client = client;
         this.options = options;
-        stream = client.GetStream();
+        this.stream = stream;
         writer = new FrameWriter(stream, Fail);
         Generation = generation;
         sweeper = new Timer(static state => ((MeshConnection)state!).Sweep(), this, SweepInterval, SweepInterval);
@@ -127,20 +127,25 @@ internal sealed class MeshConnection : IDisposable
     public static async Task<MeshConnection> OpenAsync(NodeAddress node, object generation, MeshClientOptions options, CancellationToken cancellationToken)
     {
         var client = new TcpClient(node.Address.AddressFamily) { NoDelay = true };
+        Stream? stream = null;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(options.ConnectTimeout);
             await client.ConnectAsync(node.ToEndPoint(), timeout.Token).ConfigureAwait(false);
-            await MessageFraming.WriteAsync(client.GetStream(), Handshake.CreateClient(), timeout.Token).ConfigureAwait(false);
+            stream = options.UseTls
+                ? await MeshTls.ConnectAsClientAsync(client.GetStream(), node, timeout.Token).ConfigureAwait(false)
+                : client.GetStream();
+            await MessageFraming.WriteAsync(stream, Handshake.CreateClient(), timeout.Token).ConfigureAwait(false);
         }
         catch
         {
+            stream?.Dispose();
             client.Dispose();
             throw;
         }
 
-        var connection = new MeshConnection(node, client, generation, options);
+        var connection = new MeshConnection(node, client, stream, generation, options);
         _ = connection.ReadLoopAsync();
         return connection;
     }
@@ -226,6 +231,10 @@ internal sealed class MeshConnection : IDisposable
             while (true)
             {
                 var frame = await input.ReadTaggedAsync(limit).ConfigureAwait(false) ?? throw new IOException($"{Node} closed the connection.");
+                if (frame.Kind == (byte)MessageKind.Refused)
+                {
+                    throw new IOException(System.Text.Encoding.UTF8.GetString(frame.Body)); // The node's reason; Fail names the node.
+                }
                 if (!options.InlineCompletions)
                 {
                     Complete(frame, inline: false);
@@ -299,6 +308,7 @@ internal sealed class MeshConnection : IDisposable
     {
         failure ??= ex;
         sweeper.Dispose();
+        stream.Dispose();
         client.Dispose();
         foreach (var waiter in waiters.Values)
         {

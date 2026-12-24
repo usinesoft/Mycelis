@@ -133,11 +133,11 @@ internal sealed class MycelisTarget : IFeedTarget
 
     public string Name => $"Mycelis, {keys} keys{(cache.ReadFromReplicas ? ", replica reads" : "")}";
 
-    public static async Task<MycelisTarget> ConnectAsync(IEnumerable<string> endpoints, int connections, bool replicaReads = false, int keys = 3)
+    public static async Task<MycelisTarget> ConnectAsync(IEnumerable<string> endpoints, int connections, bool replicaReads = false, int keys = 3, bool tls = false)
     {
         var mesh = new MeshClient(
             [.. endpoints.Select(NodeAddress.Parse)],
-            new MeshClientOptions { PoolSize = connections, RequestTimeout = TimeSpan.FromSeconds(30) });
+            new MeshClientOptions { PoolSize = connections, RequestTimeout = TimeSpan.FromSeconds(30), UseTls = tls });
         await mesh.ConnectAsync().ConfigureAwait(false);
         var target = new MycelisTarget(mesh, replicaReads, keys);
 

@@ -48,10 +48,10 @@ internal sealed class PeerCounters
 }
 
 /// <summary>One bidirectional TCP connection to a peer, whichever side opened it.</summary>
+/// <param name="stream">The connection's stream: the socket's, or TLS over it (<see cref="MeshTls"/>).</param>
 /// <param name="live">Whether this node is active now: its frames then carry <see cref="MessageFraming.LiveFlag"/>.</param>
-internal sealed class PeerConnection(NodeAddress remote, TcpClient client, ConnectionDirection direction, PeerCounters counters, Func<bool> live)
+internal sealed class PeerConnection(NodeAddress remote, TcpClient client, Stream stream, ConnectionDirection direction, PeerCounters counters, Func<bool> live)
 {
-    private readonly NetworkStream stream = client.GetStream();
     private readonly SemaphoreSlim writeLock = new(1, 1);
     private readonly CancellationTokenSource closed = new();
     private int isClosed;
@@ -105,6 +105,7 @@ internal sealed class PeerConnection(NodeAddress remote, TcpClient client, Conne
         }
 
         closed.Cancel();
+        stream.Dispose();
         client.Dispose();
     }
 }

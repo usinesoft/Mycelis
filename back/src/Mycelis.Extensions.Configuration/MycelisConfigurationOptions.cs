@@ -49,6 +49,12 @@ public sealed class MycelisConfigurationOptions
     /// <summary>The application's rack (optional); see <see cref="Datacenter"/>.</summary>
     public string? Rack { get; set; }
 
+    /// <summary>
+    /// Connect with TLS (<see cref="MeshClientOptions.UseTls"/>): required when the store's mesh uses it. Ignored when
+    /// <see cref="Client"/> or <see cref="ClientOptions"/> is given.
+    /// </summary>
+    public bool UseTls { get; set; }
+
     /// <summary>A client to use instead of one created from <see cref="Endpoints"/>; not disposed by the provider.</summary>
     public IMeshClient? Client { get; set; }
 
@@ -65,7 +71,8 @@ public sealed class MycelisConfigurationOptions
     /// <summary>
     /// Reads the options from a configuration section (e.g. <c>Mycelis</c> in appsettings.json): <c>Endpoints</c> and
     /// <c>Collections</c> as arrays or comma-separated strings, <c>Optional</c>, <c>LoadTimeout</c>,
-    /// <c>ReloadInterval</c> (TimeSpan text such as <c>00:00:30</c>), <c>CacheFile</c>, <c>Datacenter</c> and <c>Rack</c>.
+    /// <c>ReloadInterval</c> (TimeSpan text such as <c>00:00:30</c>), <c>CacheFile</c>, <c>Datacenter</c>, <c>Rack</c>
+    /// and <c>UseTls</c>.
     /// Missing values keep their defaults.
     /// </summary>
     /// <exception cref="FormatException">A value can not be parsed.</exception>
@@ -84,6 +91,11 @@ public sealed class MycelisConfigurationOptions
         CacheFile = section["CacheFile"] ?? CacheFile;
         Datacenter = section["Datacenter"] ?? Datacenter;
         Rack = section["Rack"] ?? Rack;
+        if (section["UseTls"] is { } useTls)
+        {
+            UseTls = bool.Parse(useTls);
+        }
+
         return this;
     }
 

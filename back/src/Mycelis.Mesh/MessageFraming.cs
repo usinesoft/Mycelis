@@ -271,4 +271,10 @@ internal enum MessageKind : byte
 
     /// <summary>Master to node: request id + status + version + body.</summary>
     ProductAck = 34,
+
+    /// <summary>
+    /// Node to client, instead of an answer, before it closes the connection: request id 0 + why (UTF-8), such as a
+    /// client without TLS on a mesh that uses it.
+    /// </summary>
+    Refused = 35,
 }

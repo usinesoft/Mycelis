@@ -18,11 +18,12 @@ public static class ShellHost
             Console.WriteLine($"""
                 Interactive client for a Mycelis mesh.
 
-                Usage: {programName} [--datacenter=<name>] [--rack=<name>] <host:port> [<host:port>...]
+                Usage: {programName} [--tls] [--datacenter=<name>] [--rack=<name>] <host:port> [<host:port>...]
 
                 Connects to the first available node (mesh TCP port, e.g. localhost:6100) and reads commands
                 from the console, or from standard input when it is redirected. Type 'help' for the commands.
                 With --datacenter (and --rack) it moves to an active node in the same datacenter (and rack).
+                --tls connects with TLS, required by a mesh that uses it (the nodes' certificate is not checked).
                 """);
             return args.Length == 0 ? 1 : 0;
         }
@@ -34,6 +35,12 @@ public static class ShellHost
             if (endpoint.StartsWith("--datacenter=", StringComparison.OrdinalIgnoreCase))
             {
                 clientOptions.Datacenter = endpoint["--datacenter=".Length..];
+                continue;
+            }
+
+            if (endpoint.Equals("--tls", StringComparison.OrdinalIgnoreCase))
+            {
+                clientOptions.UseTls = true;
                 continue;
             }
 

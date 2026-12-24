@@ -20,6 +20,9 @@ internal sealed class TestMesh : IAsyncDisposable
     private readonly Dictionary<NodeAddress, NodeLocation> locations = [];
     private readonly TimeSpan? markerRetention;
 
+    // TLS per node address, when given.
+    private readonly Dictionary<NodeAddress, MeshTlsOptions> tls = [];
+
     private TestMesh(
         IReadOnlyList<NodeAddress> addresses,
         string? storageRoot,
@@ -27,7 +30,8 @@ internal sealed class TestMesh : IAsyncDisposable
         IReadOnlyList<NodeLocation>? locations = null,
         IReadOnlyList<int>? outboundOnly = null,
         Func<string, MeshStorage>? storageFactory = null,
-        TimeSpan? markerRetention = null)
+        TimeSpan? markerRetention = null,
+        IReadOnlyList<MeshTlsOptions?>? tls = null)
     {
         this.markerRetention = markerRetention;
         this.storageFactory = storageFactory ?? (directory => new JsonFileMeshStorage(directory));
@@ -41,6 +45,14 @@ internal sealed class TestMesh : IAsyncDisposable
             this.locations[inventory.Nodes.Order().ElementAt(i)] = locations![i];
         }
 
+        for (var i = 0; i < (tls?.Count ?? 0); i++)
+        {
+            if (tls![i] is { } options)
+            {
+                this.tls[inventory.Nodes.Order().ElementAt(i)] = options;
+            }
+        }
+
         nodes = [.. inventory.Nodes.Select(CreateNode)];
     }
 
@@ -52,7 +64,8 @@ internal sealed class TestMesh : IAsyncDisposable
         var storage = StorageRoot is null ? null : storageFactory(Path.Combine(StorageRoot, address.Port.ToString(System.Globalization.CultureInfo.InvariantCulture)));
         var options = Options;
         var hasLocation = locations.TryGetValue(address, out var location);
-        if (hasLocation || markerRetention is not null)
+        var hasTls = tls.TryGetValue(address, out var tlsOptions);
+        if (hasLocation || hasTls || markerRetention is not null)
         {
             options = new MeshOptions
             {
@@ -67,6 +80,7 @@ internal sealed class TestMesh : IAsyncDisposable
                 Datacenter = location?.Datacenter,
                 Rack = location?.Rack,
                 MarkerRetention = markerRetention ?? Options.MarkerRetention,
+                Tls = tlsOptions ?? new MeshTlsOptions(),
             };
         }
 
@@ -120,6 +134,7 @@ internal sealed class TestMesh : IAsyncDisposable
     /// <param name="locations">If given, the datacenter and rack of the node of each rank.</param>
     /// <param name="outboundOnly">Ranks of the nodes that only open connections.</param>
     /// <param name="storageFactory">The storage of a node's directory; default <see cref="JsonFileMeshStorage"/>.</param>
+    /// <param name="tls">If given, the TLS options of the node of each rank (null: none).</param>
     public static TestMesh Create(
         int count,
         string? storageRoot = null,
@@ -127,8 +142,9 @@ internal sealed class TestMesh : IAsyncDisposable
         IReadOnlyList<NodeLocation>? locations = null,
         IReadOnlyList<int>? outboundOnly = null,
         Func<string, MeshStorage>? storageFactory = null,
-        TimeSpan? markerRetention = null) =>
-        new([.. FreeLoopbackPorts(count).Select(port => new NodeAddress(IPAddress.Loopback, port))], storageRoot, product, locations, outboundOnly, storageFactory, markerRetention);
+        TimeSpan? markerRetention = null,
+        IReadOnlyList<MeshTlsOptions?>? tls = null) =>
+        new([.. FreeLoopbackPorts(count).Select(port => new NodeAddress(IPAddress.Loopback, port))], storageRoot, product, locations, outboundOnly, storageFactory, markerRetention, tls);
 
     /// <summary>Whether two nodes can be connected (not both outbound-only).</summary>
     public bool CanConnect(MeshNode a, MeshNode b) => !(inventory.OutboundOnly.Contains(a.Self) && inventory.OutboundOnly.Contains(b.Self));

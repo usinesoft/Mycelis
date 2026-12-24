@@ -20,6 +20,9 @@
     -Locations gives the nodes a datacenter and rack, as "datacenter/rack" (either part may be empty), node i taking
     entry i modulo their count. A client started with --datacenter=<name> [--rack=<name>] moves to the closest node.
 
+    -Certificate gives every node the same PFX certificate: the mesh then uses TLS (Mesh:Tls), and clients must
+    connect with --tls. -CertificatePassword is passed to the nodes in the Mesh__Tls__Password environment variable.
+
     Each node saves its metadata and data under .mesh-data/ (kept between runs; -Fresh deletes it first).
     With -Config the nodes run the configuration store (mycelis-config-server, data in .mesh-data-config/);
     use the mycelis-config client against them.
@@ -34,6 +37,8 @@
     ./scripts/run-mesh.ps1 -Nodes 5 -Config
 .EXAMPLE
     ./scripts/run-mesh.ps1 -Nodes 4 -Locations dc1/r1, dc1/r2, dc2/r1, dc2/r2
+.EXAMPLE
+    ./scripts/run-mesh.ps1 -Certificate C:\certs\mesh.pfx -CertificatePassword secret
 #>
 [CmdletBinding()]
 param(
@@ -53,7 +58,11 @@ param(
     # Delete the saved metadata and data first: the mesh starts empty.
     [switch]$Fresh,
     # Run the configuration store (mycelis-config-server) instead of the plain mesh; its data goes to .mesh-data-config/.
-    [switch]$Config
+    [switch]$Config,
+    # PFX certificate shared by every node: TLS on every connection (clients need --tls).
+    [string]$Certificate,
+    # Password of the PFX file.
+    [string]$CertificatePassword
 )
 
 $ErrorActionPreference = 'Stop'
@@ -139,9 +148,13 @@ function Show-Status {
     }
 }
 
+# Inherited by the nodes started below, so the password is not on their command line.
+if ($CertificatePassword) { $env:Mesh__Tls__Password = $CertificatePassword }
+
 try {
     foreach ($n in $meshNodes) {
         $nodeArgs = @("--Urls=$($n.Url)", '--Mesh:Host=localhost', "--Mesh:Port=$($n.MeshPort)", "--Mesh:DataDirectory=`"$dataDir`"") + $inventoryArgs
+        if ($Certificate) { $nodeArgs += "--Mesh:Tls:Certificate=`"$((Resolve-Path $Certificate).Path)`"" }
         if ($n.Location) {
             $datacenter, $rack = $n.Location -split '/', 2
             if ($datacenter) { $nodeArgs += "--Mesh:Datacenter=$datacenter" }

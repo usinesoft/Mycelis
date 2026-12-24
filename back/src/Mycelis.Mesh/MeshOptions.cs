@@ -20,6 +20,12 @@ public sealed class MeshOptions
     /// <summary>The rack this node runs in (optional): after the datacenter, a client prefers a node in its own rack.</summary>
     public string? Rack { get; set; }
 
+    /// <summary>
+    /// TLS on every connection, set the same on every node (<see cref="MeshTlsOptions"/>): a node accepts a peer only
+    /// with the same certificate, and clients must use TLS (<see cref="MeshClientOptions.UseTls"/>).
+    /// </summary>
+    public MeshTlsOptions Tls { get; set; } = new();
+
     /// <summary>All nodes of the mesh (this node may be included or not).</summary>
     public List<NodeEndpointOptions> Nodes { get; set; } = [];
 

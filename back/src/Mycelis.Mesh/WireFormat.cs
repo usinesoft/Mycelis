@@ -62,5 +62,6 @@ internal static class WireFormat
 
     /// <summary>Exceptions that mean "this connection failed", as opposed to programming errors.</summary>
     public static bool IsConnectionError(Exception ex) =>
-        ex is IOException or SocketException or OperationCanceledException or ObjectDisposedException or InvalidDataException;
+        ex is IOException or SocketException or OperationCanceledException or ObjectDisposedException or InvalidDataException
+            or System.Security.Authentication.AuthenticationException;
 }

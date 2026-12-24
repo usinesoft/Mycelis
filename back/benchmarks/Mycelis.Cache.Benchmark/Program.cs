@@ -9,6 +9,7 @@
 //   --value N         average value size in bytes (default 200, uniform from N/2 to 3N/2)
 //   --concurrency N   requests in flight (default 64; Redis: one multiplexed connection for reads)
 //   --connections N   Mycelis: connections per node, each carrying many requests at once (default 4)
+//   --tls             Mycelis: connect with TLS (required by a mesh that uses it, Mesh:Tls)
 //   --seconds N       duration of each run (default 10)
 //   --batch N         items per load batch (default 1000)
 //   --no-load         skip the load (the data is already there)
@@ -52,7 +53,7 @@ if (options.Target != "frozencache")
 }
 await using ITarget target = options.Target switch
 {
-    "mycelis" => await MycelisTarget.ConnectAsync(await ResolveAsync(options.Endpoints), options.Connections, options.ReplicaReads, options.Keys),
+    "mycelis" => await MycelisTarget.ConnectAsync(await ResolveAsync(options.Endpoints), options.Connections, options.ReplicaReads, options.Keys, options.Tls),
     "redis" => await RedisTarget.ConnectAsync(
         options.Endpoints, Environment.GetEnvironmentVariable("REDIS_PASSWORD"), options.RedisWait, options.ReplicaReads, options.RedisConnections, options.Ranges),
     "frozencache" => await FrozenCacheTarget.ConnectAsync(options.Endpoints, options.Concurrency, options.Keys, options.FrozenCacheMultiplexed),
@@ -273,7 +274,7 @@ internal sealed class Data(int items, int valueSize)
 
 internal sealed record Options(
     string Target, string[] Endpoints, int Items, int ValueSize, int Concurrency, int Seconds, int Batch, bool Load, bool ReplicaReads, int Keys, bool Feed,
-    int RedisWait, int RedisConnections, int GetMany, int Connections, bool Ranges = true, int? FrozenCacheMultiplexed = null)
+    int RedisWait, int RedisConnections, int GetMany, int Connections, bool Ranges = true, int? FrozenCacheMultiplexed = null, bool Tls = false)
 {
     public static Options Parse(string[] args)
     {
@@ -295,6 +296,7 @@ internal sealed record Options(
                 "--replica-reads" => options with { ReplicaReads = true },
                 "--feed" => options with { Feed = true },
                 "--no-ranges" => options with { Ranges = false },
+                "--tls" => options with { Tls = true },
                 "--redis-wait" => options with { RedisWait = Int() },
                 "--connections" => options with { Connections = Int() },
                 "--fc-multiplexed" => options with { FrozenCacheMultiplexed = Int() },

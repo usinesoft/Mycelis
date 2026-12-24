@@ -9,6 +9,13 @@ public sealed class MeshClientOptions
     /// <summary>Time allowed for a TCP connect plus handshake to one node.</summary>
     public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(2);
 
+    /// <summary>
+    /// Connect with TLS: required by a mesh that uses it (<see cref="MeshOptions.Tls"/>; a node refuses a client without
+    /// it), refused by one that does not. The nodes' certificate is not checked: the traffic is encrypted, but the
+    /// client does not prove which mesh it reached.
+    /// </summary>
+    public bool UseTls { get; set; }
+
     /// <summary>Time allowed for a node to answer a request.</summary>
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(5);
 

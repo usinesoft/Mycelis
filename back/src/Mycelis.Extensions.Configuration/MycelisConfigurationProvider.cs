@@ -250,6 +250,7 @@ public sealed class MycelisConfigurationProvider : ConfigurationProvider, IDispo
                 HealthCheckInterval = located ? TimeSpan.FromSeconds(10) : TimeSpan.Zero,
                 Datacenter = options.Datacenter,
                 Rack = options.Rack,
+                UseTls = options.UseTls,
             });
         }
 

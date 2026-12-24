@@ -1,7 +1,9 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Text;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -48,6 +50,12 @@ public sealed partial class MeshNode : IAsyncDisposable
 
     private MeshTopology topology;
     private TcpListener? listener;
+
+    /// <summary>TLS of every connection (<see cref="MeshOptions.Tls"/>), loaded at <see cref="Start"/>; null without.</summary>
+    private MeshTls? tls;
+
+    /// <summary>The last TLS failure logged per peer, so a connect retried every second logs it once.</summary>
+    private readonly ConcurrentDictionary<NodeAddress, string> tlsFailures = new();
     private Task acceptLoop = Task.CompletedTask;
     private Task connectLoop = Task.CompletedTask;
     private Task heartbeatLoop = Task.CompletedTask;
@@ -118,6 +126,9 @@ public sealed partial class MeshNode : IAsyncDisposable
     public event EventHandler<NodeStateChangedEventArgs>? NodeStateChanged;
 
     public NodeAddress Self { get; }
+
+    /// <summary>Whether the node's connections use TLS (<see cref="MeshOptions.Tls"/>), once started.</summary>
+    public bool UsesTls => tls is not null;
 
     /// <summary>Where this node runs (<see cref="MeshOptions.Datacenter"/>, <see cref="MeshOptions.Rack"/>), sent in its heartbeats.</summary>
     public NodeLocation Location { get; }
@@ -633,6 +644,16 @@ public sealed partial class MeshNode : IAsyncDisposable
             throw new InvalidOperationException("The mesh node can only be started once.");
         }
 
+        tls = MeshTls.Create(options.Tls);
+        if (tls is not null)
+        {
+            logger.LogInformation("TLS on: certificate {Thumbprint}, valid until {NotAfter:yyyy-MM-dd}", tls.Thumbprint, tls.NotAfter);
+            if (tls.NotAfter < DateTime.Now.AddDays(30))
+            {
+                logger.LogWarning("The mesh certificate expires on {NotAfter:yyyy-MM-dd} (not checked between nodes, but replace it in time)", tls.NotAfter);
+            }
+        }
+
         Restore();
         startTimestamp = timeProvider.GetTimestamp();
         listener = new TcpListener(Self.ToEndPoint());
@@ -705,6 +726,7 @@ public sealed partial class MeshNode : IAsyncDisposable
         }
 
         storage?.Dispose();
+        tls?.Dispose();
         logger.LogInformation("Mesh node {Self} stopped", Self);
     }
 
@@ -859,48 +881,144 @@ public sealed partial class MeshNode : IAsyncDisposable
 
     private async Task AcceptPeerAsync(TcpClient client, CancellationToken cancellationToken)
     {
+        Stream? stream = null;
         try
         {
             client.NoDelay = true;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(options.ConnectTimeout);
 
-            var hello = await MessageFraming.ReadAsync(client.GetStream(), Handshake.MaxSize, timeout.Token).ConfigureAwait(false);
+            // TLS or not is seen from the first bytes, before the handshake frame tells a peer from a client.
+            var startsWithTls = await MeshTls.StartsWithTlsAsync(client.Client, timeout.Token).ConfigureAwait(false);
+            if (startsWithTls is null)
+            {
+                client.Dispose();
+                return;
+            }
+
+            if (startsWithTls.Value && tls is null)
+            {
+                logger.LogWarning("Rejected a TLS connection from {EndPoint}: this node does not use TLS (Mesh:Tls)", client.Client.RemoteEndPoint);
+                client.Dispose();
+                return;
+            }
+
+            stream = startsWithTls.Value ? await tls!.AcceptAsync(client.GetStream(), timeout.Token).ConfigureAwait(false) : client.GetStream();
+            var hello = await MessageFraming.ReadAsync(stream, Handshake.MaxSize, timeout.Token).ConfigureAwait(false);
             if (hello is not null && Handshake.IsClient(hello, out var multiplexed))
             {
-                ServeClient(client, multiplexed);
+                if (tls is not null && !startsWithTls.Value)
+                {
+                    logger.LogInformation("Refused client {EndPoint}: it connected without TLS, which this mesh uses", client.Client.RemoteEndPoint);
+                    await RefuseClientAsync(client, multiplexed, "This mesh uses TLS: connect with TLS (MeshClientOptions.UseTls, --tls in the CLIs).").ConfigureAwait(false);
+                    return;
+                }
+
+                ServeClient(client, stream, multiplexed);
                 return;
             }
 
             if (hello is null || !Handshake.TryParse(hello, out var remote))
             {
                 logger.LogWarning("Rejected connection from {EndPoint}: invalid handshake", client.Client.RemoteEndPoint);
-                client.Dispose();
+                Close();
                 return;
             }
 
             if (remote == Self || Topology.RankOf(remote) < 0)
             {
                 logger.LogWarning("Rejected connection from {Remote}: not in the node inventory", remote);
-                client.Dispose();
+                Close();
                 return;
             }
 
-            Register(remote, client, ConnectionDirection.Incoming);
+            if (tls is not null && !startsWithTls.Value)
+            {
+                LogTlsFailure(remote, "it connected without TLS, which this mesh uses (Mesh:Tls on every node)");
+                Close();
+                return;
+            }
+
+            if (tls is not null && !tls.IsMeshCertificate(((SslStream)stream).RemoteCertificate))
+            {
+                LogTlsFailure(remote, "it presented no certificate (the same Mesh:Tls certificate on every node)");
+                Close();
+                return;
+            }
+
+            tlsFailures.TryRemove(remote, out _);
+            Register(remote, client, stream, ConnectionDirection.Incoming);
         }
         catch (Exception ex) when (IsConnectionError(ex))
         {
-            logger.LogDebug(ex, "Incoming connection failed during handshake");
+            if (ex is System.Security.Authentication.AuthenticationException)
+            {
+                // A peer with another certificate (or a client that gave one) fails here: its address is not known yet.
+                logger.LogWarning("TLS handshake with {EndPoint} failed: {Reason}", client.Client.RemoteEndPoint, ex.Message);
+            }
+            else
+            {
+                logger.LogDebug(ex, "Incoming connection failed during handshake");
+            }
+
+            Close();
+        }
+
+        void Close()
+        {
+            stream?.Dispose();
             client.Dispose();
         }
     }
 
-    private void ServeClient(TcpClient client, bool multiplexed)
+    /// <summary>
+    /// Tells a client why it is refused (a <see cref="MessageKind.Refused"/> frame for a multiplexed client, which reads
+    /// it instead of its first answer), then closes: its own writes are drained first, so the closing does not reset the
+    /// connection before the client read the reason.
+    /// </summary>
+    private async Task RefuseClientAsync(TcpClient client, bool multiplexed, string reason)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(options.ConnectTimeout);
+            var stream = client.GetStream();
+            if (multiplexed)
+            {
+                await MessageFraming.WriteAsync(stream, MessageKind.Refused, (byte[])[0, 0, 0, 0, .. Encoding.UTF8.GetBytes(reason)], timeout.Token).ConfigureAwait(false);
+            }
+
+            client.Client.Shutdown(SocketShutdown.Send);
+            var drain = new byte[4096];
+            while (await stream.ReadAsync(drain, timeout.Token).ConfigureAwait(false) > 0)
+            {
+            }
+        }
+        catch (Exception ex) when (IsConnectionError(ex))
+        {
+        }
+        finally
+        {
+            client.Dispose();
+        }
+    }
+
+    /// <summary>Logs a TLS problem with <paramref name="peer"/> once while it stays the same (connects are retried every second).</summary>
+    private void LogTlsFailure(NodeAddress peer, string reason)
+    {
+        if (!tlsFailures.TryGetValue(peer, out var last) || last != reason)
+        {
+            tlsFailures[peer] = reason;
+            logger.LogWarning("Rejected node {Peer}: {Reason}", peer, reason);
+        }
+    }
+
+    private void ServeClient(TcpClient client, Stream stream, bool multiplexed)
     {
         lock (sync)
         {
             if (lifetime.IsCancellationRequested)
             {
+                stream.Dispose();
                 client.Dispose();
                 return;
             }
@@ -911,7 +1029,7 @@ public sealed partial class MeshNode : IAsyncDisposable
                 async () =>
                 {
                     await registered.Task.ConfigureAwait(false);
-                    await ClientLoopAsync(client, multiplexed).ConfigureAwait(false);
+                    await ClientLoopAsync(client, stream, multiplexed).ConfigureAwait(false);
                 },
                 CancellationToken.None);
             registered.SetResult();
@@ -932,13 +1050,12 @@ public sealed partial class MeshNode : IAsyncDisposable
     /// as they are ready, those ready together in one write (<see cref="FrameWriter"/>). An older client's requests run
     /// one at a time.
     /// </summary>
-    private async Task ClientLoopAsync(TcpClient client, bool multiplexed)
+    private async Task ClientLoopAsync(TcpClient client, Stream stream, bool multiplexed)
     {
         var endPoint = client.Client.RemoteEndPoint;
-        logger.LogInformation("Client {EndPoint} connected", endPoint);
+        logger.LogInformation("Client {EndPoint} connected{Tls}", endPoint, stream is SslStream ? " (TLS)" : "");
         try
         {
-            var stream = client.GetStream();
             var input = new FrameReader(stream);
             var writer = multiplexed ? new FrameWriter(stream, _ => client.Dispose()) : null;
             var inFlight = multiplexed ? new RequestGate(ClientRequestsInFlight) : null;
@@ -1020,6 +1137,7 @@ public sealed partial class MeshNode : IAsyncDisposable
         finally
         {
             clients.TryRemove(client, out _);
+            await stream.DisposeAsync().ConfigureAwait(false);
             client.Dispose();
             logger.LogInformation("Client {EndPoint} disconnected", endPoint);
         }
@@ -1137,18 +1255,30 @@ public sealed partial class MeshNode : IAsyncDisposable
     private async Task ConnectAsync(NodeAddress peer, CancellationToken cancellationToken)
     {
         var client = new TcpClient(peer.Address.AddressFamily) { NoDelay = true };
+        Stream? stream = null;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(options.ConnectTimeout);
 
             await client.ConnectAsync(peer.ToEndPoint(), timeout.Token).ConfigureAwait(false);
-            await MessageFraming.WriteAsync(client.GetStream(), Handshake.Create(Self), timeout.Token).ConfigureAwait(false);
-            Register(peer, client, ConnectionDirection.Outgoing);
+            stream = tls is null ? client.GetStream() : await tls.ConnectAsync(client.GetStream(), peer, timeout.Token).ConfigureAwait(false);
+            await MessageFraming.WriteAsync(stream, Handshake.Create(Self), timeout.Token).ConfigureAwait(false);
+            tlsFailures.TryRemove(peer, out _);
+            Register(peer, client, stream, ConnectionDirection.Outgoing);
         }
         catch (Exception ex) when (IsConnectionError(ex))
         {
-            logger.LogDebug("Could not connect to {Peer}: {Reason}", peer, ex.Message);
+            if (ex is System.Security.Authentication.AuthenticationException)
+            {
+                LogTlsFailure(peer, $"TLS handshake failed ({ex.Message}): the same Mesh:Tls certificate on every node?");
+            }
+            else
+            {
+                logger.LogDebug("Could not connect to {Peer}: {Reason}", peer, ex.Message);
+            }
+
+            stream?.Dispose();
             client.Dispose();
         }
     }
@@ -1161,9 +1291,9 @@ public sealed partial class MeshNode : IAsyncDisposable
         }
     }
 
-    private void Register(NodeAddress remote, TcpClient client, ConnectionDirection direction)
+    private void Register(NodeAddress remote, TcpClient client, Stream stream, ConnectionDirection direction)
     {
-        var connection = new PeerConnection(remote, client, direction, counters.GetOrAdd(remote, _ => new PeerCounters()), () => IsActive);
+        var connection = new PeerConnection(remote, client, stream, direction, counters.GetOrAdd(remote, _ => new PeerCounters()), () => IsActive);
         PeerConnection? previous;
 
         lock (sync)
