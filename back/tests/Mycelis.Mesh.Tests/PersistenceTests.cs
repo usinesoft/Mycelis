@@ -204,7 +204,7 @@ public class MeshPersistenceTests(bool log)
     private static string CollectionsDirectory(TestMesh mesh, MeshNode node) =>
         Path.Combine(mesh.StorageRoot!, node.Self.Port.ToString(CultureInfo.InvariantCulture), "collections");
 
-    [Test, CancelAfter(30_000)]
+    [Test, CancelAfter(60_000)] // 3 x 6 MB copied page by page: a CI Windows runner was still copying after 30 s
     public async Task A_node_back_without_its_data_becomes_master_only_once_it_holds_it_and_nothing_is_lost(CancellationToken cancellationToken)
     {
         // Seen in a 3-node cache test: a node that came back knowing the collections but holding none of their data got
