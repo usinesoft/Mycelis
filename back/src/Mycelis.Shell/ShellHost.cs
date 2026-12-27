@@ -18,23 +18,31 @@ public static class ShellHost
             Console.WriteLine($"""
                 Interactive client for a Mycelis mesh.
 
-                Usage: {programName} [--tls] [--datacenter=<name>] [--rack=<name>] <host:port> [<host:port>...]
+                Usage: {programName} [--tls] [--token=<token>] [--datacenter=<name>] [--rack=<name>] <host:port> [<host:port>...]
 
                 Connects to the first available node (mesh TCP port, e.g. localhost:6100) and reads commands
                 from the console, or from standard input when it is redirected. Type 'help' for the commands.
                 With --datacenter (and --rack) it moves to an active node in the same datacenter (and rack).
                 --tls connects with TLS, required by a mesh that uses it (the nodes' certificate is not checked).
+                --token gives the client's token in a mesh with an access list ('access' command), else the
+                environment variable MYCELIS_TOKEN does. Prefer the variable: a command line can be seen by others.
                 """);
             return args.Length == 0 ? 1 : 0;
         }
 
-        var clientOptions = new MeshClientOptions();
+        var clientOptions = new MeshClientOptions { Token = NullIfEmpty(Environment.GetEnvironmentVariable("MYCELIS_TOKEN")) };
         List<NodeAddress> nodes = [];
         foreach (var endpoint in args)
         {
             if (endpoint.StartsWith("--datacenter=", StringComparison.OrdinalIgnoreCase))
             {
                 clientOptions.Datacenter = endpoint["--datacenter=".Length..];
+                continue;
+            }
+
+            if (endpoint.StartsWith("--token=", StringComparison.OrdinalIgnoreCase))
+            {
+                clientOptions.Token = NullIfEmpty(endpoint["--token=".Length..]);
                 continue;
             }
 
@@ -101,4 +109,6 @@ public static class ShellHost
         await shell.RunAsync(CancellationToken.None).ConfigureAwait(false);
         return 0;
     }
+
+    private static string? NullIfEmpty(string? text) => string.IsNullOrWhiteSpace(text) ? null : text.Trim();
 }

@@ -135,7 +135,7 @@ internal sealed class MycelisTarget : IFeedTarget
     {
         var mesh = new MeshClient(
             [.. endpoints.Select(NodeAddress.Parse)],
-            new MeshClientOptions { PoolSize = connections, RequestTimeout = TimeSpan.FromSeconds(30), UseTls = tls });
+            new MeshClientOptions { PoolSize = connections, RequestTimeout = TimeSpan.FromSeconds(30), UseTls = tls, Token = Environment.GetEnvironmentVariable("MYCELIS_TOKEN") });
         await mesh.ConnectAsync().ConfigureAwait(false);
         var target = new MycelisTarget(mesh, replicaReads, keys);
 

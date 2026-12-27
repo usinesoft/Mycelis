@@ -55,6 +55,13 @@ public sealed class MycelisConfigurationOptions
     /// </summary>
     public bool UseTls { get; set; }
 
+    /// <summary>
+    /// The application's token in a store with an access list (<see cref="MeshClientOptions.Token"/>, role read at
+    /// least). Best from the environment (<c>Mycelis__Token</c>), not from a file in the repository. Ignored when
+    /// <see cref="Client"/> or <see cref="ClientOptions"/> is given.
+    /// </summary>
+    public string? Token { get; set; }
+
     /// <summary>A client to use instead of one created from <see cref="Endpoints"/>; not disposed by the provider.</summary>
     public IMeshClient? Client { get; set; }
 
@@ -72,7 +79,7 @@ public sealed class MycelisConfigurationOptions
     /// Reads the options from a configuration section (e.g. <c>Mycelis</c> in appsettings.json): <c>Endpoints</c> and
     /// <c>Collections</c> as arrays or comma-separated strings, <c>Optional</c>, <c>LoadTimeout</c>,
     /// <c>ReloadInterval</c> (TimeSpan text such as <c>00:00:30</c>), <c>CacheFile</c>, <c>Datacenter</c>, <c>Rack</c>
-    /// and <c>UseTls</c>.
+    /// <c>UseTls</c> and <c>Token</c>.
     /// Missing values keep their defaults.
     /// </summary>
     /// <exception cref="FormatException">A value can not be parsed.</exception>
@@ -91,6 +98,7 @@ public sealed class MycelisConfigurationOptions
         CacheFile = section["CacheFile"] ?? CacheFile;
         Datacenter = section["Datacenter"] ?? Datacenter;
         Rack = section["Rack"] ?? Rack;
+        Token = section["Token"] ?? Token;
         if (section["UseTls"] is { } useTls)
         {
             UseTls = bool.Parse(useTls);

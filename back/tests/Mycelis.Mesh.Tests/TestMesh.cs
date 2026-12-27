@@ -23,6 +23,9 @@ internal sealed class TestMesh : IAsyncDisposable
     // TLS per node address, when given.
     private readonly Dictionary<NodeAddress, MeshTlsOptions> tls = [];
 
+    // Nodes started (again) with MeshOptions.OpenAccess.
+    private readonly HashSet<NodeAddress> openAccess = [];
+
     private TestMesh(
         IReadOnlyList<NodeAddress> addresses,
         string? storageRoot,
@@ -65,7 +68,7 @@ internal sealed class TestMesh : IAsyncDisposable
         var options = Options;
         var hasLocation = locations.TryGetValue(address, out var location);
         var hasTls = tls.TryGetValue(address, out var tlsOptions);
-        if (hasLocation || hasTls || markerRetention is not null)
+        if (hasLocation || hasTls || markerRetention is not null || openAccess.Contains(address))
         {
             options = new MeshOptions
             {
@@ -81,6 +84,7 @@ internal sealed class TestMesh : IAsyncDisposable
                 Rack = location?.Rack,
                 MarkerRetention = markerRetention ?? Options.MarkerRetention,
                 Tls = tlsOptions ?? new MeshTlsOptions(),
+                OpenAccess = openAccess.Contains(address),
             };
         }
 
@@ -103,6 +107,19 @@ internal sealed class TestMesh : IAsyncDisposable
     {
         await nodes[rank].DisposeAsync();
         inboxes.Remove(nodes[rank]);
+    }
+
+    /// <summary>Whether the node of rank <paramref name="rank"/> ignores the access list when it starts (again) (<see cref="MeshOptions.OpenAccess"/>).</summary>
+    public void SetOpenAccess(int rank, bool open)
+    {
+        if (open)
+        {
+            openAccess.Add(nodes[rank].Self);
+        }
+        else
+        {
+            openAccess.Remove(nodes[rank].Self);
+        }
     }
 
     /// <summary>Replaces the stopped node of rank <paramref name="rank"/> by a new instance (same address and storage), started.</summary>

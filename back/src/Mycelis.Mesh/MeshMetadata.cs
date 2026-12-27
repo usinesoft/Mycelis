@@ -260,6 +260,12 @@ public sealed class MeshMetadata
             return CollectionChangeStatus.InvalidName;
         }
 
+        // Names starting with $ belong to the mesh: only the access list may be added, and it stays as it is.
+        if (MeshAccess.IsReserved(name) && (change.Operation != CollectionOperation.Add || name != MeshAccess.Collection))
+        {
+            return CollectionChangeStatus.InvalidName;
+        }
+
         string[] next;
         NodeAddress[] nextMasters = masters;
         string?[] nextSettings = settings;
@@ -283,7 +289,7 @@ public sealed class MeshMetadata
 
                 next = [.. Collections, name];
                 nextMasters = [.. masters, LeastLoaded(LoadOf(masters, nodes), nodes)];
-                nextSettings = [.. settings, change.Settings];
+                nextSettings = [.. settings, MeshAccess.IsReserved(name) ? null : change.Settings];
                 break;
 
             case CollectionOperation.Remove:
@@ -300,7 +306,7 @@ public sealed class MeshMetadata
 
             case CollectionOperation.Rename:
                 var newName = NormalizeName(change.NewName);
-                if (newName is null)
+                if (newName is null || MeshAccess.IsReserved(newName))
                 {
                     return CollectionChangeStatus.InvalidName;
                 }

@@ -85,6 +85,13 @@ public sealed class CommandShell
         {
             Arguments = "<collection>",
         });
+        Register(new Command(
+            "access",
+            "The mesh's access list (admin): list the identities, add one (prints its token, shown once), change its role, renew its token, remove it. No identity: the mesh is open; the first one must be an admin.",
+            AccessAsync)
+        {
+            Arguments = "[list | add <name> <read|write|admin> | role <name> <role> | renew <name> | remove <name>]",
+        });
         Register(new Command("exit", "Leave the client.", (_, _) => Task.FromResult(false), "quit"));
     }
 
@@ -255,16 +262,80 @@ public sealed class CommandShell
         }
 
         var metadata = await client.GetMetadataAsync(cancellationToken);
-        var count = metadata.Collections.Count;
+        var collections = metadata.Collections.Where(n => !MeshAccess.IsReserved(n)).ToList(); // the access list: 'access'
+        var count = collections.Count;
         await output.WriteLineAsync($"Metadata v{metadata.Version} on {client.ConnectedNode}: {count} collection{(count == 1 ? "" : "s")}");
-        var width = metadata.Collections.Select(n => n.Length).DefaultIfEmpty(0).Max();
-        foreach (var name in metadata.Collections)
+        var width = collections.Select(n => n.Length).DefaultIfEmpty(0).Max();
+        foreach (var name in collections)
         {
             var settings = metadata.SettingsOf(name);
             await output.WriteLineAsync($"  {name.PadRight(width)}  master {metadata.MasterOf(name)}{(settings is null ? "" : "  " + settings)}");
         }
 
         return true;
+    }
+
+    private async Task<bool> AccessAsync(string[] arguments, CancellationToken cancellationToken)
+    {
+        const string usage = "Usage: access [list | add <name> <read|write|admin> | role <name> <role> | renew <name> | remove <name>]";
+        try
+        {
+            switch (arguments)
+            {
+                case [] or ["list"]:
+                    var identities = await MeshAccess.ListAsync(client, cancellationToken);
+                    if (identities.Count == 0)
+                    {
+                        await output.WriteLineAsync("No identities: the mesh is open (every client is admin). Add an admin first: access add <name> admin");
+                        break;
+                    }
+
+                    var width = identities.Max(i => i.Name.Length);
+                    await output.WriteLineAsync($"{identities.Count} identit{(identities.Count == 1 ? "y" : "ies")}:");
+                    foreach (var identity in identities)
+                    {
+                        await output.WriteLineAsync($"  {identity.Name.PadRight(width)}  {identity.Role.ToString().ToLowerInvariant()}");
+                    }
+
+                    break;
+
+                case ["add", var name, var role]:
+                    var token = await MeshAccess.AddAsync(client, name, MeshAccess.ParseRole(role), cancellationToken);
+                    await WriteTokenAsync(name, token);
+                    break;
+
+                case ["role", var name, var role]:
+                    await MeshAccess.SetRoleAsync(client, name, MeshAccess.ParseRole(role), cancellationToken);
+                    await output.WriteLineAsync($"'{name}' is now {MeshAccess.ParseRole(role).ToString().ToLowerInvariant()}.");
+                    break;
+
+                case ["renew", var name]:
+                    await WriteTokenAsync(name, await MeshAccess.RenewAsync(client, name, cancellationToken));
+                    await output.WriteLineAsync("Its previous token no longer works.");
+                    break;
+
+                case ["remove", var name]:
+                    await MeshAccess.RemoveAsync(client, name, cancellationToken);
+                    await output.WriteLineAsync($"Removed '{name}'.");
+                    break;
+
+                default:
+                    await output.WriteLineAsync(usage);
+                    break;
+            }
+        }
+        catch (InvalidOperationException ex)
+        {
+            await output.WriteLineAsync($"refused: {ex.Message}");
+        }
+
+        return true;
+    }
+
+    private async Task WriteTokenAsync(string name, string token)
+    {
+        await output.WriteLineAsync($"Token of '{name}' (shown once, keep it secret; give it with --token or MYCELIS_TOKEN):");
+        await output.WriteLineAsync($"  {token}");
     }
 
     private async Task<bool> ChangeAsync(CollectionOperation operation, string[] arguments, CancellationToken cancellationToken)

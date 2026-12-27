@@ -50,6 +50,12 @@ public abstract class MeshProduct
     /// master's, not Ready-checked. It must only read, and only this node's data. Default: none.
     /// </summary>
     public virtual bool CanServeFromReplica(string operation) => false;
+
+    /// <summary>
+    /// The role a client needs for the product operation <paramref name="operation"/> when the mesh has an access list
+    /// (<see cref="MeshAccess"/>): <see cref="AccessRole.Read"/> by default, for operations that only read.
+    /// </summary>
+    public virtual AccessRole RequiredRole(string operation) => AccessRole.Read;
 }
 
 /// <summary>

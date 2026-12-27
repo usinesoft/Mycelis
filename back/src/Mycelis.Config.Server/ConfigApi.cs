@@ -30,6 +30,11 @@ public static class ConfigApi
             {
                 return Error(StatusCodes.Status422UnprocessableEntity, e.Message);
             }
+            catch (MeshAccessDeniedException e)
+            {
+                // The node's own client has no token: with an access list, this API only works where it is open.
+                return Error(StatusCodes.Status403Forbidden, $"The mesh has an access list, which this API does not support: {e.Message}");
+            }
             catch (MeshClientException e)
             {
                 return Error(StatusCodes.Status503ServiceUnavailable, e.Message);
@@ -39,7 +44,7 @@ public static class ConfigApi
         api.MapGet("/collections", async (IMeshClient mesh, CancellationToken cancellationToken) =>
         {
             var metadata = await mesh.GetMetadataAsync(cancellationToken);
-            return Json(new CollectionListResponse([.. metadata.Collections], metadata.Version), Context.CollectionListResponse);
+            return Json(new CollectionListResponse([.. metadata.Collections.Where(c => !MeshAccess.IsReserved(c))], metadata.Version), Context.CollectionListResponse);
         });
 
         api.MapPost("/collections", async (CreateRequest request, IMeshClient mesh, CancellationToken cancellationToken) =>

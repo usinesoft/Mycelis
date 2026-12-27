@@ -16,6 +16,12 @@ public sealed class MeshClientOptions
     /// </summary>
     public bool UseTls { get; set; }
 
+    /// <summary>
+    /// The client's token in a mesh with an access list (<see cref="MeshAccess"/>), sent when it connects; null: none
+    /// (enough for a mesh without one, and for the topology). Without <see cref="UseTls"/> it travels in clear.
+    /// </summary>
+    public string? Token { get; set; }
+
     /// <summary>Time allowed for a node to answer a request.</summary>
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -69,7 +75,7 @@ public sealed class MeshClientOptions
 }
 
 /// <summary>Raised when no node can be reached, or a request fails on every attempt.</summary>
-public sealed class MeshClientException(string message, Exception? innerException = null) : Exception(message, innerException);
+public class MeshClientException(string message, Exception? innerException = null) : Exception(message, innerException);
 
 /// <summary>Access to a mesh from outside: what <see cref="MeshClient"/> offers.</summary>
 public interface IMeshClient
@@ -590,7 +596,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
                 LearnMaster(name, (AsDataStatus(direct.Status), direct.Master));
                 return direct;
             }
-            catch (Exception ex) when (ex is TimeoutException or NodeUnavailableException or MeshClientException)
+            catch (Exception ex) when (ex is TimeoutException or NodeUnavailableException or MeshClientException and not MeshAccessDeniedException)
             {
                 logger.LogDebug("Replica read from {Node} failed ({Reason}); trying the nodes in turn", pool.Node, ex.Message);
             }
@@ -751,7 +757,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
                     return direct;
                 }
             }
-            catch (Exception ex) when (ex is TimeoutException or NodeUnavailableException or MeshClientException)
+            catch (Exception ex) when (ex is TimeoutException or NodeUnavailableException or MeshClientException and not MeshAccessDeniedException)
             {
                 logger.LogDebug("Master {Master} of {Collection} failed ({Reason}); routing through the mesh", master, collection, ex.Message);
             }

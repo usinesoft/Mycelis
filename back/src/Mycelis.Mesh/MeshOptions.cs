@@ -74,6 +74,13 @@ public sealed class MeshOptions
     /// </summary>
     public long RebalanceMaxLag { get; set; } = 1000;
 
+    /// <summary>
+    /// Recovery only: this node ignores the mesh's access list (<see cref="MeshAccess"/>), so any client connected to it
+    /// is admin, token or not, e.g. to replace lost admin tokens. Restart the node without it right after: it is as open
+    /// as a mesh without access control, to anyone who reaches its port.
+    /// </summary>
+    public bool OpenAccess { get; set; }
+
     /// <summary>How often every node sends a heartbeat to every active peer.</summary>
     public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(1);
 

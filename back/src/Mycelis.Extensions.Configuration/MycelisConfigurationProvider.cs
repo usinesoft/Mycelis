@@ -251,6 +251,7 @@ public sealed class MycelisConfigurationProvider : ConfigurationProvider, IDispo
                 Datacenter = options.Datacenter,
                 Rack = options.Rack,
                 UseTls = options.UseTls,
+                Token = options.Token,
             });
         }
 

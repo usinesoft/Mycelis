@@ -437,6 +437,11 @@ public sealed partial class MeshNode
             }
         }
 
+        if (MeshAccess.IsReserved(collection))
+        {
+            CheckAccessChanges(state, accepted, current);
+        }
+
         if (accepted.Count == 0)
         {
             return;
@@ -510,6 +515,45 @@ public sealed partial class MeshNode
 
         var outcome = new DataChangeResult(confirmed ? DataChangeStatus.Done : DataChangeStatus.NotReplicated, version, Self);
         accepted.ForEach(r => r.Result.TrySetResult(outcome));
+    }
+
+    /// <summary>
+    /// The access list's rules (<see cref="MeshAccess.CheckList"/>), request after request on the list as the earlier
+    /// accepted ones of the group leave it: two requests that each remove an admin can not leave none together.
+    /// </summary>
+    private void CheckAccessChanges(CollectionState state, List<PendingChange> accepted, long current)
+    {
+        Dictionary<string, byte[]> list;
+        lock (state.Sync)
+        {
+            list = state.Store.Items.ToDictionary(e => e.Key, e => e.Item!.Value, StringComparer.Ordinal);
+        }
+
+        for (var i = 0; i < accepted.Count; i++)
+        {
+            var next = new Dictionary<string, byte[]>(list, StringComparer.Ordinal);
+            foreach (var operation in accepted[i].Change.Operations)
+            {
+                if (operation.Item is { Key: { } key } item)
+                {
+                    next[key] = item.Value;
+                }
+                else if (operation.Key is { } deleted)
+                {
+                    next.Remove(deleted);
+                }
+            }
+
+            if (MeshAccess.CheckList(next.Select(p => (p.Key, p.Value))) is { } reason)
+            {
+                accepted[i].Result.TrySetResult(new DataChangeResult(DataChangeStatus.Rejected, current, Self, reason));
+                accepted.RemoveAt(i--);
+            }
+            else
+            {
+                list = next;
+            }
+        }
     }
 
     /// <summary>The group's requests as one change, without their conditions (checked here; replicas apply as told).</summary>
@@ -993,6 +1037,12 @@ public sealed partial class MeshNode
 
     private string? Validate(string collection, DataChange change)
     {
+        if (MeshAccess.IsReserved(collection))
+        {
+            // Checked as a whole by CheckAccessChanges; no product rules here.
+            return change.Kind == DataChangeKind.Apply ? null : "The access list takes changes, not feeds.";
+        }
+
         if (product is null)
         {
             return null;

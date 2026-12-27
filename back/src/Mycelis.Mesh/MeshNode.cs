@@ -102,7 +102,10 @@ public sealed partial class MeshNode : IAsyncDisposable
         this.options = options;
         this.logger = logger ?? NullLogger<MeshNode>.Instance;
         this.timeProvider = timeProvider ?? TimeProvider.System;
-        this.storeFactory = storeFactory ?? ((_, _) => new MemoryCollectionStore());
+        var factory = storeFactory ?? ((_, _) => new MemoryCollectionStore());
+
+        // The mesh's own collections (the access list) live in its own store, whatever the product's.
+        this.storeFactory = (name, settings) => MeshAccess.IsReserved(name) ? new MemoryCollectionStore() : factory(name, settings);
         this.storage = storage;
         this.product = product;
         Location = new NodeLocation(options.Datacenter, options.Rack);
@@ -307,7 +310,7 @@ public sealed partial class MeshNode : IAsyncDisposable
                 return new CollectionChangeResult(CollectionChangeStatus.NotController, Metadata.Version, null);
             }
 
-            if (change.Operation == CollectionOperation.Add && product is not null)
+            if (change.Operation == CollectionOperation.Add && product is not null && !MeshAccess.IsReserved(change.Name.Trim()))
             {
                 // The product completes the settings here, once: every node then creates the store from the same ones.
                 string? settings;
@@ -905,7 +908,7 @@ public sealed partial class MeshNode : IAsyncDisposable
 
             stream = startsWithTls.Value ? await tls!.AcceptAsync(client.GetStream(), timeout.Token).ConfigureAwait(false) : client.GetStream();
             var hello = await MessageFraming.ReadAsync(stream, Handshake.MaxSize, timeout.Token).ConfigureAwait(false);
-            if (hello is not null && Handshake.IsClient(hello, out var multiplexed))
+            if (hello is not null && Handshake.IsClient(hello, out var multiplexed, out var token))
             {
                 if (tls is not null && !startsWithTls.Value)
                 {
@@ -914,7 +917,7 @@ public sealed partial class MeshNode : IAsyncDisposable
                     return;
                 }
 
-                ServeClient(client, stream, multiplexed);
+                ServeClient(client, stream, multiplexed, new ClientSession(token));
                 return;
             }
 
@@ -1012,7 +1015,7 @@ public sealed partial class MeshNode : IAsyncDisposable
         }
     }
 
-    private void ServeClient(TcpClient client, Stream stream, bool multiplexed)
+    private void ServeClient(TcpClient client, Stream stream, bool multiplexed, ClientSession session)
     {
         lock (sync)
         {
@@ -1029,7 +1032,7 @@ public sealed partial class MeshNode : IAsyncDisposable
                 async () =>
                 {
                     await registered.Task.ConfigureAwait(false);
-                    await ClientLoopAsync(client, stream, multiplexed).ConfigureAwait(false);
+                    await ClientLoopAsync(client, stream, multiplexed, session).ConfigureAwait(false);
                 },
                 CancellationToken.None);
             registered.SetResult();
@@ -1050,7 +1053,7 @@ public sealed partial class MeshNode : IAsyncDisposable
     /// as they are ready, those ready together in one write (<see cref="FrameWriter"/>). An older client's requests run
     /// one at a time.
     /// </summary>
-    private async Task ClientLoopAsync(TcpClient client, Stream stream, bool multiplexed)
+    private async Task ClientLoopAsync(TcpClient client, Stream stream, bool multiplexed, ClientSession session)
     {
         var endPoint = client.Client.RemoteEndPoint;
         logger.LogInformation("Client {EndPoint} connected{Tls}", endPoint, stream is SslStream ? " (TLS)" : "");
@@ -1071,7 +1074,7 @@ public sealed partial class MeshNode : IAsyncDisposable
                 {
                     try
                     {
-                        if (frame.Length > 0 && await HandleClientRequestAsync((MessageKind)frame.Span[0], frame.Memory[1..]).ConfigureAwait(false) is { } answer)
+                        if (frame.Length > 0 && await HandleClientRequestAsync((MessageKind)frame.Span[0], frame.Memory[1..], session).ConfigureAwait(false) is { } answer)
                         {
                             await MessageFraming.WriteAsync(stream, answer.Kind, answer.Body, lifetime.Token).ConfigureAwait(false);
                         }
@@ -1114,12 +1117,12 @@ public sealed partial class MeshNode : IAsyncDisposable
 
                         if (Stopwatch.GetElapsedTime(started) < InlineBatchTime)
                         {
-                            _ = AnswerAsync(frame, writer, inFlight, client);
+                            _ = AnswerAsync(frame, writer, inFlight, client, session);
                         }
                         else
                         {
                             var queued = frame;
-                            _ = Task.Run(() => AnswerAsync(queued, writer, inFlight, client), CancellationToken.None);
+                            _ = Task.Run(() => AnswerAsync(queued, writer, inFlight, client, session), CancellationToken.None);
                         }
                     }
                     while (input.TryReadBuffered(limit, out frame));
@@ -1145,12 +1148,12 @@ public sealed partial class MeshNode : IAsyncDisposable
 
     /// <summary>Runs one request of a multiplexed client and queues its answer, with the request's id.</summary>
     /// <summary>Answers one request; <paramref name="frame"/> goes back to the pool when it is done (the handlers copy what they keep).</summary>
-    private async Task AnswerAsync(RentedFrame frame, FrameWriter writer, RequestGate inFlight, TcpClient client)
+    private async Task AnswerAsync(RentedFrame frame, FrameWriter writer, RequestGate inFlight, TcpClient client, ClientSession session)
     {
         try
         {
             var id = BinaryPrimitives.ReadUInt32LittleEndian(frame.Span[1..]);
-            if (await HandleClientRequestAsync((MessageKind)frame.Span[0], frame.Memory[(1 + FrameWriter.IdSize)..]).ConfigureAwait(false) is { } answer)
+            if (await HandleClientRequestAsync((MessageKind)frame.Span[0], frame.Memory[(1 + FrameWriter.IdSize)..], session).ConfigureAwait(false) is { } answer)
             {
                 await writer.SendAsync(answer.Kind, id, answer.Body).ConfigureAwait(false);
             }
@@ -1175,8 +1178,11 @@ public sealed partial class MeshNode : IAsyncDisposable
         }
     }
 
-    /// <summary>The answer to one client request (kind and body), or null for a kind clients do not send.</summary>
-    private async Task<(MessageKind Kind, byte[] Body)?> HandleClientRequestAsync(MessageKind kind, ReadOnlyMemory<byte> body)
+    /// <summary>
+    /// The answer to one client request (kind and body), or null for a kind clients do not send. With an access list,
+    /// a request beyond the client's role is answered <see cref="MessageKind.Forbidden"/> (<see cref="Authorize"/>).
+    /// </summary>
+    private async Task<(MessageKind Kind, byte[] Body)?> HandleClientRequestAsync(MessageKind kind, ReadOnlyMemory<byte> body, ClientSession session)
     {
         switch (kind)
         {
@@ -1184,39 +1190,184 @@ public sealed partial class MeshNode : IAsyncDisposable
                 return (MessageKind.TopologyResponse, GetTopology().Serialize());
 
             case MessageKind.NodeCommandRequest:
+                if (Authorize(session, AccessRole.Admin) is { } commandRefused)
+                {
+                    return commandRefused;
+                }
+
                 var result = await ExecuteClientCommandAsync(body).ConfigureAwait(false);
                 return (MessageKind.NodeCommandResponse, NodeCommandMessages.SerializeResult(result));
 
             case MessageKind.CollectionChangeRequest:
+                if (Authorize(session, AccessRole.Admin) is { } changeRefused)
+                {
+                    return changeRefused;
+                }
+
                 var change = CollectionChangeMessages.TryParseRequest(body.Span, out var parsed)
                     ? await ExecuteCollectionChangeAsync(parsed, lifetime.Token).ConfigureAwait(false)
                     : new CollectionChangeResult(CollectionChangeStatus.InvalidName, Metadata.Version, null);
                 return (MessageKind.CollectionChangeResponse, CollectionChangeMessages.SerializeResult(change));
 
             case MessageKind.MetadataRequest:
-                return (MessageKind.Metadata, Metadata.Serialize());
+                return Authorize(session, AccessRole.Read) ?? (MessageKind.Metadata, Metadata.Serialize());
 
             case MessageKind.DataPutRequest:
-                var put = DataMessages.TryParseChange(body.Span, out var collection, out var dataChange)
-                    ? await ChangeAsync(collection, dataChange, lifetime.Token).ConfigureAwait(false)
-                    : new DataChangeResult(DataChangeStatus.InvalidItem, 0, null);
+                if (!DataMessages.TryParseChange(body.Span, out var collection, out var dataChange))
+                {
+                    return (MessageKind.DataPutResponse, DataMessages.SerializeResult(new DataChangeResult(DataChangeStatus.InvalidItem, 0, null)));
+                }
+
+                if (Authorize(session, MeshAccess.IsReserved(collection) ? AccessRole.Admin : AccessRole.Write) is { } putRefused)
+                {
+                    return putRefused;
+                }
+
+                var put = await ChangeAsync(collection, dataChange, lifetime.Token).ConfigureAwait(false);
                 return (MessageKind.DataPutResponse, DataMessages.SerializeResult(put));
 
             case MessageKind.ProductRequest:
-                var answer = DataMessages.TryParseProductRequest(body.Span, out var productRequest)
-                    ? await RequestAsync(productRequest, lifetime.Token).ConfigureAwait(false)
-                    : new ProductResult(ProductStatus.UnknownOperation, 0, null, []);
+                if (!DataMessages.TryParseProductRequest(body.Span, out var productRequest))
+                {
+                    return (MessageKind.ProductResponse, DataMessages.SerializeProductResult(new ProductResult(ProductStatus.UnknownOperation, 0, null, [])));
+                }
+
+                var reserved = MeshAccess.IsReserved(productRequest.Collection);
+                if (Authorize(session, reserved ? AccessRole.Admin : product?.RequiredRole(productRequest.Operation) ?? AccessRole.Read) is { } productRefused)
+                {
+                    return productRefused;
+                }
+
+                // No product hook on the mesh's own collections.
+                var answer = reserved
+                    ? new ProductResult(ProductStatus.UnknownOperation, 0, null, [])
+                    : await RequestAsync(productRequest, lifetime.Token).ConfigureAwait(false);
                 return (MessageKind.ProductResponse, DataMessages.SerializeProductResult(answer));
 
             case MessageKind.DataQueryRequest:
-                var read = DataMessages.TryParseQuery(body.Span, out var query, out var queried, out var key)
-                    ? await QueryAsync(query, queried, key, lifetime.Token).ConfigureAwait(false)
-                    : new DataQueryResult(DataChangeStatus.UnknownCollection, 0, null, []);
+                if (!DataMessages.TryParseQuery(body.Span, out var query, out var queried, out var key))
+                {
+                    return (MessageKind.DataQueryResponse, DataMessages.SerializeQueryResult(new DataQueryResult(DataChangeStatus.UnknownCollection, 0, null, [])));
+                }
+
+                if (Authorize(session, MeshAccess.IsReserved(queried) ? AccessRole.Admin : AccessRole.Read) is { } readRefused)
+                {
+                    return readRefused;
+                }
+
+                var read = await QueryAsync(query, queried, key, lifetime.Token).ConfigureAwait(false);
                 return (MessageKind.DataQueryResponse, DataMessages.SerializeQueryResult(read));
 
             default:
                 return null;
         }
+    }
+
+    /// <summary>A client connection: its token (null: none), and its role in the access list it was last checked against.</summary>
+    private sealed class ClientSession(byte[]? token)
+    {
+        public byte[]? Token { get; } = token;
+
+        /// <summary>The role under one state of the access list (replaced, never changed: requests run concurrently).</summary>
+        public volatile Grant? Granted;
+    }
+
+    private sealed record Grant(AccessList List, AccessRole Role);
+
+    // The access list as this node last read it (MeshAccess): rebuilt when its copy, or the metadata, moves.
+    private volatile AccessList accessList = AccessList.Closed(null, 0, false, null);
+
+    // The highest metadata version an active peer announced: a node behind it does not know the access list yet.
+    private long peerMetadataVersion;
+
+    /// <summary>Null if the client's role allows what needs <paramref name="needed"/>, else the Forbidden answer.</summary>
+    private (MessageKind Kind, byte[] Body)? Authorize(ClientSession session, AccessRole needed)
+    {
+        var list = CurrentAccess();
+        var granted = session.Granted;
+        if (granted is null || !ReferenceEquals(granted.List, list))
+        {
+            // Once per connection and state of the list: a token renewed or removed stops working at the next request.
+            session.Granted = granted = new Grant(list, list.RoleOf(session.Token));
+        }
+
+        return granted.Role >= needed ? null : (MessageKind.Forbidden, Encoding.UTF8.GetBytes(list.Refusal(session.Token, granted.Role, needed)));
+    }
+
+    /// <summary>
+    /// This node's access list: open without the collection (or with it empty), closed while it is not known (the
+    /// collection exists but this copy has not synced yet, or the metadata is behind a peer's), else its identities.
+    /// Cheap when nothing moved: the version is read without the lock, as a hint that the copy changed.
+    /// </summary>
+    internal AccessList CurrentAccess()
+    {
+        if (options.OpenAccess)
+        {
+            return AccessList.AlwaysOpen;
+        }
+
+        var cached = accessList;
+        if (!stores.TryGetValue(MeshAccess.Collection, out var state))
+        {
+            var metadata = Metadata;
+            var behind = metadata.Version < Interlocked.Read(ref peerMetadataVersion);
+            if (cached.Source is null && ReferenceEquals(cached.Metadata, metadata) && cached.Kind == AccessList.AccessKind.Open && !behind)
+            {
+                return cached;
+            }
+
+            // A collection in the metadata without its store yet is not known either.
+            var known = !behind && !metadata.Contains(MeshAccess.Collection);
+            return accessList = known ? AccessList.Open(metadata) : AccessList.Closed(null, 0, false, metadata);
+        }
+
+        var synced = state.Lineage.Length > 0;
+        if (ReferenceEquals(cached.Source, state) && cached.Version == state.Store.Version && cached.Synced == synced)
+        {
+            return cached;
+        }
+
+        AccessList built;
+        lock (state.Sync)
+        {
+            built = state.Lineage.Length == 0
+                ? AccessList.Closed(state, state.Store.Version, false, null)
+                : AccessList.Of(state, state.Store.Version, state.Store.Items);
+        }
+
+        if (built.Kind != cached.Kind)
+        {
+            if (built.Kind == AccessList.AccessKind.Enforced && tls is null)
+            {
+                logger.LogWarning("The mesh has an access list but no TLS (Mesh:Tls): client tokens travel in clear");
+            }
+
+            logger.LogInformation("Access list: {Kind} ({Count} identities)", built.Kind, built.Count);
+        }
+
+        return accessList = built;
+    }
+
+    /// <summary>The highest metadata version among the active peers' last heartbeats (each heartbeat cycle).</summary>
+    private void RefreshPeerMetadataVersion()
+    {
+        NodeAddress[] peers;
+        lock (sync)
+        {
+            peers = [.. connections.Keys];
+        }
+
+        long highest = 0;
+        foreach (var peer in peers)
+        {
+            var peerHealth = health.Get(peer);
+            if (peerHealth.State == NodeState.Active && peerHealth.MetadataVersion is { } version)
+            {
+                highest = Math.Max(highest, version);
+            }
+        }
+
+        Interlocked.Exchange(ref peerMetadataVersion, highest);
     }
 
     /// <summary>Resolves the rank of a client's command against this node's topology and runs it.</summary>
@@ -1537,6 +1688,15 @@ public sealed partial class MeshNode : IAsyncDisposable
     /// </summary>
     private void RequestMetadataIfNewer(PeerConnection connection, long peerVersion)
     {
+        // At once (the cycle's refresh also forgets peers gone): the access list is not known while behind.
+        for (var known = Interlocked.Read(ref peerMetadataVersion); peerVersion > known; known = Interlocked.Read(ref peerMetadataVersion))
+        {
+            if (Interlocked.CompareExchange(ref peerMetadataVersion, peerVersion, known) == known)
+            {
+                break;
+            }
+        }
+
         if (peerVersion <= Metadata.Version)
         {
             return;
@@ -1589,6 +1749,7 @@ public sealed partial class MeshNode : IAsyncDisposable
                 }
 
                 Interlocked.Increment(ref heartbeatRound);
+                RefreshPeerMetadataVersion();
                 ExpireSyncSessions();
                 ExpireFeeds();
                 PurgeOldMarkers();

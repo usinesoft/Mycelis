@@ -136,7 +136,7 @@ internal sealed class MeshConnection : IDisposable
             stream = options.UseTls
                 ? await MeshTls.ConnectAsClientAsync(client.GetStream(), node, timeout.Token).ConfigureAwait(false)
                 : client.GetStream();
-            await MessageFraming.WriteAsync(stream, Handshake.CreateClient(), timeout.Token).ConfigureAwait(false);
+            await MessageFraming.WriteAsync(stream, Handshake.CreateClient(options.Token), timeout.Token).ConfigureAwait(false);
         }
         catch
         {
@@ -281,7 +281,11 @@ internal sealed class MeshConnection : IDisposable
             return; // Timed out or cancelled: a late answer is dropped.
         }
 
-        if ((MessageKind)frame.Kind != waiter.Expected)
+        if ((MessageKind)frame.Kind == MessageKind.Forbidden)
+        {
+            waiter.Post(new MeshAccessDeniedException($"{Node} refused: {System.Text.Encoding.UTF8.GetString(frame.Body)}"));
+        }
+        else if ((MessageKind)frame.Kind != waiter.Expected)
         {
             waiter.Post(new InvalidDataException($"{Node} answered {(MessageKind)frame.Kind} instead of {waiter.Expected}."));
         }

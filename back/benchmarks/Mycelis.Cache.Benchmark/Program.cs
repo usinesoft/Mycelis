@@ -10,6 +10,7 @@
 //   --concurrency N   requests in flight (default 64; Redis: one multiplexed connection for reads)
 //   --connections N   Mycelis: connections per node, each carrying many requests at once (default 4)
 //   --tls             Mycelis: connect with TLS (required by a mesh that uses it, Mesh:Tls)
+//                     (a mesh with an access list: the token in the environment variable MYCELIS_TOKEN)
 //   --seconds N       duration of each run (default 10)
 //   --batch N         items per load batch (default 1000)
 //   --no-load         skip the load (the data is already there)

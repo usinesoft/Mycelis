@@ -30,7 +30,7 @@ public class CommandShellTests
         {
             Assert.That(output.ToString(), Does.Contain("help").And.Contain("mesh").And.Contain("exit, quit"));
             Assert.That(output.ToString(), Does.Contain("start <rank>").And.Contain("stop <rank>"));
-            Assert.That(shell.Commands.Select(c => c.Name), Is.EqualTo(new[] { "help", "mesh", "start", "stop", "collections", "add", "remove", "rename", "change", "changemany", "feed", "delete", "get", "getall", "exit" }));
+            Assert.That(shell.Commands.Select(c => c.Name), Is.EqualTo(new[] { "help", "mesh", "start", "stop", "collections", "add", "remove", "rename", "change", "changemany", "feed", "delete", "get", "getall", "access", "exit" }));
         }
     }
 

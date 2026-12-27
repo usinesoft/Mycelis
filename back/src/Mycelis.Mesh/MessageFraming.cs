@@ -277,4 +277,10 @@ internal enum MessageKind : byte
     /// client without TLS on a mesh that uses it.
     /// </summary>
     Refused = 35,
+
+    /// <summary>
+    /// Node to client, instead of the answer: the client's token does not allow the request (<see cref="MeshAccess"/>).
+    /// Its request id (multiplexed clients), then the reason in UTF-8.
+    /// </summary>
+    Forbidden = 36,
 }
