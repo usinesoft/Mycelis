@@ -60,6 +60,53 @@ public static class ConfigCommands
             Arguments = "<collection> [<file>]",
         });
 
+        shell.Add(new Command(
+            "export-all",
+            "Write every collection to a directory, one <name>.json each (unchanged files untouched, other files never). "
+            + "--delete removes the .json files of no collection; --dry-run only says what would be done.",
+            async (a, ct) =>
+            {
+                if (!TryOptions(a, out var directory, out var delete, out var dryRun))
+                {
+                    return await Usage(output, "export-all <directory> [--delete] [--dry-run]");
+                }
+
+                IReadOnlyList<ConfigFileEntry> entries;
+                try
+                {
+                    entries = await ConfigFiles.ExportAllAsync(config, directory, delete, dryRun, ct);
+                }
+                catch (InvalidOperationException e)
+                {
+                    await output.WriteLineAsync($"Nothing exported: {e.Message}");
+                    return true;
+                }
+
+                await Report(output, entries, dryRun, export: true);
+                return true;
+            })
+        {
+            Arguments = "<directory> [--delete] [--dry-run]",
+        });
+
+        shell.Add(new Command(
+            "import-all",
+            "Replace each collection with its <name>.json file of a directory (top level only; creates collections). Every file is "
+            + "checked first: one invalid file and nothing is imported. --delete removes the collections with no file; --dry-run only says what would be done.",
+            async (a, ct) =>
+            {
+                if (!TryOptions(a, out var directory, out var delete, out var dryRun))
+                {
+                    return await Usage(output, "import-all <directory> [--delete] [--dry-run]");
+                }
+
+                await Report(output, await ConfigFiles.ImportAllAsync(config, directory, delete, dryRun, ct), dryRun, export: false);
+                return true;
+            })
+        {
+            Arguments = "<directory> [--delete] [--dry-run]",
+        });
+
         shell.Add(new Command("set", "Set one key to a JSON value (text that is not JSON is stored as a string). Quote JSON with ': '{\"a\": 1}'.", async (a, ct) =>
         {
             if (a.Length < 3)
@@ -102,6 +149,38 @@ public static class ConfigCommands
         {
             Arguments = "<collection> [<key>]",
         });
+    }
+
+    /// <summary>One directory, and the options --delete and --dry-run in any place.</summary>
+    private static bool TryOptions(string[] arguments, out string directory, out bool delete, out bool dryRun)
+    {
+        delete = arguments.Contains("--delete", StringComparer.Ordinal);
+        dryRun = arguments.Contains("--dry-run", StringComparer.Ordinal);
+        string[] rest = [.. arguments.Where(a => a is not ("--delete" or "--dry-run"))];
+        directory = rest.Length == 1 ? rest[0] : "";
+        return rest.Length == 1 && !rest[0].StartsWith("--", StringComparison.Ordinal);
+    }
+
+    private static async Task Report(TextWriter output, IReadOnlyList<ConfigFileEntry> entries, bool dryRun, bool export)
+    {
+        foreach (var e in entries)
+        {
+            var version = e.Version is { } v ? $" (version {v})" : "";
+            await output.WriteLineAsync(e.Action switch
+            {
+                ConfigFileAction.Written when export => $"  written    {e.File}{version}",
+                ConfigFileAction.Written => $"  imported   '{e.Collection}' from {e.File}{(e.Error is null ? "" : $": {e.Error}")}",
+                ConfigFileAction.Unchanged => $"  unchanged  {(export ? e.File : $"'{e.Collection}'")}{version}",
+                ConfigFileAction.Extra when export => $"  extra      {e.File}: no collection '{e.Collection}' (kept; --delete removes it)",
+                ConfigFileAction.Extra => $"  extra      '{e.Collection}': no file {e.File} (kept; --delete removes it)",
+                ConfigFileAction.Deleted when export => $"  deleted    {e.File}",
+                ConfigFileAction.Deleted => $"  removed    '{e.Collection}'",
+                _ => $"  FAILED     '{e.Collection}' ({e.File}): {e.Error}",
+            });
+        }
+
+        var counts = entries.GroupBy(e => e.Action).OrderBy(g => g.Key).Select(g => $"{g.Count()} {g.Key.ToString().ToLowerInvariant()}");
+        await output.WriteLineAsync((dryRun ? "Dry run, nothing changed: " : "") + (entries.Count == 0 ? "no collections, no files." : string.Join(", ", counts) + "."));
     }
 
     private static async Task<bool> Usage(TextWriter output, string usage)

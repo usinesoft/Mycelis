@@ -3,10 +3,14 @@ import { DatePipe, DecimalPipe } from '@angular/common';
 import { HttpClient } from '@angular/common/http';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { catchError, of, switchMap, timer } from 'rxjs';
+import { ConfigEditor } from './config-editor';
 import { Logo } from './logo';
 import { Collection, MeshStatus, NodeStatus } from './mesh-status';
 
 export const REFRESH_INTERVAL_MS = 2000;
+
+/** The dashboard's tabs: the mesh, and the configuration store's editor on a configuration server. */
+export type Tab = 'mesh' | 'config';
 
 /** A node of the mesh diagram, in a 0–100 viewBox. */
 interface GraphNode {
@@ -37,7 +41,7 @@ const RADIUS = 33;
 
 @Component({
   selector: 'app-root',
-  imports: [DatePipe, DecimalPipe, Logo],
+  imports: [DatePipe, DecimalPipe, Logo, ConfigEditor],
   templateUrl: './app.html',
   styleUrl: './app.css',
 })
@@ -47,6 +51,21 @@ export class App {
   protected readonly status = signal<MeshStatus | null>(null);
   protected readonly error = signal<string | null>(null);
   protected readonly updatedAt = signal<Date | null>(null);
+
+  /** The tab chosen (kept in the address: #config); the Configuration tab exists only on a configuration server. */
+  private readonly chosenTab = signal<Tab>(location.hash === '#config' ? 'config' : 'mesh');
+  protected readonly hasConfig = computed(() => this.status()?.product === 'config');
+  protected readonly tab = computed<Tab>(() => (this.hasConfig() ? this.chosenTab() : 'mesh'));
+
+  /** This node's data version of each collection, for the Configuration tab to notice changes made elsewhere. */
+  protected readonly dataVersions = computed(
+    () => new Map((this.status()?.collections ?? []).filter((c) => c.dataVersion !== null).map((c) => [c.name, c.dataVersion!])),
+  );
+
+  protected choose(tab: Tab): void {
+    this.chosenTab.set(tab);
+    history.replaceState(null, '', tab === 'mesh' ? location.pathname + location.search : '#config');
+  }
 
   /** The mesh as this node sees it: nodes on a ring in rank order, and its own links to its peers. */
   protected readonly graph = computed(() => {

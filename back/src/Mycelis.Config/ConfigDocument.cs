@@ -62,6 +62,19 @@ public static class ConfigDocument
             .ThenBy(e => e.Version)
             .ThenBy(e => e.Key, StringComparer.Ordinal)];
 
+    /// <summary>A stored value (compact JSON) indented, for people.</summary>
+    public static string Indent(ReadOnlySpan<byte> value)
+    {
+        using var document = JsonDocument.Parse(value.ToArray());
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream, Indented))
+        {
+            document.RootElement.WriteTo(writer);
+        }
+
+        return Encoding.UTF8.GetString(stream.ToArray());
+    }
+
     /// <summary>A JSON value as compact UTF-8.</summary>
     public static byte[] Compact(JsonElement value)
     {

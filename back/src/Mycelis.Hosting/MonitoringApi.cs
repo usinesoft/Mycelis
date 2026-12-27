@@ -7,7 +7,8 @@ namespace Mycelis.Hosting;
 /// <summary>Read-only monitoring endpoints; the web API exposes nothing else.</summary>
 internal static class MonitoringApi
 {
-    public static IEndpointRouteBuilder MapMonitoringApi(this IEndpointRouteBuilder app)
+    /// <param name="product">The product the node runs (<see cref="MeshHostOptions.ProductName"/>), for the dashboard.</param>
+    public static IEndpointRouteBuilder MapMonitoringApi(this IEndpointRouteBuilder app, string? product = null)
     {
         var api = app.MapGroup("/api");
         api.MapGet("/health", () => new HealthResponse("ok"));
@@ -17,7 +18,7 @@ internal static class MonitoringApi
             // Both reads go to the peers; the dashboard polls every 2 s, so they get 1 s at most.
             var view = activeView.ReadAsync(cancellationToken);
             var content = mesh.ReadAllContentAsync(TimeSpan.FromSeconds(1), cancellationToken);
-            return MeshStatusResponse.From(mesh, await view, await content);
+            return MeshStatusResponse.From(mesh, await view, await content) with { Product = product };
         });
         return app;
     }
@@ -42,6 +43,9 @@ internal sealed record MeshStatusResponse(
     string? ViewSource,
     NodeStatusResponse[] Nodes)
 {
+    /// <summary>The product the node runs (<see cref="MeshHostOptions.ProductName"/>), null for the plain mesh.</summary>
+    public string? Product { get; init; }
+
     /// <param name="view">
     /// When this node is inactive, the topology seen by an active peer: node states, roles and the controller come
     /// from it (<see cref="ViewSource"/>), since this node's own view is stale. Counters are always this node's.

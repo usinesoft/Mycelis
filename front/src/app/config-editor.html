@@ -1,0 +1,414 @@
+<div class="config">
+  <aside class="card list">
+    <h2>Collections</h2>
+    @if (listError(); as e) {
+      <p class="error small">{{ e }}</p>
+    }
+    @if (collections(); as list) {
+      @if (list.length === 0) {
+        <p class="muted small">No collections yet.</p>
+      }
+      <ul>
+        @for (name of list; track name) {
+          <li>
+            <button
+              type="button"
+              class="mono"
+              [class.selected]="name === selected()"
+              (click)="select(name)"
+            >
+              {{ name }}
+            </button>
+          </li>
+        }
+      </ul>
+    } @else if (!listError()) {
+      <p class="muted small">Loading…</p>
+    }
+    <form class="new" (submit)="$event.preventDefault(); create()">
+      <input
+        aria-label="New collection name"
+        placeholder="New collection"
+        [value]="newCollection()"
+        (input)="newCollection.set($any($event.target).value)"
+      />
+      <button type="submit" [disabled]="busy() || !newCollection().trim()">Add</button>
+    </form>
+    <button type="button" class="files-button" [class.on]="filesOpen()" (click)="openFiles()">
+      Export / import a folder
+    </button>
+  </aside>
+
+  <section class="card editor">
+    @if (filesOpen()) {
+      <header class="head"><h2>Export / import a folder</h2></header>
+      <p class="muted small">
+        One file per collection, <code>&lt;name&gt;.json</code>, at the top of the folder (often a git
+        working tree). Nothing else in the folder is read or changed.
+      </p>
+
+      <div class="files">
+        <div class="files-part">
+          <h3>Export</h3>
+          @if (canWriteFolders) {
+            <label class="check">
+              <input
+                type="checkbox"
+                [checked]="removeOnExport()"
+                (change)="removeOnExport.set($any($event.target).checked)"
+              />
+              Also delete the .json files of collections that no longer exist
+            </label>
+            <div class="toolbar">
+              <button
+                type="button"
+                class="primary"
+                [disabled]="filesBusy()"
+                (click)="exportToFolder()"
+              >
+                Export to a folder…
+              </button>
+              <a class="quiet-link" [href]="zipUrl" download>or download a zip</a>
+            </div>
+            <p class="muted small">
+              Files already holding the same document are left untouched, so git shows only real
+              changes.
+            </p>
+          } @else {
+            <div class="toolbar">
+              <a class="button primary" [href]="zipUrl" download>Download a zip</a>
+            </div>
+            <p class="muted small">
+              This browser can not write to a folder (Chrome and Edge can): unpack the zip into
+              yours.
+            </p>
+          }
+        </div>
+
+        <div class="files-part">
+          <h3>Import</h3>
+          <label class="check">
+            <input
+              type="checkbox"
+              [checked]="removeOnImport()"
+              (change)="removeOnImport.set($any($event.target).checked)"
+            />
+            Also remove the collections that have no file
+          </label>
+          <div class="toolbar">
+            <button
+              type="button"
+              [disabled]="filesBusy() || importPreview() !== null"
+              (click)="picker.click()"
+            >
+              Choose a folder…
+            </button>
+            <input
+              #picker
+              type="file"
+              hidden
+              webkitdirectory
+              multiple
+              (change)="previewImport(picker)"
+            />
+          </div>
+          <p class="muted small">
+            Every file is checked first: if one is invalid, nothing is imported. You see what would
+            change before anything does.
+          </p>
+        </div>
+      </div>
+
+      @if (filesBusy()) {
+        <p class="muted small">Working…</p>
+      }
+      @if (filesError(); as e) {
+        <pre class="message error">{{ e }}</pre>
+      }
+
+      @if (importPreview(); as p) {
+        <div class="message conflict">
+          Importing {{ p.files.length }} file{{ p.files.length === 1 ? '' : 's' }}
+          @if (p.folder) {
+            from <span class="mono">{{ p.folder }}</span>
+          }
+          would do: {{ summary(p.entries) }}.
+          <div class="toolbar confirm">
+            <button
+              type="button"
+              class="primary"
+              [disabled]="filesBusy()"
+              (click)="confirmImport()"
+            >
+              Import
+            </button>
+            <button type="button" class="quiet" (click)="importPreview.set(null)">Cancel</button>
+          </div>
+        </div>
+        <ng-container *ngTemplateOutlet="report; context: { $implicit: p.entries, preview: true }" />
+      }
+
+      @if (filesReport(); as r) {
+        <p class="message {{ hasFailures(r.entries) ? 'error' : 'ok' }}">
+          {{ r.title }}: {{ summary(r.entries) }}.
+        </p>
+        <ng-container *ngTemplateOutlet="report; context: { $implicit: r.entries, preview: false }" />
+      }
+    } @else if (doc(); as d) {
+      <header class="head">
+        @if (renaming() !== null) {
+          <form class="rename" (submit)="$event.preventDefault(); rename()">
+            <input
+              aria-label="New name"
+              [value]="renaming()"
+              (input)="renaming.set($any($event.target).value)"
+            />
+            <button type="submit" [disabled]="busy()">Rename</button>
+            <button type="button" class="quiet" (click)="renaming.set(null)">Cancel</button>
+          </form>
+        } @else {
+          <h2 class="mono">{{ d.name }}</h2>
+          <span class="muted"
+            >v{{ d.version }} · {{ d.values.length }} values · master
+            {{ d.master ?? 'unknown' }}</span
+          >
+          <span class="spacer"></span>
+          <button type="button" class="quiet" (click)="renaming.set(d.name)">Rename</button>
+          <button type="button" class="quiet danger" [disabled]="busy()" (click)="remove()">
+            Remove
+          </button>
+        }
+      </header>
+
+      <nav class="views" aria-label="View">
+        <button type="button" [class.on]="view() === 'document'" (click)="show('document')">
+          Document
+        </button>
+        <button type="button" [class.on]="view() === 'values'" (click)="show('values')">
+          Values
+        </button>
+        <button type="button" [class.on]="view() === 'resolved'" (click)="show('resolved')">
+          Resolved
+        </button>
+      </nav>
+
+      @if (newerVersion(); as v) {
+        <p class="notice">
+          Changed elsewhere since you opened it (now v{{ v }}): a save would be refused.
+          <button type="button" class="link" (click)="reload(false)">
+            Reload (drops your edits)
+          </button>
+        </p>
+      }
+      @if (message(); as m) {
+        <p class="message {{ m.kind }}">
+          {{ m.text }}
+          @if (m.kind === 'conflict') {
+            <button type="button" class="link" (click)="reload(false)">Reload</button>
+          }
+        </p>
+      }
+
+      @switch (view()) {
+        @case ('document') {
+          <div class="toolbar">
+            <button
+              type="button"
+              class="primary"
+              [disabled]="busy() || !dirty() || !!draftError()"
+              (click)="save()"
+            >
+              Save
+            </button>
+            <button type="button" [disabled]="!!draftError()" (click)="format()">Format</button>
+            <button type="button" [disabled]="!dirty()" (click)="revert()">Revert</button>
+            @if (draftError(); as e) {
+              <span class="error small">{{ e }}</span>
+            } @else if (dirty()) {
+              <span class="muted small">unsaved changes</span>
+            }
+          </div>
+          <app-json-editor class="doc-editor" [value]="draft()" (edited)="draft.set($event)" />
+          <p class="muted small">
+            References: <code ngNonBindable>{{ collection.key.sub[0] }}</code>. A save is one new
+            version, refused if a value changed since it was read.
+          </p>
+        }
+        @case ('values') {
+          <table class="values">
+            <thead>
+              <tr>
+                <th>Key</th>
+                <th>Value</th>
+                <th>Version</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (v of d.values; track v.key) {
+                <tr>
+                  <td class="mono key">{{ v.key }}</td>
+                  <td>
+                    @if (editing()?.key === v.key && editing()?.version !== null) {
+                      <textarea
+                        class="mono"
+                        rows="4"
+                        [attr.aria-label]="'Value of ' + v.key"
+                        [value]="editing()!.text"
+                        (input)="setEditText($any($event.target).value)"
+                      ></textarea>
+                      <div class="row-actions">
+                        <button
+                          type="button"
+                          class="primary"
+                          [disabled]="busy()"
+                          (click)="saveValue()"
+                        >
+                          Save
+                        </button>
+                        <button type="button" class="quiet" (click)="editing.set(null)">
+                          Cancel
+                        </button>
+                      </div>
+                    } @else {
+                      <pre class="mono">{{ v.json }}</pre>
+                    }
+                    @if (resolvedValues().get(v.key); as r) {
+                      @if (r.error) {
+                        <pre class="resolved error">{{ r.error }}</pre>
+                      } @else {
+                        <pre class="resolved mono" title="resolved">→ {{ r.json }}</pre>
+                      }
+                    }
+                  </td>
+                  <td class="muted">v{{ v.version }}</td>
+                  <td class="actions">
+                    <button
+                      type="button"
+                      class="quiet"
+                      (click)="startEdit(v.key, v.json, v.version)"
+                    >
+                      Edit
+                    </button>
+                    <button type="button" class="quiet" (click)="resolveValue(v.key)">
+                      Resolve
+                    </button>
+                    <button
+                      type="button"
+                      class="quiet danger"
+                      [disabled]="busy()"
+                      (click)="deleteValue(v.key, v.version)"
+                    >
+                      Delete
+                    </button>
+                  </td>
+                </tr>
+              }
+              @if (editing(); as e) {
+                @if (e.version === null) {
+                  <tr>
+                    <td>
+                      <input
+                        class="mono"
+                        aria-label="New key"
+                        placeholder="key"
+                        [value]="e.key"
+                        (input)="setEditKey($any($event.target).value)"
+                      />
+                    </td>
+                    <td colspan="2">
+                      <textarea
+                        class="mono"
+                        rows="3"
+                        aria-label="New value"
+                        placeholder="JSON, or text"
+                        [value]="e.text"
+                        (input)="setEditText($any($event.target).value)"
+                      ></textarea>
+                    </td>
+                    <td class="actions">
+                      <button
+                        type="button"
+                        class="primary"
+                        [disabled]="busy() || !e.key.trim()"
+                        (click)="saveValue()"
+                      >
+                        Add
+                      </button>
+                      <button type="button" class="quiet" (click)="editing.set(null)">
+                        Cancel
+                      </button>
+                    </td>
+                  </tr>
+                }
+              }
+            </tbody>
+          </table>
+          @if (!adding()) {
+            <button type="button" (click)="startAdd()">Add a value</button>
+          }
+          <p class="muted small">
+            A value is JSON, or text stored as a string. It is saved only if nobody changed it since
+            it was read.
+          </p>
+        }
+        @case ('resolved') {
+          <div class="toolbar">
+            <button type="button" (click)="resolve()">Resolve again</button>
+            @if (resolution(); as r) {
+              <span class="muted small">read {{ resolvedVersions(r) }}</span>
+            }
+          </div>
+          @if (resolveError(); as e) {
+            <pre class="message error">{{ e }}</pre>
+          } @else if (resolution(); as r) {
+            <app-json-editor class="doc-editor" [value]="r.json" [readonly]="true" />
+          } @else {
+            <p class="muted small">Resolving…</p>
+          }
+        }
+      }
+    } @else if (selected()) {
+      @if (message(); as m) {
+        <p class="message {{ m.kind }}">{{ m.text }}</p>
+      } @else {
+        <p class="muted">Loading…</p>
+      }
+    } @else {
+      @if (message(); as m) {
+        <p class="message {{ m.kind }}">{{ m.text }}</p>
+      }
+      <p class="muted">Choose a collection, or add one.</p>
+    }
+  </section>
+</div>
+
+<ng-template #report let-entries let-preview="preview">
+  <table class="values report">
+    <thead>
+      <tr>
+        <th>{{ preview ? 'Would be' : 'Result' }}</th>
+        <th>Collection</th>
+        <th>File</th>
+        <th>Version</th>
+      </tr>
+    </thead>
+    <tbody>
+      @for (e of entries; track e.file + e.collection) {
+        <tr>
+          <td class="action {{ e.action }}">{{ label(e) }}</td>
+          <td class="mono">{{ e.collection }}</td>
+          <td class="mono">{{ e.file }}</td>
+          <td class="muted">
+            @if (e.version !== null) {
+              v{{ e.version }}
+            }
+            @if (e.error) {
+              <span class="error">{{ e.error }}</span>
+            }
+          </td>
+        </tr>
+      }
+    </tbody>
+  </table>
+</ng-template>

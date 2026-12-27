@@ -27,8 +27,21 @@
   </div>
 </header>
 
+@if (hasConfig()) {
+  <nav class="tabs" aria-label="Views">
+    <button type="button" [class.on]="tab() === 'mesh'" (click)="choose('mesh')">Mesh</button>
+    <button type="button" [class.on]="tab() === 'config'" (click)="choose('config')">Configuration</button>
+  </nav>
+}
+
 <main [class.stale]="error()">
-  @if (status(); as s) {
+  @if (tab() === 'config' && status(); as s) {
+    @defer {
+      <app-config-editor [metadataVersion]="s.metadataVersion" [dataVersions]="dataVersions()" />
+    } @placeholder {
+      <p class="muted">Loading…</p>
+    }
+  } @else if (status(); as s) {
     @if (!s.active) {
       <p class="notice">
         <strong>This node is inactive.</strong>
