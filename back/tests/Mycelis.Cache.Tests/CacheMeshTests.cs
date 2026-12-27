@@ -212,12 +212,24 @@ public class CacheMeshTests
         var nodes = Start();
         try
         {
+            // the whole mesh first: a collection can be added with 2 of 3 nodes, and a change then replicated to a
+            // node that does not know the collection yet is NotReplicated
+            while (!(nodes[0].Role == NodeRole.Controller && nodes.Skip(1).All(n => n.Role == NodeRole.Slave)))
+            {
+                await Task.Delay(20, cancellationToken);
+            }
+
             await using (var mesh = new MeshClient(inventory.Nodes, new MeshClientOptions { HealthCheckInterval = TimeSpan.Zero }))
             {
                 var cache = new CacheClient(mesh);
                 while (!await TryEnsureAsync(cache, "orders", cancellationToken))
                 {
                     await Task.Delay(50, cancellationToken);
+                }
+
+                while (!nodes.All(n => n.Metadata.Contains("orders")))
+                {
+                    await Task.Delay(20, cancellationToken);
                 }
 
                 for (var batch = 0; batch < 10; batch++)
