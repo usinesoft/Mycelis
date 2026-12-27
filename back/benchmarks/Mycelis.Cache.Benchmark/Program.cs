@@ -20,10 +20,8 @@
 //   --get-many N      ids per call in the "get many" run (default 100, 0 skips it): Mycelis GetManyAsync, Redis MGET, one request each
 //   --feed            Mycelis: load by one streamed feed of the whole data set (pages of 4 MiB, switched in at the end), not by batches
 //   --no-ranges       skip the range runs (Redis: no day sorted sets at load, as before they existed)
-//   --fc-multiplexed N   FrozenCache: multiplexed connections per server for gets (0 = classic connections only; needs
-//                     the client built from source: -p:FrozenCacheRoot=<FrozenCache repository>)
-//   --fc-inline       FrozenCache: callers of multiplexed gets resume on the connection's read loop (Aggregator.InlineCompletions;
-//                     a client built from source)
+//   --fc-multiplexed N   FrozenCache: multiplexed connections per server for gets (default 4, 0 = classic connections only)
+//   --fc-inline       FrozenCache: callers of multiplexed gets resume on the connection's read loop (Aggregator.InlineCompletions)
 //
 // Range runs (3 keys; FrozenCache has no range reads, so they are skipped there): "days from d, first 100" (day >= d,
 // no upper bound, in day order) and "customer + 365 days" (the customer of a random item and a 365-day window).
