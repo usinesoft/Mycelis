@@ -111,8 +111,9 @@ public sealed partial class MeshNode
     public DataItem? GetItem(string collection, string key) => GetEntry(collection, key)?.Item;
 
     /// <summary>This node's copy of the item stored under <paramref name="key"/>, with its version, or null.</summary>
+    /// <exception cref="InvalidOperationException">A secret value this node can not decrypt (<see cref="MeshSecrets"/>).</exception>
     public DataEntry? GetEntry(string collection, string key) =>
-        stores.TryGetValue(collection, out var state) ? Read(state, s => s.Get(key)) : null;
+        stores.TryGetValue(collection, out var state) ? Opened(collection, Read(state, s => s.Get(key))) : null;
 
     /// <summary>What this node stores under <paramref name="key"/>, delete marker included (tests).</summary>
     internal DataEntry? GetStoredEntry(string collection, string key) =>
@@ -122,15 +123,19 @@ public sealed partial class MeshNode
     /// This node's copy of every item of <paramref name="collection"/>, with their versions, or null if it has no such
     /// collection. Up to date on the collection's master; a replica's copy may be behind.
     /// </summary>
+    /// <exception cref="InvalidOperationException">A secret value this node can not decrypt (<see cref="MeshSecrets"/>).</exception>
     public IReadOnlyList<DataEntry>? GetItems(string collection) =>
-        stores.TryGetValue(collection, out var state) ? Read(state, s => s.Items) : null;
+        stores.TryGetValue(collection, out var state) ? Opened(collection, Read(state, s => s.Items)) : null;
 
     /// <summary>
     /// This node's copy of <paramref name="collection"/>: its version and items, read together (one consistent state),
     /// or null if it has no such collection.
     /// </summary>
+    /// <exception cref="InvalidOperationException">A secret value this node can not decrypt (<see cref="MeshSecrets"/>).</exception>
     public CollectionSnapshot? GetSnapshot(string collection) =>
-        stores.TryGetValue(collection, out var state) ? Read(state, s => new CollectionSnapshot(s.Version, s.Items)) : null;
+        stores.TryGetValue(collection, out var state)
+            ? Read(state, s => new CollectionSnapshot(s.Version, s.Items)) is var snapshot ? snapshot with { Items = Opened(collection, snapshot.Items) } : null
+            : null;
 
     /// <summary>Version and item count of every collection on this node, in metadata order.</summary>
     public IReadOnlyList<CollectionDataStatus> DataStatus =>
@@ -451,7 +456,14 @@ public sealed partial class MeshNode
         // size estimate keeps groups well under it; if a group still does not fit, its first request goes alone and
         // the others back to the head of the queue.
         var version = current + 1;
-        var change = Merged(accepted);
+
+        // A secret collection's values are sealed here, after the checks (which see them in clear), before anything keeps them.
+        if (Sealed(collection, Merged(accepted), out var sealError) is not { } change)
+        {
+            var refused = new DataChangeResult(DataChangeStatus.Rejected, current, Self, sealError);
+            accepted.ForEach(r => r.Result.TrySetResult(refused));
+            return;
+        }
 
         // Built once, in a pooled buffer: its size is the check, and every replica gets it with its own id.
         var replicate = DataMessages.RentReplicateBody(collection, version, lineage, change);
@@ -465,7 +477,7 @@ public sealed partial class MeshNode
                 }
 
                 accepted.RemoveRange(1, accepted.Count - 1);
-                change = Merged(accepted);
+                change = Sealed(collection, Merged(accepted), out _)!;
                 replicate.Dispose();
                 replicate = DataMessages.RentReplicateBody(collection, version, lineage, change);
             }
@@ -596,6 +608,12 @@ public sealed partial class MeshNode
             return new DataChangeResult(DataChangeStatus.NotMaster, Read(state, s => s.Version), Metadata.MasterOf(collection));
         }
 
+        // Sealed before the Unchanged check: sealing is deterministic, so the same content gives the same stored bytes.
+        if (Sealed(collection, change, out var sealError) is not { } stored)
+        {
+            return new DataChangeResult(DataChangeStatus.Rejected, Read(state, s => s.Version), Self, sealError);
+        }
+
         long current;
         LineageSegment[] lineage;
         bool unchanged;
@@ -603,12 +621,12 @@ public sealed partial class MeshNode
         {
             current = state.Store.Version;
             lineage = state.Lineage;
-            if (!state.Store.CanFeed(change.Items))
+            if (!state.Store.CanFeed(stored.Items))
             {
                 return new DataChangeResult(DataChangeStatus.InvalidItem, current, Self);
             }
 
-            unchanged = state.Store.HasSameContent(change.Items);
+            unchanged = state.Store.HasSameContent(stored.Items);
         }
 
         if (Validate(collection, change) is { } reason)
@@ -622,13 +640,13 @@ public sealed partial class MeshNode
         }
 
         var version = current + 1;
-        using var replicate = DataMessages.RentReplicateBody(collection, version, lineage, change);
+        using var replicate = DataMessages.RentReplicateBody(collection, version, lineage, stored);
         if (!FitsFrame(replicate))
         {
             return new DataChangeResult(DataChangeStatus.TooLarge, current, Self);
         }
 
-        if (!Feed(state, change.Items, version))
+        if (!Feed(state, stored.Items, version))
         {
             return new DataChangeResult(DataChangeStatus.StorageFailed, current, Self);
         }
@@ -1259,6 +1277,15 @@ public sealed partial class MeshNode
             }
 
             var (version, entries) = Read(state, s => (s.Version, query == DataQuery.One ? One(s.Get(key!)) : s.Items));
+            try
+            {
+                entries = Opened(collection, entries);
+            }
+            catch (InvalidOperationException e)
+            {
+                logger.LogError("{Message}", e.Message);
+                return (DataChangeStatus.Rejected, version, []);
+            }
 
             // The forwarded answer is the biggest frame: id + status + version + entries.
             var size = DataMessages.SerializeQueryAck(0, DataChangeStatus.Done, version, entries).Length + 1L + WireFormat.MaxAddressSize;

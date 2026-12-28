@@ -326,11 +326,23 @@ public sealed partial class MeshNode : IAsyncDisposable
                 change = change with { Settings = settings };
             }
 
+            SecretKeyWrap? newKey = null;
+            if (change.Operation == CollectionOperation.Add && PrepareSecretCollection(change.Name.Trim(), out newKey) is { } refused)
+            {
+                return new CollectionChangeResult(CollectionChangeStatus.InvalidSettings, Metadata.Version, Self, refused);
+            }
+
             var current = Metadata;
             var status = current.TryApply(change, ActiveNodes(), out var proposed);
             if (proposed is null)
             {
                 return new CollectionChangeResult(status, current.Version, Self);
+            }
+
+            if (newKey is not null)
+            {
+                // The first secret collection brings the key of all of them, committed with it.
+                proposed = proposed.WithSecretKey(newKey);
             }
 
             var outcome = await CommitAsync(proposed, cancellationToken).ConfigureAwait(false);
@@ -648,6 +660,7 @@ public sealed partial class MeshNode : IAsyncDisposable
         }
 
         tls = MeshTls.Create(options.Tls);
+        secrets = SecretKeys.Create(options.Tls);
         if (tls is not null)
         {
             logger.LogInformation("TLS on: certificate {Thumbprint}, valid until {NotAfter:yyyy-MM-dd}", tls.Thumbprint, tls.NotAfter);
@@ -730,6 +743,7 @@ public sealed partial class MeshNode : IAsyncDisposable
 
         storage?.Dispose();
         tls?.Dispose();
+        secrets?.Dispose();
         logger.LogInformation("Mesh node {Self} stopped", Self);
     }
 

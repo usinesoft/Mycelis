@@ -50,8 +50,11 @@ public sealed class CacheProduct(int keyCount = 3, string? directory = null, boo
             CacheSettings.Parse(settings, Defaults).Keys, Directory is null ? null : new CacheFiles(Directory, collection, flushToDisk, SegmentSize));
 
     /// <summary>Completes the settings of a new collection with <see cref="Defaults"/>; refuses unknown or invalid ones.</summary>
+    /// <exception cref="ArgumentException">A secret collection (<see cref="MeshSecrets"/>): the cache reads its store directly, values in clear.</exception>
     public override string? PrepareSettings(MeshNode node, string collection, string? settings) =>
-        CacheSettings.Parse(settings, Defaults).ToJson();
+        MeshSecrets.IsSecret(collection ?? "")
+            ? throw new ArgumentException("The cache has no secret collections (names starting with #).", nameof(collection))
+            : CacheSettings.Parse(settings, Defaults).ToJson();
 
     /// <summary>Both reads run on any node's copy: they only read the local store, lock-free.</summary>
     public override bool CanServeFromReplica(string operation) => operation is GetOperation or GetVersionedOperation or QueryOperation;

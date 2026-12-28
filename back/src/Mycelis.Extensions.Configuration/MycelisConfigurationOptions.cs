@@ -33,9 +33,14 @@ public sealed class MycelisConfigurationOptions
 
     /// <summary>
     /// A file holding the last configuration read from the store, used when the store can not be read. Written after
-    /// every successful load. Null (the default): no cache. Resolved values are stored in clear text.
+    /// every successful load. Null (the default): no cache. Resolved values are stored in clear text, so the file is not
+    /// written (and an older one is deleted) when the configuration reads a secret collection (name starting with
+    /// <c>#</c>), unless <see cref="CacheSecrets"/>.
     /// </summary>
     public string? CacheFile { get; set; }
+
+    /// <summary>Whether <see cref="CacheFile"/> may hold values read from secret collections, in clear. Default false.</summary>
+    public bool CacheSecrets { get; set; }
 
     /// <summary>Called with the reason every time a load or reload fails (also when the cache is used instead). Runs on the loading thread.</summary>
     public Action<Exception>? OnLoadError { get; set; }
@@ -79,7 +84,7 @@ public sealed class MycelisConfigurationOptions
     /// Reads the options from a configuration section (e.g. <c>Mycelis</c> in appsettings.json): <c>Endpoints</c> and
     /// <c>Collections</c> as arrays or comma-separated strings, <c>Optional</c>, <c>LoadTimeout</c>,
     /// <c>ReloadInterval</c> (TimeSpan text such as <c>00:00:30</c>), <c>CacheFile</c>, <c>Datacenter</c>, <c>Rack</c>
-    /// <c>UseTls</c> and <c>Token</c>.
+    /// <c>UseTls</c>, <c>Token</c> and <c>CacheSecrets</c>.
     /// Missing values keep their defaults.
     /// </summary>
     /// <exception cref="FormatException">A value can not be parsed.</exception>
@@ -102,6 +107,11 @@ public sealed class MycelisConfigurationOptions
         if (section["UseTls"] is { } useTls)
         {
             UseTls = bool.Parse(useTls);
+        }
+
+        if (section["CacheSecrets"] is { } cacheSecrets)
+        {
+            CacheSecrets = bool.Parse(cacheSecrets);
         }
 
         return this;

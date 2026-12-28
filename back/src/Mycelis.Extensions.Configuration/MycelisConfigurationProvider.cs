@@ -297,6 +297,22 @@ public sealed class MycelisConfigurationProvider : ConfigurationProvider, IDispo
             return;
         }
 
+        // The cache holds resolved values in clear: none from secret collections unless allowed. An older cache file is
+        // removed rather than kept as a fallback without the secrets.
+        if (!options.CacheSecrets && content.Documents.Any(d => d.Versions.Keys.Any(MeshSecrets.IsSecret)))
+        {
+            try
+            {
+                File.Delete(path);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                options.OnLoadError?.Invoke(e);
+            }
+
+            return;
+        }
+
         try
         {
             using var stream = new MemoryStream();

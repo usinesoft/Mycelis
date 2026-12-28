@@ -106,6 +106,7 @@ public class CacheMeshTests
             Assert.That(await cache.EnsureCollectionAsync("wide", keys: 4, cancellationToken: cancellationToken), Is.False);
             var otherCount = await Assert.ThrowsAsync<CacheException>(() => cache.EnsureCollectionAsync("wide", keys: 3, cancellationToken: cancellationToken));
             var tooMany = await Assert.ThrowsAsync<CacheException>(() => cache.EnsureCollectionAsync("huge", keys: 65, cancellationToken: cancellationToken));
+            var secret = await Assert.ThrowsAsync<CacheException>(() => cache.EnsureCollectionAsync("#secret", cancellationToken: cancellationToken));
             while (nodes.Any(n => n.GetStore("wide") is null || n.GetStore("narrow") is null))
             {
                 await Task.Delay(20, cancellationToken);
@@ -123,6 +124,7 @@ public class CacheMeshTests
                 Assert.That((await cache.KeyCountAsync("wide", cancellationToken), await cache.KeyCountAsync("none", cancellationToken)), Is.EqualTo((4, (int?)null)));
                 Assert.That(otherCount!.Message, Does.Contain("4 keys"));
                 Assert.That(tooMany!.Message, Does.Contain("InvalidSettings").And.Contain("1 to 64"));
+                Assert.That(secret!.Message, Does.Contain("no secret collections"));
                 Assert.That(wrongWidth, Is.Not.Null);
                 Assert.That((await cache.QueryAsync("wide", 3, 30, 30, cancellationToken: cancellationToken)).Single().Key, Is.EqualTo(1));
             }

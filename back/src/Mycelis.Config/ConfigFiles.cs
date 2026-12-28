@@ -137,8 +137,9 @@ public static class ConfigFiles
     {
         ArgumentNullException.ThrowIfNull(client);
         var metadata = await client.Mesh.GetMetadataAsync(cancellationToken).ConfigureAwait(false);
-        // The mesh's own collections (the access list) are not configuration: never exported.
-        var files = metadata.Collections.Where(c => !MeshAccess.IsReserved(c)).ToDictionary(c => c, FileName, StringComparer.Ordinal);
+        // The mesh's own collections (the access list) are not configuration, and secrets do not go to files (often a
+        // git working tree) in clear: never exported.
+        var files = metadata.Collections.Where(c => !MeshAccess.IsReserved(c) && !MeshSecrets.IsSecret(c)).ToDictionary(c => c, FileName, StringComparer.Ordinal);
         var clashes = files.GroupBy(f => f.Value, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1).ToList();
         if (clashes.Count > 0)
         {
@@ -293,6 +294,12 @@ public static class ConfigFiles
                 continue;
             }
 
+            if (MeshSecrets.IsSecret(collection))
+            {
+                errors.Add($"{file}: '{collection}' is a secret collection (names starting with #): folders hold no secrets, import it on its own");
+                continue;
+            }
+
             try
             {
                 ConfigDocument.Split(json ?? throw new FormatException("no content"));
@@ -334,7 +341,7 @@ public static class ConfigFiles
         }
 
         var imported = new HashSet<string>(documents.Select(d => d.Collection), StringComparer.Ordinal);
-        foreach (var collection in metadata.Collections.Where(c => !imported.Contains(c) && !MeshAccess.IsReserved(c)))
+        foreach (var collection in metadata.Collections.Where(c => !imported.Contains(c) && !MeshAccess.IsReserved(c) && !MeshSecrets.IsSecret(c)))
         {
             ConfigFileEntry entry;
             if (delete && !dryRun)

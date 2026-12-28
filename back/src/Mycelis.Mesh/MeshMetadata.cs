@@ -20,16 +20,27 @@ public sealed class MeshMetadata
 
     private readonly NodeAddress[] masters;
     private readonly string?[] settings;
+    private readonly SecretKeyWrap[] secretKeys;
 
-    private MeshMetadata(long version, string[] collections, NodeAddress[] masters, string?[] settings)
+    private MeshMetadata(long version, string[] collections, NodeAddress[] masters, string?[] settings, SecretKeyWrap[] secretKeys)
     {
         Version = version;
         Collections = collections;
         this.masters = masters;
         this.settings = settings;
+        this.secretKeys = secretKeys;
     }
 
-    public static MeshMetadata Initial { get; } = new(0, [], [], []);
+    public static MeshMetadata Initial { get; } = new(0, [], [], [], []);
+
+    /// <summary>
+    /// The data key of secret collections, wrapped for each certificate the mesh accepts (see <see cref="MeshSecrets"/>);
+    /// the first one's key is the one in use. Empty until the first secret collection is added.
+    /// </summary>
+    public IReadOnlyList<SecretKeyWrap> SecretKeys => secretKeys;
+
+    /// <summary>The same metadata (same version) with <paramref name="wrap"/> added: the controller adds it to a proposal.</summary>
+    internal MeshMetadata WithSecretKey(SecretKeyWrap wrap) => new(Version, [.. Collections], masters, settings, [.. secretKeys, wrap]);
 
     public long Version { get; }
 
@@ -154,7 +165,7 @@ public sealed class MeshMetadata
             changed = true;
         }
 
-        return changed ? new MeshMetadata(Version + 1, [.. Collections], next, settings) : null;
+        return changed ? new MeshMetadata(Version + 1, [.. Collections], next, settings, secretKeys) : null;
 
         NodeAddress? MostAdvanced(string collection)
         {
@@ -306,7 +317,9 @@ public sealed class MeshMetadata
 
             case CollectionOperation.Rename:
                 var newName = NormalizeName(change.NewName);
-                if (newName is null || MeshAccess.IsReserved(newName))
+
+                // A secret collection stays one (its values are encrypted), and a plain one stays plain.
+                if (newName is null || MeshAccess.IsReserved(newName) || MeshSecrets.IsSecret(newName) != MeshSecrets.IsSecret(name))
                 {
                     return CollectionChangeStatus.InvalidName;
                 }
@@ -328,13 +341,15 @@ public sealed class MeshMetadata
                 return CollectionChangeStatus.InvalidName;
         }
 
-        updated = new MeshMetadata(Version + 1, next, nextMasters, nextSettings);
+        updated = new MeshMetadata(Version + 1, next, nextMasters, nextSettings, secretKeys);
         return CollectionChangeStatus.Done;
     }
 
     /// <summary>
     /// Layout (little-endian): version (int64), count (int32), then per collection its name (see <see cref="WriteName"/>),
-    /// its master (address length, address bytes, port) and its settings (0 for none, or 1, UTF-8 length (uint16), bytes).
+    /// its master (address length, address bytes, port) and its settings (0 for none, or 1, UTF-8 length (uint16), bytes);
+    /// then, if there are any, the wrapped keys of secret collections: count (uint16), then per key its id, the
+    /// certificate's SHA-256 and the wrapped key (length (uint16), bytes).
     /// </summary>
     internal byte[] Serialize()
     {
@@ -349,6 +364,21 @@ public sealed class MeshMetadata
             WriteName(stream, Collections[i]);
             stream.Write(address[..WireFormat.WriteAddress(address, masters[i])]);
             WriteSettings(stream, settings[i]);
+        }
+
+        if (secretKeys.Length > 0)
+        {
+            Span<byte> number = stackalloc byte[sizeof(ushort)];
+            BinaryPrimitives.WriteUInt16LittleEndian(number, (ushort)secretKeys.Length);
+            stream.Write(number);
+            foreach (var wrap in secretKeys)
+            {
+                stream.Write(wrap.KeyId);
+                stream.Write(wrap.Certificate);
+                BinaryPrimitives.WriteUInt16LittleEndian(number, (ushort)wrap.Wrapped.Length);
+                stream.Write(number);
+                stream.Write(wrap.Wrapped);
+            }
         }
 
         return stream.ToArray();
@@ -385,22 +415,55 @@ public sealed class MeshMetadata
             masters[i] = master;
         }
 
+        List<SecretKeyWrap> keys = [];
+        if (!rest.IsEmpty)
+        {
+            if (rest.Length < sizeof(ushort))
+            {
+                return false;
+            }
+
+            var keyCount = BinaryPrimitives.ReadUInt16LittleEndian(rest);
+            rest = rest[sizeof(ushort)..];
+            for (var i = 0; i < keyCount; i++)
+            {
+                const int fixedSize = SecretKeyWrap.KeyIdSize + SecretKeyWrap.CertificateSize + sizeof(ushort);
+                if (rest.Length < fixedSize)
+                {
+                    return false;
+                }
+
+                var length = BinaryPrimitives.ReadUInt16LittleEndian(rest[(fixedSize - sizeof(ushort))..]);
+                if (length == 0 || rest.Length < fixedSize + length)
+                {
+                    return false;
+                }
+
+                keys.Add(new SecretKeyWrap(
+                    rest[..SecretKeyWrap.KeyIdSize].ToArray(), rest.Slice(SecretKeyWrap.KeyIdSize, SecretKeyWrap.CertificateSize).ToArray(),
+                    rest.Slice(fixedSize, length).ToArray()));
+                rest = rest[(fixedSize + length)..];
+            }
+        }
+
         if (!rest.IsEmpty || names.Distinct(StringComparer.Ordinal).Count() != count)
         {
             return false;
         }
 
-        metadata = new MeshMetadata(version, names, masters, settings);
+        metadata = new MeshMetadata(version, names, masters, settings, [.. keys]);
         return true;
     }
 
     /// <summary>
     /// Metadata read back from storage: null if a name is invalid or appears twice, or the version is negative.
     /// </summary>
-    internal static MeshMetadata? TryCreate(long version, IReadOnlyList<(string Name, NodeAddress Master, string? Settings)> collections)
+    internal static MeshMetadata? TryCreate(
+        long version, IReadOnlyList<(string Name, NodeAddress Master, string? Settings)> collections, IReadOnlyList<SecretKeyWrap>? secretKeys = null)
     {
         ArgumentNullException.ThrowIfNull(collections);
-        if (version < 0
+        secretKeys ??= [];
+        if (version < 0 || secretKeys.Any(k => !k.IsValid)
             || collections.Any(c => c.Master is null || NormalizeName(c.Name) != c.Name || !IsValidSettings(c.Settings))
             || collections.Select(c => c.Name).Distinct(StringComparer.Ordinal).Count() != collections.Count)
         {
@@ -408,7 +471,7 @@ public sealed class MeshMetadata
         }
 
         return new MeshMetadata(
-            version, [.. collections.Select(c => c.Name)], [.. collections.Select(c => c.Master)], [.. collections.Select(c => c.Settings)]);
+            version, [.. collections.Select(c => c.Name)], [.. collections.Select(c => c.Master)], [.. collections.Select(c => c.Settings)], [.. secretKeys]);
     }
 
     /// <summary>Settings on the wire: 0 for none, or 1, UTF-8 byte length (uint16), then the bytes.</summary>

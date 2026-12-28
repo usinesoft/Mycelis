@@ -182,6 +182,14 @@ public sealed partial class MeshNode
             return new DataChangeResult(DataChangeStatus.Rejected, version - 1, Self, reason);
         }
 
+        if (Sealed(collection, change, out var sealError) is not { } stored)
+        {
+            return new DataChangeResult(DataChangeStatus.Rejected, version - 1, Self, sealError);
+        }
+
+        change = stored;
+        items = stored.Items;
+
         var last = stream.Step == FeedStep.Last;
         var sent = SendFeedPageAsync(session.Replicas, collection, version, session.Lineage, change, options.FeedSessionTimeout);
         DataChangeStatus? failed = null;

@@ -23,10 +23,20 @@ internal sealed class ConfigTestMesh : IAsyncDisposable
     /// <summary>The nodes' mesh endpoints, as <c>ip:port</c>.</summary>
     public IEnumerable<string> Endpoints => Nodes.Select(n => n.Self.ToString());
 
-    public static async Task<ConfigTestMesh> StartAsync(CancellationToken cancellationToken)
+    /// <param name="tls">If given, the mesh's TLS (clients then need <see cref="MeshClientOptions.UseTls"/>).</param>
+    public static async Task<ConfigTestMesh> StartAsync(CancellationToken cancellationToken, MeshTlsOptions? tls = null)
     {
         var inventory = new StaticNodeInventory(FreePorts(3).Select(p => new NodeAddress(IPAddress.Loopback, p)).ToList());
-        MeshNode[] nodes = [.. inventory.Nodes.Select(a => new MeshNode(a, inventory, Options, product: new ConfigProduct()))];
+        var options = tls is null ? Options : new MeshOptions
+        {
+            ConnectRetryInterval = Options.ConnectRetryInterval,
+            ConnectTimeout = Options.ConnectTimeout,
+            HeartbeatInterval = Options.HeartbeatInterval,
+            MissedHeartbeatsBeforeDisabled = Options.MissedHeartbeatsBeforeDisabled,
+            ForwardTimeout = Options.ForwardTimeout,
+            Tls = tls,
+        };
+        MeshNode[] nodes = [.. inventory.Nodes.Select(a => new MeshNode(a, inventory, options, product: new ConfigProduct()))];
         foreach (var node in nodes)
         {
             node.Start();

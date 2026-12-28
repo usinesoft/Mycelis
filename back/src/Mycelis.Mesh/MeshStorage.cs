@@ -108,7 +108,10 @@ public sealed class JsonFileMeshStorage : MeshStorage
             collections.Add((collection.Name, master, collection.Settings));
         }
 
-        return file.Format == Format && MeshMetadata.TryCreate(file.Version, collections) is { } metadata
+        var keys = (file.SecretKeys ?? []).Select(k => k is { KeyId: { } id, Certificate: { } certificate, Wrapped: { } wrapped }
+            ? new SecretKeyWrap(id, certificate, wrapped)
+            : throw Invalid(metadataPath)).ToList();
+        return file.Format == Format && MeshMetadata.TryCreate(file.Version, collections, keys) is { } metadata
             ? metadata
             : throw Invalid(metadataPath);
     }
@@ -117,7 +120,8 @@ public sealed class JsonFileMeshStorage : MeshStorage
     {
         ArgumentNullException.ThrowIfNull(metadata);
         var file = new MetadataFile(
-            Format, metadata.Version, [.. metadata.Collections.Select(name => new MetadataCollection(name, metadata.MasterOf(name)!.ToString(), metadata.SettingsOf(name)))]);
+            Format, metadata.Version, [.. metadata.Collections.Select(name => new MetadataCollection(name, metadata.MasterOf(name)!.ToString(), metadata.SettingsOf(name)))],
+            metadata.SecretKeys.Count == 0 ? null : [.. metadata.SecretKeys.Select(k => new SecretKeyRecord(k.KeyId, k.Certificate, k.Wrapped))]);
         TransactionalFile.Write(metadataPath, JsonSerializer.SerializeToUtf8Bytes(file, Json.MetadataFile));
     }
 
@@ -236,7 +240,10 @@ public sealed class JsonFileMeshStorage : MeshStorage
     private static InvalidDataException Invalid(string path) => new($"'{path}' is not a valid Mycelis file.");
 }
 
-internal sealed record MetadataFile(int Format, long Version, List<MetadataCollection>? Collections);
+internal sealed record MetadataFile(int Format, long Version, List<MetadataCollection>? Collections, List<SecretKeyRecord>? SecretKeys = null);
+
+/// <summary>A wrapped key of secret collections (<see cref="SecretKeyWrap"/>), each part in base64.</summary>
+internal sealed record SecretKeyRecord(byte[]? KeyId, byte[]? Certificate, byte[]? Wrapped);
 
 internal sealed record MetadataCollection(string? Name, string? Master, string? Settings = null);
 
