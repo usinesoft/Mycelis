@@ -202,12 +202,22 @@ public static class MeshAccess
         Check(result.Status, result.Message);
     }
 
-    /// <summary>Retries while the collection's master takes it over (just added, or its master moved): a few seconds.</summary>
+    /// <summary>Retries while the collection's master takes it over (just added, or its master moved) or a node does not know the list yet: a few seconds.</summary>
     private static async Task<T> RetryAsync<T>(Func<Task<T>> request, Func<T, DataChangeStatus> status, CancellationToken cancellationToken)
     {
         for (var attempt = 0; ; attempt++)
         {
-            var result = await request().ConfigureAwait(false);
+            T result;
+            try
+            {
+                result = await request().ConfigureAwait(false);
+            }
+            catch (MeshAccessDeniedException ex) when (ex.NotKnownYet && attempt < 50)
+            {
+                await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
             if (attempt >= 50 || status(result) is not (DataChangeStatus.UnknownCollection or DataChangeStatus.NotMaster or DataChangeStatus.Unreachable))
             {
                 return result;
@@ -302,7 +312,15 @@ public static class MeshAccess
 }
 
 /// <summary>A node refused a request: the client's token is missing, unknown, or its role is not enough.</summary>
-public sealed class MeshAccessDeniedException(string message) : MeshClientException(message);
+public sealed class MeshAccessDeniedException(string message, bool notKnownYet = false) : MeshClientException(message)
+{
+    /// <summary>
+    /// The node does not know the access list yet (just created, being synced, or its metadata behind): the same
+    /// request may succeed in a moment or on another node. The client tries its other nodes, the
+    /// <see cref="MeshAccess"/> helpers retry.
+    /// </summary>
+    public bool NotKnownYet { get; } = notKnownYet;
+}
 
 /// <summary>
 /// One state of a node's access list, immutable: what it was built from (to see when it is out of date) and the

@@ -283,7 +283,11 @@ internal sealed class MeshConnection : IDisposable
 
         if ((MessageKind)frame.Kind == MessageKind.Forbidden)
         {
-            waiter.Post(new MeshAccessDeniedException($"{Node} refused: {System.Text.Encoding.UTF8.GetString(frame.Body)}"));
+            // Body: flags (bit 0: the node does not know the access list yet), then the reason in UTF-8.
+            var body = frame.Body;
+            var notKnownYet = body.Length > 0 && (body[0] & 1) != 0;
+            var reason = body.Length > 0 ? System.Text.Encoding.UTF8.GetString(body, 1, body.Length - 1) : "";
+            waiter.Post(new MeshAccessDeniedException($"{Node} refused: {reason}", notKnownYet));
         }
         else if ((MessageKind)frame.Kind != waiter.Expected)
         {

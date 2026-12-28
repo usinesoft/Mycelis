@@ -596,7 +596,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
                 LearnMaster(name, (AsDataStatus(direct.Status), direct.Master));
                 return direct;
             }
-            catch (Exception ex) when (ex is TimeoutException or NodeUnavailableException or MeshClientException and not MeshAccessDeniedException)
+            catch (Exception ex) when (ex is TimeoutException or NodeUnavailableException or MeshClientException and not MeshAccessDeniedException { NotKnownYet: false })
             {
                 logger.LogDebug("Replica read from {Node} failed ({Reason}); trying the nodes in turn", pool.Node, ex.Message);
             }
@@ -757,7 +757,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
                     return direct;
                 }
             }
-            catch (Exception ex) when (ex is TimeoutException or NodeUnavailableException or MeshClientException and not MeshAccessDeniedException)
+            catch (Exception ex) when (ex is TimeoutException or NodeUnavailableException or MeshClientException and not MeshAccessDeniedException { NotKnownYet: false })
             {
                 logger.LogDebug("Master {Master} of {Collection} failed ({Reason}); routing through the mesh", master, collection, ex.Message);
             }

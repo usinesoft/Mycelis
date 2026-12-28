@@ -1291,7 +1291,17 @@ public sealed partial class MeshNode : IAsyncDisposable
             session.Granted = granted = new Grant(list, list.RoleOf(session.Token));
         }
 
-        return granted.Role >= needed ? null : (MessageKind.Forbidden, Encoding.UTF8.GetBytes(list.Refusal(session.Token, granted.Role, needed)));
+        if (granted.Role >= needed)
+        {
+            return null;
+        }
+
+        // Flags (bit 0: the list is not known yet, so the client may try again or elsewhere), then the reason.
+        var reason = list.Refusal(session.Token, granted.Role, needed);
+        var body = new byte[1 + Encoding.UTF8.GetByteCount(reason)];
+        body[0] = list.Kind == AccessList.AccessKind.Closed ? (byte)1 : (byte)0;
+        Encoding.UTF8.GetBytes(reason, body.AsSpan(1));
+        return (MessageKind.Forbidden, body);
     }
 
     /// <summary>
