@@ -1,8 +1,8 @@
-import { Injectable, inject } from '@angular/core';
+import { Injectable, inject, signal } from '@angular/core';
 import { HttpClient, HttpErrorResponse, HttpParams } from '@angular/common/http';
 import { Observable, map } from 'rxjs';
 
-/** Shapes of the configuration server's API (see back/src/Mycelis.Config.Server/ConfigApi.cs). */
+/** Shapes of the configuration application's API (see back/src/Mycelis.Config.App/ConfigApi.cs). */
 export interface CollectionList {
   collections: string[];
   metadataVersion: number;
@@ -76,17 +76,37 @@ export function configError(failure: unknown): ConfigError & { status: number } 
 
     return {
       status: failure.status,
-      error: failure.status === 0 ? 'The node does not answer.' : failure.message,
+      error: failure.status === 0 ? 'The application does not answer.' : failure.message,
     };
   }
 
   return { status: 0, error: String(failure) };
 }
 
-/** The configuration store, through the node's HTTP API. Names and keys go in query strings: they may hold anything. */
+/** The environment the API calls go to (`env=`, added by the application's interceptor); null: none named. */
+@Injectable({ providedIn: 'root' })
+export class CurrentEnvironment {
+  readonly name = signal<string | null>(null);
+}
+
+/** For the UI's refresh: the store's metadata version, and the open collection's version (null: unknown). */
+export interface StoreStatus {
+  metadataVersion: number;
+  version: number | null;
+}
+
+/**
+ * A configuration store, through the application's HTTP API (the environment is added to every call by the
+ * application's interceptor). Names and keys go in query strings: they may hold anything.
+ */
 @Injectable({ providedIn: 'root' })
 export class ConfigApi {
   private readonly http = inject(HttpClient);
+  private readonly environment = inject(CurrentEnvironment);
+
+  status(name: string | null): Observable<StoreStatus> {
+    return this.http.get<StoreStatus>('/api/config/status', name === null ? {} : { params: { name } });
+  }
 
   list(): Observable<CollectionList> {
     return this.http.get<CollectionList>('/api/config/collections');
@@ -133,8 +153,11 @@ export class ConfigApi {
       .pipe(map((answer) => answer.files));
   }
 
-  /** The address of the same files as a zip, for browsers that can not write to a folder. */
-  readonly exportZipUrl = '/api/config/export.zip';
+  /** The address of the same files as a zip, for browsers that can not write to a folder (a link: env in it). */
+  get exportZipUrl(): string {
+    const name = this.environment.name();
+    return name === null ? '/api/config/export.zip' : `/api/config/export.zip?env=${encodeURIComponent(name)}`;
+  }
 
   /**
    * Replaces each collection with the document of its file (created if needed); every file is checked first and

@@ -2,25 +2,28 @@ using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.Mvc;
 using Mycelis.Mesh;
 
-namespace Mycelis.Config.Server;
+namespace Mycelis.Config.App;
 
 /// <summary>
-/// The configuration store's HTTP API, for the dashboard's Configuration tab: list, create, rename and remove
-/// collections, read a document with the version of each value, save it whole or one value at a time (refused with 409
-/// when a value changed since it was read), and resolve it. Every call goes through an <see cref="IMeshClient"/> of
-/// this node, which routes to the controller and the masters. Collection names and keys go in query strings or bodies,
-/// never in the path: they may hold any character. No authentication yet.
+/// The configuration stores' HTTP API, for the application's UI: list, create, rename and remove collections, read a
+/// document with the version of each value, save it whole or one value at a time (refused with 409 when a value changed
+/// since it was read), resolve it, and export or import every collection as files. Every call names its environment
+/// (<c>env=</c>) and goes through the mesh client of the token the browser signed in with (<see cref="ConfigSession"/>):
+/// the mesh checks the rights. Collection names and keys go in query strings or bodies, never in the path: they may
+/// hold any character.
 /// </summary>
 public static class ConfigApi
 {
-    public const string ProductName = "config";
-
     public static IEndpointRouteBuilder MapConfigApi(this IEndpointRouteBuilder app)
     {
         ArgumentNullException.ThrowIfNull(app);
-        var api = app.MapGroup("/api/config").AddEndpointFilter(async (context, next) =>
+        // The group in a variable of its own type: the request delegate generator does not see through
+        // AddEndpointFilter's generic return, and without it the endpoints fall back to reflection (fails under AOT).
+        RouteGroupBuilder api = app.MapGroup("/api/config");
+        api.AddEndpointFilter(async (context, next) =>
         {
             try
             {
@@ -30,10 +33,14 @@ public static class ConfigApi
             {
                 return Error(StatusCodes.Status422UnprocessableEntity, e.Message);
             }
+            catch (SignInRequiredException e)
+            {
+                return Json(new ErrorResponse(e.Message, Environment: e.Environment), Context.ErrorResponse, StatusCodes.Status401Unauthorized);
+            }
             catch (MeshAccessDeniedException e)
             {
-                // The node's own client has no token: with an access list, this API only works where it is open.
-                return Error(StatusCodes.Status403Forbidden, $"The mesh has an access list, which this API does not support: {e.Message}");
+                // The token's role does not allow it, or the token is no longer valid (renewed, removed): the mesh says which.
+                return Error(StatusCodes.Status403Forbidden, e.Message);
             }
             catch (MeshClientException e)
             {
@@ -41,28 +48,42 @@ public static class ConfigApi
             }
         });
 
-        api.MapGet("/collections", async (IMeshClient mesh, CancellationToken cancellationToken) =>
+        api.MapGet("/collections", async ([FromServices] ConfigSession session, CancellationToken cancellationToken) =>
         {
-            var metadata = await mesh.GetMetadataAsync(cancellationToken);
+            var metadata = await session.Mesh.GetMetadataAsync(cancellationToken);
             return Json(new CollectionListResponse([.. metadata.Collections.Where(c => !MeshAccess.IsReserved(c))], metadata.Version), Context.CollectionListResponse);
         });
 
-        api.MapPost("/collections", async (CreateRequest request, IMeshClient mesh, CancellationToken cancellationToken) =>
+        // For the UI's refresh: the metadata version, and the version of the collection shown (null: unknown collection).
+        api.MapGet("/status", async (string? name, [FromServices] ConfigSession session, CancellationToken cancellationToken) =>
         {
-            var added = await mesh.ChangeCollectionAsync(CollectionChange.Add(request.Name), cancellationToken);
+            var metadata = await session.Mesh.GetMetadataAsync(cancellationToken);
+            long? version = null;
+            if (!string.IsNullOrEmpty(name) && metadata.Contains(name))
+            {
+                var versions = await new ConfigClient(session.Mesh).VersionsAsync(name, cancellationToken);
+                version = versions.Status == ProductStatus.Done && versions.Versions.TryGetValue(name, out var v) ? v : null;
+            }
+
+            return Json(new StatusResponse(metadata.Version, version), Context.StatusResponse);
+        });
+
+        api.MapPost("/collections", async (CreateRequest request, [FromServices] ConfigSession session, CancellationToken cancellationToken) =>
+        {
+            var added = await session.Mesh.ChangeCollectionAsync(CollectionChange.Add(request.Name), cancellationToken);
             if (added.Status != CollectionChangeStatus.Done || string.IsNullOrWhiteSpace(request.Document))
             {
                 return FromCollectionChange(added);
             }
 
             // the new master takes the collection over first: the import retries meanwhile
-            var imported = await new ConfigClient(mesh).ImportAsync(request.Name, request.Document, cancellationToken: cancellationToken);
+            var imported = await new ConfigClient(session.Mesh).ImportAsync(request.Name, request.Document, cancellationToken: cancellationToken);
             return FromDataChange(imported);
         });
 
-        api.MapGet("/collection", async (string name, IMeshClient mesh, CancellationToken cancellationToken) =>
+        api.MapGet("/collection", async (string name, [FromServices] ConfigSession session, CancellationToken cancellationToken) =>
         {
-            var read = await new ConfigClient(mesh).ReadAsync(name, cancellationToken);
+            var read = await new ConfigClient(session.Mesh).ReadAsync(name, cancellationToken);
             if (read.Status != DataChangeStatus.Done)
             {
                 return FromDataChange(new DataChangeResult(read.Status, read.Version, read.Master));
@@ -72,18 +93,18 @@ public static class ConfigApi
             return Json(new DocumentResponse(name, read.Version, read.Master?.ToString(), read.Json!, values), Context.DocumentResponse);
         });
 
-        api.MapPut("/collection", async (string name, SaveRequest request, IMeshClient mesh, CancellationToken cancellationToken) =>
-            FromDataChange(await new ConfigClient(mesh).SaveAsync(name, request.Document, request.Versions ?? [], cancellationToken)));
+        api.MapPut("/collection", async (string name, SaveRequest request, [FromServices] ConfigSession session, CancellationToken cancellationToken) =>
+            FromDataChange(await new ConfigClient(session.Mesh).SaveAsync(name, request.Document, request.Versions ?? [], cancellationToken)));
 
-        api.MapDelete("/collection", async (string name, IMeshClient mesh, CancellationToken cancellationToken) =>
-            FromCollectionChange(await mesh.ChangeCollectionAsync(CollectionChange.Remove(name), cancellationToken)));
+        api.MapDelete("/collection", async (string name, [FromServices] ConfigSession session, CancellationToken cancellationToken) =>
+            FromCollectionChange(await session.Mesh.ChangeCollectionAsync(CollectionChange.Remove(name), cancellationToken)));
 
-        api.MapPost("/rename", async (RenameRequest request, IMeshClient mesh, CancellationToken cancellationToken) =>
-            FromCollectionChange(await mesh.ChangeCollectionAsync(CollectionChange.Rename(request.Name, request.NewName), cancellationToken)));
+        api.MapPost("/rename", async (RenameRequest request, [FromServices] ConfigSession session, CancellationToken cancellationToken) =>
+            FromCollectionChange(await session.Mesh.ChangeCollectionAsync(CollectionChange.Rename(request.Name, request.NewName), cancellationToken)));
 
-        api.MapGet("/resolve", async (string name, string? key, IMeshClient mesh, CancellationToken cancellationToken) =>
+        api.MapGet("/resolve", async (string name, string? key, [FromServices] ConfigSession session, CancellationToken cancellationToken) =>
         {
-            var resolved = await new ConfigClient(mesh).ResolveAsync(name, string.IsNullOrEmpty(key) ? null : key, cancellationToken);
+            var resolved = await new ConfigClient(session.Mesh).ResolveAsync(name, string.IsNullOrEmpty(key) ? null : key, cancellationToken);
             return resolved.Status switch
             {
                 ProductStatus.Done => Json(new ResolveResponse(resolved.Json!, new(resolved.Versions, StringComparer.Ordinal)), Context.ResolveResponse),
@@ -93,19 +114,19 @@ public static class ConfigApi
             };
         });
 
-        api.MapPut("/value", async (string name, SetValueRequest request, IMeshClient mesh, CancellationToken cancellationToken) =>
-            FromDataChange(await new ConfigClient(mesh).SetAsync(name, request.Key, request.Value, request.Version, cancellationToken)));
+        api.MapPut("/value", async (string name, SetValueRequest request, [FromServices] ConfigSession session, CancellationToken cancellationToken) =>
+            FromDataChange(await new ConfigClient(session.Mesh).SetAsync(name, request.Key, request.Value, request.Version, cancellationToken)));
 
-        api.MapDelete("/value", async (string name, string key, long? version, IMeshClient mesh, CancellationToken cancellationToken) =>
-            FromDataChange(await new ConfigClient(mesh).DeleteAsync(name, key, version, cancellationToken)));
+        api.MapDelete("/value", async (string name, string key, long? version, [FromServices] ConfigSession session, CancellationToken cancellationToken) =>
+            FromDataChange(await new ConfigClient(session.Mesh).DeleteAsync(name, key, version, cancellationToken)));
 
         // every collection as files (ConfigFiles: one <name>.json each), and back: the dashboard writes them to a folder
-        api.MapGet("/export", async (IMeshClient mesh, CancellationToken cancellationToken) =>
+        api.MapGet("/export", async ([FromServices] ConfigSession session, CancellationToken cancellationToken) =>
         {
             IReadOnlyList<ConfigFileDocument> documents;
             try
             {
-                documents = await ConfigFiles.ReadAllAsync(new ConfigClient(mesh), cancellationToken);
+                documents = await ConfigFiles.ReadAllAsync(new ConfigClient(session.Mesh), cancellationToken);
             }
             catch (InvalidOperationException e)
             {
@@ -116,12 +137,12 @@ public static class ConfigApi
             return Json(new ExportResponse(files), Context.ExportResponse);
         });
 
-        api.MapGet("/export.zip", async (IMeshClient mesh, CancellationToken cancellationToken) =>
+        api.MapGet("/export.zip", async ([FromServices] ConfigSession session, CancellationToken cancellationToken) =>
         {
             IReadOnlyList<ConfigFileDocument> documents;
             try
             {
-                documents = await ConfigFiles.ReadAllAsync(new ConfigClient(mesh), cancellationToken);
+                documents = await ConfigFiles.ReadAllAsync(new ConfigClient(session.Mesh), cancellationToken);
             }
             catch (InvalidOperationException e)
             {
@@ -146,10 +167,10 @@ public static class ConfigApi
             return TypedResults.File(zip.ToArray(), "application/zip", "configuration.zip");
         });
 
-        api.MapPost("/import", async (ImportRequest request, IMeshClient mesh, CancellationToken cancellationToken) =>
+        api.MapPost("/import", async (ImportRequest request, [FromServices] ConfigSession session, CancellationToken cancellationToken) =>
         {
             var entries = await ConfigFiles.ImportAllAsync(
-                new ConfigClient(mesh), request.Files.Select(f => new ConfigFile(f.Name, f.Document)), request.Delete, request.DryRun, cancellationToken);
+                new ConfigClient(session.Mesh), request.Files.Select(f => new ConfigFile(f.Name, f.Document)), request.Delete, request.DryRun, cancellationToken);
             FileEntryResponse[] answer =
                 [.. entries.Select(e => new FileEntryResponse(e.Collection, e.File, JsonNamingPolicy.CamelCase.ConvertName(e.Action.ToString()), e.Version, e.Error))];
             return Json(new ImportResponse(answer), Context.ImportResponse);
@@ -223,7 +244,11 @@ public sealed record ChangeResponse(string Status, long Version);
 public sealed record ResolveResponse(string Json, Dictionary<string, long> Versions);
 
 /// <param name="Key">For a conflict: the value that changed, and its current version (0: removed).</param>
-public sealed record ErrorResponse(string Error, string? Key = null, long? Version = null);
+/// <param name="Environment">For a 401: the environment to sign in to.</param>
+public sealed record ErrorResponse(string Error, string? Key = null, long? Version = null, string? Environment = null);
+
+/// <param name="Version">The collection's version on its master, or null.</param>
+public sealed record StatusResponse(long MetadataVersion, long? Version);
 
 /// <param name="Document">The file's text (\n line endings), null if the collection could not be read (<paramref name="Error"/>).</param>
 public sealed record ExportFile(string Collection, string File, long? Version, string? Document, string? Error);
@@ -244,6 +269,7 @@ public sealed record ImportResponse(FileEntryResponse[] Entries);
 
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
 [JsonSerializable(typeof(CollectionListResponse))]
+[JsonSerializable(typeof(StatusResponse))]
 [JsonSerializable(typeof(CreateRequest))]
 [JsonSerializable(typeof(RenameRequest))]
 [JsonSerializable(typeof(DocumentResponse))]

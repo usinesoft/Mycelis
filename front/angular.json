@@ -71,6 +71,78 @@
           "builder": "@angular/build:unit-test"
         }
       }
+    },
+    "mycelis-config-app": {
+      "projectType": "application",
+      "schematics": {},
+      "root": "config-app",
+      "sourceRoot": "config-app/src",
+      "prefix": "app",
+      "architect": {
+        "build": {
+          "builder": "@angular/build:application",
+          "options": {
+            "browser": "config-app/src/main.ts",
+            "tsConfig": "tsconfig.config-app.json",
+            "assets": [
+              {
+                "glob": "**/*",
+                "input": "public"
+              }
+            ],
+            "styles": [
+              "src/styles.css"
+            ],
+            "index": "config-app/src/index.html",
+            "outputPath": "dist/mycelis-config-app"
+          },
+          "configurations": {
+            "production": {
+              "budgets": [
+                {
+                  "type": "initial",
+                  "maximumWarning": "500kB",
+                  "maximumError": "1MB"
+                },
+                {
+                  "type": "anyComponentStyle",
+                  "maximumWarning": "8kB",
+                  "maximumError": "12kB"
+                }
+              ],
+              "outputHashing": "all"
+            },
+            "development": {
+              "optimization": false,
+              "extractLicenses": false,
+              "sourceMap": true
+            }
+          },
+          "defaultConfiguration": "production"
+        },
+        "serve": {
+          "builder": "@angular/build:dev-server",
+          "options": {
+            "proxyConfig": "proxy.config-app.conf.json",
+            "port": 4201
+          },
+          "configurations": {
+            "production": {
+              "buildTarget": "mycelis-config-app:build:production"
+            },
+            "development": {
+              "buildTarget": "mycelis-config-app:build:development"
+            }
+          },
+          "defaultConfiguration": "development"
+        },
+        "test": {
+          "builder": "@angular/build:unit-test",
+          "options": {
+            "tsConfig": "tsconfig.config-app.spec.json"
+          }
+        }
+      }
     }
   }
 }

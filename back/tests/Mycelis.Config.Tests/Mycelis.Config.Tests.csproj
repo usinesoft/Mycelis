@@ -30,7 +30,7 @@
     <ProjectReference Include="..\..\src\Mycelis.Config\Mycelis.Config.csproj" />
     <ProjectReference Include="..\..\src\Mycelis.Config.Cli\Mycelis.Config.Cli.csproj" />
     <ProjectReference Include="..\..\src\Mycelis.Extensions.Configuration\Mycelis.Extensions.Configuration.csproj" />
-    <ProjectReference Include="..\..\src\Mycelis.Config.Server\Mycelis.Config.Server.csproj" />
+    <ProjectReference Include="..\..\src\Mycelis.Config.App\Mycelis.Config.App.csproj" />
   </ItemGroup>
 
 </Project>

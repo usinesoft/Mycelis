@@ -1,0 +1,77 @@
+<header class="topbar">
+  <div class="brand">
+    <app-logo [size]="30" />
+    <span class="wordmark">Mycelis</span>
+    <span class="product">configuration</span>
+  </div>
+
+  @if (sessions.name(); as name) {
+    @if (sessions.signedIn()) {
+      <div class="account">
+        <span class="muted">Signed in to <strong>{{ name }}</strong></span>
+        <button type="button" (click)="signOut()">Sign out</button>
+      </div>
+    }
+  }
+</header>
+
+@if (sessions.environments(); as environments) {
+  <nav class="tabs" aria-label="Environments">
+    @for (e of environments; track e.name) {
+      <button type="button" [class.on]="e.name === sessions.name()" (click)="choose(e.name)">
+        {{ e.name }}
+        @if (e.signedIn) {
+          <span class="signed" title="Signed in" aria-label="signed in">●</span>
+        }
+      </button>
+    }
+  </nav>
+}
+
+<main>
+  @if (sessions.error(); as e) {
+    <p class="message error">{{ e }}</p>
+  } @else if (sessions.environments() === null) {
+    <p class="muted">Loading…</p>
+  } @else if (sessions.name(); as name) {
+    @if (!sessions.signedIn()) {
+      <form class="card sign-in" (submit)="signIn($event)">
+        <h2>Sign in to {{ name }}</h2>
+        <label>
+          Your token in this environment
+          <input
+            type="password"
+            autocomplete="current-password"
+            spellcheck="false"
+            [value]="token()"
+            (input)="token.set($any($event.target).value)"
+          />
+        </label>
+        <p class="muted">
+          Tokens come from the environment's access list (an admin runs
+          <code>access add &lt;name&gt; &lt;read|write|admin&gt;</code>). Leave it empty for a store without an access
+          list.
+        </p>
+        @if (signInError(); as e) {
+          <p class="message error">{{ e }}</p>
+        }
+        <button type="submit" class="primary" [disabled]="signingIn()">Sign in</button>
+      </form>
+    } @else {
+      @for (current of [name]; track current) {
+        <!-- CodeMirror comes with the editor (~124 KB gzipped): the sign-in page does not wait for it -->
+        @defer {
+          <app-config-editor
+            [metadataVersion]="metadataVersion()"
+            [dataVersions]="dataVersions()"
+            (opened)="open.set($event)"
+          />
+        } @placeholder {
+          <p class="muted">Loading…</p>
+        }
+      }
+    }
+  } @else {
+    <p class="muted">No environment is configured (ConfigApp:Environments).</p>
+  }
+</main>

@@ -228,30 +228,16 @@ describe('App', () => {
     expect(page.querySelector('.controller-tile')?.textContent).toContain('127.0.0.1:6100');
     fixture.destroy();
   });
-  it('shows the Configuration tab only on a configuration server', async () => {
+  it('has no configuration tab: the configuration application edits the stores', async () => {
     const fixture = TestBed.createComponent(App);
     const http = TestBed.inject(HttpTestingController);
 
     await new Promise((resolve) => setTimeout(resolve));
-    http.expectOne('/api/mesh').flush(sample);
+    http.expectOne('/api/mesh').flush({ ...sample, product: 'config' });
     await fixture.whenStable();
     const page = fixture.nativeElement as HTMLElement;
     expect(page.querySelector('.tabs')).toBeNull();
-
-    fixture.componentInstance['status'].set({ ...sample, product: 'config' });
-    await fixture.whenStable();
-    const tabs = page.querySelectorAll<HTMLButtonElement>('.tabs button');
-    expect([...tabs].map((t) => t.textContent?.trim())).toEqual(['Mesh', 'Configuration']);
     expect(page.querySelector('.node-card')).toBeTruthy();
-
-    tabs[1].click();
-    await fixture.whenStable();
-    expect(page.querySelector('.node-card')).toBeNull();
-    expect(location.hash).toBe('#config');
-    tabs[0].click();
-    await fixture.whenStable();
-    expect(page.querySelector('.node-card')).toBeTruthy();
-    expect(location.hash).toBe('');
     fixture.destroy();
   });
 });

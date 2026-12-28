@@ -1,0 +1,14 @@
+/* The configuration application (config-app/): it also uses the dashboard's logo and styles. */
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./out-tsc/config-app",
+    "types": []
+  },
+  "include": [
+    "config-app/src/**/*.ts"
+  ],
+  "exclude": [
+    "config-app/src/**/*.spec.ts"
+  ]
+}

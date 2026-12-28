@@ -5,8 +5,11 @@
     "ng": "ng",
     "start": "ng serve",
     "build": "ng build",
+    "build:config-app": "ng build mycelis-config-app",
+    "start:config-app": "ng serve mycelis-config-app",
     "watch": "ng build --watch --configuration development",
-    "test": "ng test"
+    "test": "ng test",
+    "test:config-app": "ng test mycelis-config-app"
   },
   "private": true,
   "packageManager": "npm@11.6.2",

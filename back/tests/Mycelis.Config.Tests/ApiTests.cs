@@ -7,12 +7,15 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.Extensions.DependencyInjection;
-using Mycelis.Config.Server;
+using Mycelis.Config.App;
 using Mycelis.Mesh;
 
 namespace Mycelis.Config.Tests;
 
-/// <summary>The configuration server's HTTP API (<see cref="ConfigApi"/>) on a real web host, over a three-node mesh.</summary>
+/// <summary>
+/// The configuration application's HTTP API (<see cref="ConfigApi"/>) on a real web host, signed in to one environment
+/// (a three-node mesh without an access list), every request through its pipeline.
+/// </summary>
 [CancelAfter(30_000)]
 public class ApiTests
 {
@@ -27,16 +30,9 @@ public class ApiTests
     {
         cluster = await ConfigTestMesh.StartAsync(TestContext.CurrentContext.CancellationToken);
 
-        var builder = WebApplication.CreateSlimBuilder();
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddSingleton<IMeshClient>(new MeshClient([cluster.Nodes[2].Self]));
-        builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.TypeInfoResolverChain.Insert(0, ConfigApiJsonContext.Default));
-        app = builder.Build();
-        app.MapConfigApi();
-        await app.StartAsync();
-
-        var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
-        http = new HttpClient { BaseAddress = new Uri(address) };
+        (app, http) = await AppHost.StartAsync([new EnvironmentOptions { Name = "test", Endpoints = [cluster.Nodes[2].Self.ToString()] }]);
+        var signedIn = await http.PostAsJsonAsync("/api/session", new SignInRequest("test", ""));
+        Assert.That(signedIn.StatusCode, Is.EqualTo(HttpStatusCode.OK), await signedIn.Content.ReadAsStringAsync());
     }
 
     [TearDown]
@@ -44,7 +40,7 @@ public class ApiTests
     {
         http.Dispose();
         await app.StopAsync();
-        await app.DisposeAsync(); // disposes the client
+        await app.DisposeAsync(); // disposes the clients
         await cluster.DisposeAsync();
     }
 

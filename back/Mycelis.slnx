@@ -8,6 +8,7 @@
     <Project Path="src/Mycelis.Config/Mycelis.Config.csproj" />
     <Project Path="src/Mycelis.Config.Server/Mycelis.Config.Server.csproj" />
     <Project Path="src/Mycelis.Config.Cli/Mycelis.Config.Cli.csproj" />
+    <Project Path="src/Mycelis.Config.App/Mycelis.Config.App.csproj" />
     <Project Path="src/Mycelis.Extensions.Configuration/Mycelis.Extensions.Configuration.csproj" />
     <Project Path="src/Mycelis.Index/Mycelis.Index.csproj" />
     <Project Path="src/Mycelis.Cache/Mycelis.Cache.csproj" />

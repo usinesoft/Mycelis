@@ -1,11 +1,9 @@
 using Mycelis.Config;
-using Mycelis.Config.Server;
 using Mycelis.Hosting;
 
+// The configuration store's node; it is edited with the configuration application (mycelis-config-app).
 await MeshHost.RunAsync(args, new MeshHostOptions
 {
     Product = new ConfigProduct(),
-    ProductName = ConfigApi.ProductName,
-    MapApi = app => app.MapConfigApi(),
-    JsonTypeInfoResolver = ConfigApiJsonContext.Default,
+    ProductName = "config",
 });

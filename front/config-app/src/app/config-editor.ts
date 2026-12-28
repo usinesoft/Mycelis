@@ -1,4 +1,4 @@
-import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
+import { Component, computed, effect, inject, input, output, signal, untracked } from '@angular/core';
 import { NgTemplateOutlet } from '@angular/common';
 import { Observable } from 'rxjs';
 import { firstValueFrom } from 'rxjs';
@@ -43,9 +43,9 @@ interface ValueEdit {
 }
 
 /**
- * The Configuration tab of a configuration server's dashboard: its collections (JSON documents), edited whole in a
- * JSON editor or one value at a time, and resolved (references replaced) on demand. A save is refused when a value it
- * was edited from changed meanwhile; the tab says so and offers to reload.
+ * One environment's configuration store: its collections (JSON documents), edited whole in a JSON editor or one value
+ * at a time, and resolved (references replaced) on demand. A save is refused when a value it was edited from changed
+ * meanwhile; the editor says so and offers to reload.
  */
 @Component({
   selector: 'app-config-editor',
@@ -56,10 +56,12 @@ interface ValueEdit {
 export class ConfigEditor {
   private readonly api = inject(ConfigApi);
 
-  /** The node's metadata version (from /api/mesh): the collection list is read again when it changes. */
+  /** The store's metadata version: the collection list is read again when it changes. */
   readonly metadataVersion = input(0);
-  /** The version of this node's copy of each collection (from /api/mesh), to notice changes made by others. */
+  /** The latest version of collections (at least the open one), to notice changes made by others. */
   readonly dataVersions = input<ReadonlyMap<string, number>>(new Map());
+  /** The collection opened (null: none), for the caller to follow its version. */
+  readonly opened = output<string | null>();
 
   protected readonly collections = signal<string[] | null>(null);
   protected readonly listError = signal<string | null>(null);
@@ -161,6 +163,7 @@ export class ConfigEditor {
 
     this.filesOpen.set(false);
     this.selected.set(name);
+    this.opened.emit(name);
     this.doc.set(null);
     this.draft.set('');
     this.message.set(null);

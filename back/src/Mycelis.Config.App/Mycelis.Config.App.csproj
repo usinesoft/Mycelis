@@ -1,0 +1,55 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!--
+    The configuration application: a web server with its own UI (front/config-app) that edits the configuration
+    stores of several environments (one mesh each). People sign in to each environment with their own mesh token.
+  -->
+  <PropertyGroup>
+    <AssemblyName>mycelis-config-app</AssemblyName>
+    <RootNamespace>Mycelis.Config.App</RootNamespace>
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <EnableConfigurationBindingGenerator>true</EnableConfigurationBindingGenerator>
+    <!-- Same SDK-bundled ILCompiler advisory as Mycelis.csproj: remove once the .NET SDK is updated. -->
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1903</WarningsNotAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Mycelis.Config\Mycelis.Config.csproj" />
+    <InternalsVisibleTo Include="Mycelis.Config.Tests" />
+  </ItemGroup>
+
+  <!--
+    Its Angular UI (front/, project mycelis-config-app), built with npm when its sources change and copied to wwwroot/
+    in the output and publish folders. Pass -p:SkipFrontendBuild=true to skip npm (e.g. no Node.js).
+  -->
+  <PropertyGroup>
+    <FrontendRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\front'))\</FrontendRoot>
+    <ConfigAppDist>$(FrontendRoot)dist\mycelis-config-app\browser\</ConfigAppDist>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ConfigAppSource Include="$(FrontendRoot)config-app\**\*;$(FrontendRoot)src\styles.css;$(FrontendRoot)src\app\logo.ts;$(FrontendRoot)public\**\*;$(FrontendRoot)angular.json;$(FrontendRoot)package.json;$(FrontendRoot)package-lock.json;$(FrontendRoot)tsconfig*.json" />
+  </ItemGroup>
+
+  <Target Name="BuildConfigApp"
+          Condition="'$(SkipFrontendBuild)' != 'true'"
+          Inputs="@(ConfigAppSource)"
+          Outputs="$(ConfigAppDist)index.html">
+    <Exec Command="npm ci" WorkingDirectory="$(FrontendRoot)" Condition="!Exists('$(FrontendRoot)node_modules')" />
+    <Exec Command="npm run build:config-app" WorkingDirectory="$(FrontendRoot)" />
+    <Touch Files="$(ConfigAppDist)index.html" Condition="Exists('$(ConfigAppDist)index.html')" />
+  </Target>
+
+  <Target Name="IncludeConfigApp" DependsOnTargets="BuildConfigApp" BeforeTargets="AssignTargetPaths">
+    <ItemGroup>
+      <_ConfigAppFile Include="$(ConfigAppDist)**\*" />
+      <!-- With a TargetPath already: the Web SDK leaves out None items linked under wwwroot/ of the project itself. -->
+      <ContentWithTargetPath Include="@(_ConfigAppFile)"
+            TargetPath="wwwroot\%(_ConfigAppFile.RecursiveDir)%(_ConfigAppFile.Filename)%(_ConfigAppFile.Extension)"
+            CopyToOutputDirectory="PreserveNewest"
+            CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+
+</Project>

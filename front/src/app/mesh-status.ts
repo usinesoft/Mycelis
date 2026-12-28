@@ -23,7 +23,7 @@ export interface MeshStatus {
    */
   viewSource: string | null;
   nodes: NodeStatus[];
-  /** The product the node runs ('config' adds the Configuration tab); null or absent for the plain mesh. */
+  /** The product the node runs (e.g. 'config', 'cache'); null or absent for the plain mesh. */
   product?: string | null;
 }
 

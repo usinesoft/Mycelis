@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./out-tsc/config-app-spec",
+    "types": [
+      "vitest/globals"
+    ]
+  },
+  "include": [
+    "config-app/src/**/*.d.ts",
+    "config-app/src/**/*.spec.ts"
+  ]
+}
