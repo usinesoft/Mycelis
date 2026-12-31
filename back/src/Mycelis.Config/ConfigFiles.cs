@@ -128,6 +128,14 @@ public static class ConfigFiles
     }
 
     /// <summary>
+    /// Whether a collection goes to folders: not the mesh's own collections (the access list, not configuration), nor
+    /// secrets (folders, often a git working tree, would hold them in clear), nor transient collections (runtime state,
+    /// lost when the mesh stops).
+    /// </summary>
+    private static bool InFolders(string collection) =>
+        !MeshAccess.IsReserved(collection) && !MeshSecrets.IsSecret(collection) && !TransientCollections.IsTransient(collection);
+
+    /// <summary>
     /// Every collection of the store with its file name and document (\n line endings), as an export writes them; a
     /// collection that could not be read has its error instead. Names that differ only by case would share a file on
     /// Windows and macOS: refused.
@@ -137,9 +145,7 @@ public static class ConfigFiles
     {
         ArgumentNullException.ThrowIfNull(client);
         var metadata = await client.Mesh.GetMetadataAsync(cancellationToken).ConfigureAwait(false);
-        // The mesh's own collections (the access list) are not configuration, and secrets do not go to files (often a
-        // git working tree) in clear: never exported.
-        var files = metadata.Collections.Where(c => !MeshAccess.IsReserved(c) && !MeshSecrets.IsSecret(c)).ToDictionary(c => c, FileName, StringComparer.Ordinal);
+        var files = metadata.Collections.Where(InFolders).ToDictionary(c => c, FileName, StringComparer.Ordinal);
         var clashes = files.GroupBy(f => f.Value, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1).ToList();
         if (clashes.Count > 0)
         {
@@ -300,6 +306,12 @@ public static class ConfigFiles
                 continue;
             }
 
+            if (TransientCollections.IsTransient(collection))
+            {
+                errors.Add($"{file}: '{collection}' is a transient collection (names starting with @): folders hold no transient state, import it on its own");
+                continue;
+            }
+
             try
             {
                 ConfigDocument.Split(json ?? throw new FormatException("no content"));
@@ -341,7 +353,7 @@ public static class ConfigFiles
         }
 
         var imported = new HashSet<string>(documents.Select(d => d.Collection), StringComparer.Ordinal);
-        foreach (var collection in metadata.Collections.Where(c => !imported.Contains(c) && !MeshAccess.IsReserved(c) && !MeshSecrets.IsSecret(c)))
+        foreach (var collection in metadata.Collections.Where(c => !imported.Contains(c) && InFolders(c)))
         {
             ConfigFileEntry entry;
             if (delete && !dryRun)

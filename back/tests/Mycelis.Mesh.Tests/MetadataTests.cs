@@ -201,6 +201,19 @@ public class MeshMetadataTests
         }
     }
 
+    [Test]
+    public void A_transient_collection_stays_transient_when_renamed()
+    {
+        var metadata = With("a", "@t");
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(metadata.TryApply(CollectionChange.Rename("a", "@a"), Nodes, out _), Is.EqualTo(CollectionChangeStatus.InvalidName));
+            Assert.That(metadata.TryApply(CollectionChange.Rename("@t", "t"), Nodes, out _), Is.EqualTo(CollectionChangeStatus.InvalidName));
+            Assert.That(metadata.TryApply(CollectionChange.Rename("@t", "@u"), Nodes, out _), Is.EqualTo(CollectionChangeStatus.Done));
+        }
+    }
+
     [TestCase("")]
     [TestCase("   ")]
     [TestCase("tab\there")]

@@ -310,6 +310,68 @@ public class MeshPersistenceTests(bool log)
     }
 
     [Test]
+    public async Task A_transient_collection_is_never_saved_and_a_restarted_node_gets_it_back_from_its_peers(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartAsync(3, cancellationToken, "@sessions");
+        var master = mesh.Nodes.Single(n => n.Self == mesh[0].Metadata.MasterOf("@sessions"));
+        var rank = Enumerable.Range(0, 3).Last(i => mesh[i] != master);
+        Assert.That((await master.PutManyAsync("@sessions", [Item("a", "1"), Item("b", "2")], cancellationToken)).Status, Is.EqualTo(DataChangeStatus.Done));
+        await WaitForDataAsync(mesh, "@sessions", 1, cancellationToken);
+
+        // Saved: only the reservation of versions, no entry.
+        await mesh.StopAsync(rank);
+        var directory = Path.GetDirectoryName(CollectionsDirectory(mesh, mesh[rank]))!;
+        using (var saved = Open(directory))
+        {
+            var reservation = saved.LoadCollections().Single(c => c.Name == "@sessions");
+            Assert.That((reservation.Version, reservation.Entries.Count, reservation.Lineage.Count),
+                Is.EqualTo((1 + TransientCollections.VersionReservation, 0, 0)));
+        }
+
+        mesh.StartAgain(rank);
+        await TestMesh.WaitUntilAsync(() => mesh[rank].GetItems("@sessions")?.Count == 2, cancellationToken);
+        Assert.That(mesh[rank].GetItem("@sessions", "b"), Is.EqualTo(Item("b", "2")));
+        Assert.That(mesh[rank].GetDataVersion("@sessions"), Is.EqualTo(1));
+    }
+
+    [Test, CancelAfter(30_000)]
+    public async Task After_the_whole_mesh_restarts_a_transient_collection_is_empty_and_never_reuses_a_version(CancellationToken cancellationToken)
+    {
+        await using var mesh = await StartAsync(3, cancellationToken, "@sessions", "orders");
+        foreach (var collection in new[] { "@sessions", "orders" })
+        {
+            Assert.That((await mesh[0].PutManyAsync(collection, [Item("a", "1"), Item("b", "2")], cancellationToken)).Status, Is.EqualTo(DataChangeStatus.Done));
+            await WaitForDataAsync(mesh, collection, 1, cancellationToken);
+        }
+
+        var master = Enumerable.Range(0, 3).Single(i => mesh[i].Self == mesh[0].Metadata.MasterOf("@sessions"));
+        for (var i = 0; i < 3; i++)
+        {
+            await mesh.StopAsync(i);
+        }
+
+        // The master lost its reservation too: it learns the others' from their content.
+        File.Delete(Directory.GetFiles(CollectionsDirectory(mesh, mesh[master])).Single(f => Path.GetFileName(f).StartsWith("%40sessions", StringComparison.Ordinal)));
+        for (var i = 0; i < 3; i++)
+        {
+            mesh.StartAgain(i);
+        }
+
+        await TestMesh.WaitUntilAsync(() => mesh.Nodes.All(n => n.GetDataVersion("@sessions") > 1), cancellationToken);
+        var restarted = mesh[0].GetDataVersion("@sessions");
+        await WaitForDataAsync(mesh, "@sessions", restarted!.Value, cancellationToken);
+        var put = await mesh[0].PutAsync("@sessions", Item("c", "3"), cancellationToken);
+        await WaitForDataAsync(mesh, "@sessions", put.Version, cancellationToken);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(restarted, Is.EqualTo(1 + TransientCollections.VersionReservation), "it starts at the reservation");
+            Assert.That((put.Status, put.Version), Is.EqualTo((DataChangeStatus.Done, restarted + 1)));
+            Assert.That(mesh.Nodes.Select(n => n.GetItems("@sessions")!.Select(i => i.Key)), Has.All.EqualTo(new[] { "c" }));
+            Assert.That(mesh.Nodes.Select(n => n.GetItems("orders")?.Count), Has.All.EqualTo(2), "a plain collection keeps its data");
+        }
+    }
+
+    [Test]
     public async Task Old_delete_markers_are_dropped_for_good_and_a_node_back_later_gets_a_full_copy(CancellationToken cancellationToken)
     {
         await using var mesh = await StartAsync(3, TimeSpan.FromMilliseconds(800), cancellationToken, "orders");

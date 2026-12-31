@@ -68,6 +68,19 @@ public sealed partial class MeshNode
         /// <summary>For a store that persists itself: the lineage last saved in the node's storage (null: none yet).</summary>
         public LineageSegment[]? SavedLineage { get; set; }
 
+        /// <summary>
+        /// A transient collection (<see cref="TransientCollections"/>): the version this node reserved in its storage
+        /// (its copy may reach it before the next save; -1: save at the next change, e.g. after a rename), under
+        /// <see cref="Sync"/>.
+        /// </summary>
+        public long ReservedVersion { get; set; }
+
+        /// <summary>
+        /// A transient collection: the reservation found at start, so a version its data may have reached before the
+        /// node stopped (0: none). A master that finds no copy left starts above it.
+        /// </summary>
+        public long VersionFloor { get; init; }
+
         /// <summary>As master: caught up with the most advanced active peer, so it may serve changes and reads.</summary>
         public volatile bool Ready;
 
@@ -149,7 +162,7 @@ public sealed partial class MeshNode
     {
         lock (state.Sync)
         {
-            return new CollectionDataStatus(name, state.Store.Version, state.Store.Count) { Lineage = state.Lineage };
+            return new CollectionDataStatus(name, state.Store.Version, state.Store.Count) { Lineage = state.Lineage, VersionFloor = state.VersionFloor };
         }
     }
 
@@ -711,7 +724,17 @@ public sealed partial class MeshNode
 
         try
         {
-            if (state.Store.PersistsItself)
+            if (TransientCollections.IsTransient(state.Name))
+            {
+                // Nothing on disk but a reservation of versions, renewed when the copy passes it.
+                if (version > state.ReservedVersion || state.ReservedVersion < 0)
+                {
+                    var reserved = Math.Max(version, state.VersionFloor) + TransientCollections.VersionReservation;
+                    storage.SaveCollection(new StoredCollection(state.Name, reserved, reserved, [], []));
+                    state.ReservedVersion = reserved;
+                }
+            }
+            else if (state.Store.PersistsItself)
             {
                 // The store saves its entries itself: keep only the lineage, when it changed.
                 if (state.SavedLineage is null || !state.SavedLineage.SequenceEqual(lineage))
@@ -737,6 +760,13 @@ public sealed partial class MeshNode
             return false;
         }
     }
+
+    /// <summary>
+    /// Whether a sync or streamed feed must gather the entries it loads, for the node's storage to save them whole: not
+    /// for a store that saves itself, nor for a transient collection (nothing on disk).
+    /// </summary>
+    private bool GathersEntries(CollectionState state) =>
+        storage is not null && !state.Store.PersistsItself && !TransientCollections.IsTransient(state.Name);
 
     /// <summary>
     /// <see cref="TrySave"/>, then makes <paramref name="change"/> (under the state's lock). A store that persists itself
@@ -862,6 +892,14 @@ public sealed partial class MeshNode
                 var store = storeFactory(name, saved.SettingsOf(name));
                 LineageSegment[] lineage = [];
                 var found = collections.Remove(name, out var collection);
+                if (TransientCollections.IsTransient(name))
+                {
+                    // Its data was never saved: the copy comes back from the peers, or starts empty above the reservation.
+                    var floor = found ? collection!.Version : 0;
+                    stores[name] = new CollectionState(name, store, lineage) { VersionFloor = floor, ReservedVersion = floor };
+                    continue;
+                }
+
                 if (found)
                 {
                     lineage = [.. collection!.Lineage];
@@ -1446,7 +1484,7 @@ public sealed partial class MeshNode
                         }
 
                         // The node's storage saves whole copies of a store that does not save itself.
-                        gathered = storage is not null && !state.Store.PersistsItself ? [] : null;
+                        gathered = GathersEntries(state) ? [] : null;
                     }
                 }
 
@@ -2040,6 +2078,7 @@ public sealed partial class MeshNode
                     renamed.Name = added[0];
                     renamed.Store.Renamed(added[0]);
                     renamed.SavedLineage = null;
+                    renamed.ReservedVersion = -1;
                     if (storage is not null
                         && TrySave(renamed, renamed.Store.Version, renamed.Store.BaseVersion, renamed.Lineage, () => renamed.Store.Entries))
                     {
@@ -2201,6 +2240,7 @@ public sealed partial class MeshNode
                 .OrderByDescending(a => a.Version)
                 .FirstOrDefault();
 
+            var peerFloor = answers.Max(a => a.Content!.Data.FirstOrDefault(d => d.Name == collection)?.VersionFloor ?? 0);
             var local = Read(state, s => s.Version);
             if (best.Peer is not null && best.Version > local
                 && !await SyncOnceAsync(state, collection, best.Peer, takeOver: true).ConfigureAwait(false))
@@ -2213,12 +2253,27 @@ public sealed partial class MeshNode
             lock (state.Sync)
             {
                 version = state.Store.Version;
+
+                // A transient collection with no copy left anywhere (the mesh restarted): start above every version it
+                // may have had, so none is given twice.
+                var floor = TransientCollections.IsTransient(state.Name) && state.Lineage.Length == 0 ? Math.Max(state.VersionFloor, peerFloor) : 0;
+                var jump = floor > version;
+                if (jump)
+                {
+                    version = floor;
+                }
+
                 if (state.Lineage.Length == 0 || state.Lineage[^1].Master != Self)
                 {
                     LineageSegment[] lineage = [.. state.Lineage, new LineageSegment(Self, version + 1)];
-                    if (!TrySave(state, version, state.Store.BaseVersion, lineage, () => state.Store.Entries, []))
+                    if (!TrySave(state, version, jump ? version : state.Store.BaseVersion, lineage, () => state.Store.Entries, []))
                     {
                         return;
+                    }
+
+                    if (jump)
+                    {
+                        state.Store.Load([], version, version);
                     }
 
                     state.Lineage = lineage;

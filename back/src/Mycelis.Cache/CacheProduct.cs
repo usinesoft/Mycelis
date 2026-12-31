@@ -44,10 +44,14 @@ public sealed class CacheProduct(int keyCount = 3, string? directory = null, boo
     /// <summary>Size of a value segment file (a larger change makes a larger one).</summary>
     public int SegmentSize { get; init; } = MappedValueLog.DefaultSegmentSize;
 
-    /// <summary>The node's store factory: a store for <paramref name="collection"/> with its <paramref name="settings"/>.</summary>
+    /// <summary>
+    /// The node's store factory: a store for <paramref name="collection"/> with its <paramref name="settings"/>; values in
+    /// memory for a transient collection (<see cref="TransientCollections"/>), which never goes to disk.
+    /// </summary>
     public CollectionStore CreateStore(string collection, string? settings) =>
         new CacheStore(
-            CacheSettings.Parse(settings, Defaults).Keys, Directory is null ? null : new CacheFiles(Directory, collection, flushToDisk, SegmentSize));
+            CacheSettings.Parse(settings, Defaults).Keys,
+            Directory is null || TransientCollections.IsTransient(collection) ? null : new CacheFiles(Directory, collection, flushToDisk, SegmentSize));
 
     /// <summary>Completes the settings of a new collection with <see cref="Defaults"/>; refuses unknown or invalid ones.</summary>
     /// <exception cref="ArgumentException">A secret collection (<see cref="MeshSecrets"/>): the cache reads its store directly, values in clear.</exception>

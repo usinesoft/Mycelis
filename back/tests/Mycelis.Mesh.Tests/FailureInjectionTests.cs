@@ -15,7 +15,7 @@ namespace Mycelis.Mesh.Tests;
 public class FailureInjectionTests
 {
     private const int Writers = 4;
-    private static readonly string[] Collections = ["a", "b", "c"];
+    private static readonly string[] Collections = ["a", "b", "@c"];
 
     private enum Fault
     {
@@ -179,10 +179,25 @@ public class FailureInjectionTests
             {
                 foreach (var node in mesh.Nodes)
                 {
-                    TestContext.Out.WriteLine($"node {node.Rank}: metadata v{node.Metadata.Version}, {(node.IsActive ? "active" : "inactive")}, role {node.Role}");
+                    TestContext.Out.WriteLine($"node {node.Rank}: metadata v{node.Metadata.Version}, {(node.IsActive ? "active" : "inactive")}, role {node.Role}, sees "
+                        + string.Join(", ", mesh.Nodes.Where(p => p != node).Select(p => $"{p.Rank} {node.GetState(p.Self)}")));
                     foreach (var collection in Collections)
                     {
                         TestContext.Out.WriteLine("  " + node.DescribeData(collection));
+                    }
+                }
+
+                // Where the copies differ from the first node's.
+                foreach (var collection in Collections)
+                {
+                    var first = (mesh[0].GetSnapshot(collection)?.Items ?? []).ToDictionary(e => e.Key, e => Encoding.UTF8.GetString(e.Item!.Value));
+                    foreach (var node in mesh.Nodes.Skip(1))
+                    {
+                        var other = (node.GetSnapshot(collection)?.Items ?? []).ToDictionary(e => e.Key, e => Encoding.UTF8.GetString(e.Item!.Value));
+                        foreach (var key in first.Keys.Union(other.Keys).Where(k => first.GetValueOrDefault(k) != other.GetValueOrDefault(k)).Take(5))
+                        {
+                            TestContext.Out.WriteLine($"differs: {collection}/{key} node 0 {first.GetValueOrDefault(key) ?? "absent"}, node {node.Rank} {other.GetValueOrDefault(key) ?? "absent"}");
+                        }
                     }
                 }
             }

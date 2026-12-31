@@ -325,8 +325,10 @@ public sealed class MeshMetadata
             case CollectionOperation.Rename:
                 var newName = NormalizeName(change.NewName);
 
-                // A secret collection stays one (its values are encrypted), and a plain one stays plain.
-                if (newName is null || MeshAccess.IsReserved(newName) || MeshSecrets.IsSecret(newName) != MeshSecrets.IsSecret(name))
+                // A secret collection stays one (its values are encrypted), a transient one stays transient (it is not
+                // on disk), and a plain one stays plain.
+                if (newName is null || MeshAccess.IsReserved(newName) || MeshSecrets.IsSecret(newName) != MeshSecrets.IsSecret(name)
+                    || TransientCollections.IsTransient(newName) != TransientCollections.IsTransient(name))
                 {
                     return CollectionChangeStatus.InvalidName;
                 }

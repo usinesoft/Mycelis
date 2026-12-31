@@ -148,7 +148,7 @@ public sealed partial class MeshNode
             replicas = [.. connections.Values.Where(c => health.IsActive(c.Remote))];
         }
 
-        session = new MasterFeed(id, state, collection, version, lineage, feed, replicas, storage is not null && !state.Store.PersistsItself ? [] : null);
+        session = new MasterFeed(id, state, collection, version, lineage, feed, replicas, GathersEntries(state) ? [] : null);
         Volatile.Write(ref session.LastUsed, timeProvider.GetTimestamp());
         Volatile.Write(ref state.MasterFeed, session);
         logger.LogDebug("{Collection} v{Version}: streamed feed started", collection, version);
@@ -338,7 +338,7 @@ public sealed partial class MeshNode
                 feed = state.Store.BeginFeed(version);
             }
 
-            session = new ReplicaFeed(stream.Id, connection.Remote, version, lineage, feed, storage is not null && !state.Store.PersistsItself ? [] : null);
+            session = new ReplicaFeed(stream.Id, connection.Remote, version, lineage, feed, GathersEntries(state) ? [] : null);
             Volatile.Write(ref session.LastUsed, timeProvider.GetTimestamp());
             if (Interlocked.Exchange(ref state.ReplicaFeed, session) is { } previous)
             {

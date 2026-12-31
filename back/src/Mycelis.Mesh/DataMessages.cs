@@ -145,8 +145,15 @@ public sealed record CollectionDataStatus(string Name, long Version, int Count)
     /// <summary>The masters this copy's data came from (empty: a store that never took over nor synced).</summary>
     public IReadOnlyList<LineageSegment> Lineage { get; init; } = [];
 
+    /// <summary>
+    /// A transient collection (<see cref="TransientCollections"/>): the version reservation this node found at start,
+    /// which its data may have reached before it stopped; 0 for none.
+    /// </summary>
+    public long VersionFloor { get; init; }
+
     public bool Equals(CollectionDataStatus? other) =>
-        other is not null && Name == other.Name && Version == other.Version && Count == other.Count && Lineage.SequenceEqual(other.Lineage);
+        other is not null && Name == other.Name && Version == other.Version && Count == other.Count && Lineage.SequenceEqual(other.Lineage)
+        && VersionFloor == other.VersionFloor;
 
     public override int GetHashCode() => HashCode.Combine(Name, Version, Count, Lineage.Count);
 }
@@ -576,6 +583,15 @@ internal static class DataMessages
             foreach (var status in data)
             {
                 w.Lineage(status.Lineage);
+            }
+
+            // Then, if any, each copy's version floor (transient collections), in the same order.
+            if (data.Any(s => s.VersionFloor != 0))
+            {
+                foreach (var status in data)
+                {
+                    w.Int64(status.VersionFloor);
+                }
             }
         });
 
@@ -1162,6 +1178,16 @@ internal static class DataMessages
             }
 
             data[i] = data[i] with { Lineage = lineage };
+        }
+
+        for (var i = 0; i < data.Count && !reader.End; i++)
+        {
+            if (!reader.Int64(out var floor))
+            {
+                return false;
+            }
+
+            data[i] = data[i] with { VersionFloor = floor };
         }
 
         content = new NodeContent(metadata, data);

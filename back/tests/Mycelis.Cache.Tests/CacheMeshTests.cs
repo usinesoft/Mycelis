@@ -191,7 +191,7 @@ public class CacheMeshTests
     }
 
     [Test, CancelAfter(60_000)]
-    public async Task A_mesh_with_mapped_values_restarts_with_its_data(CancellationToken cancellationToken)
+    public async Task A_mesh_with_mapped_values_restarts_with_its_data_and_its_transient_collections_empty(CancellationToken cancellationToken)
     {
         var inventory = new StaticNodeInventory([.. FreePorts(3).Select(p => new NodeAddress(IPAddress.Loopback, p))]);
         var root = Directory.CreateTempSubdirectory("mycelis-cache-mesh-").FullName;
@@ -229,10 +229,13 @@ public class CacheMeshTests
                     await Task.Delay(50, cancellationToken);
                 }
 
-                while (!nodes.All(n => n.Metadata.Contains("orders")))
+                await cache.EnsureCollectionAsync("@hot", 2, cancellationToken);
+                while (!nodes.All(n => n.Metadata.Contains("orders") && n.Metadata.Contains("@hot")))
                 {
                     await Task.Delay(20, cancellationToken);
                 }
+
+                await cache.PutManyAsync("@hot", [.. Enumerable.Range(0, 100).Select(i => new CacheItem([i, 0], "hot"u8.ToArray()))], cancellationToken);
 
                 for (var batch = 0; batch < 10; batch++)
                 {
@@ -249,6 +252,8 @@ public class CacheMeshTests
             }
 
             var versions = nodes.Select(n => n.GetDataVersion("orders")).ToArray();
+            var named = Directory.GetFiles(root, "name", SearchOption.AllDirectories).Select(File.ReadAllText).ToList();
+            Assert.That(named, Does.Contain("orders").And.Not.Contain("@hot"), "a transient collection has no files");
             foreach (var node in nodes)
             {
                 await node.DisposeAsync();
@@ -285,6 +290,8 @@ public class CacheMeshTests
                         Assert.That(store.Count, Is.EqualTo(999), node.Self.ToString());
                         Assert.That(store.ValueBytes.Reserved, Is.GreaterThan(0), "values in files");
                     }
+
+                    Assert.That(nodes.Select(n => n.GetItems("@hot")?.Count), Has.All.EqualTo(0), "back empty");
                 }
             }
         }
