@@ -1602,6 +1602,13 @@ public sealed partial class MeshNode : IAsyncDisposable
         }
 
         connection.Counters.OnHeartbeatReceived();
+        if (!IsActive)
+        {
+            // An inactive node acts as a frozen one: it sees its peers disabled. Its peers still probe it (disabled
+            // peers get a heartbeat every `missed` cycles), which would make its view flap.
+            return;
+        }
+
         RequestMetadataIfNewer(connection, heartbeat.MetadataVersion);
         var activated = health.OnHeartbeat(connection.Remote, heartbeat.MetadataVersion, heartbeat.Role, heartbeat.Leader, heartbeat.Location);
         CheckCollectionMarks(connection, heartbeat);
