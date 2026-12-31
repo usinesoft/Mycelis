@@ -42,6 +42,9 @@ public sealed class MeshMetadata
     /// <summary>The same metadata (same version) with <paramref name="wrap"/> added: the controller adds it to a proposal.</summary>
     internal MeshMetadata WithSecretKey(SecretKeyWrap wrap) => new(Version, [.. Collections], masters, settings, [.. secretKeys, wrap]);
 
+    /// <summary>The next version, with <paramref name="keys"/> as its <see cref="SecretKeys"/> (a certificate added or removed).</summary>
+    internal MeshMetadata WithSecretKeys(IEnumerable<SecretKeyWrap> keys) => new(Version + 1, [.. Collections], masters, settings, [.. keys]);
+
     public long Version { get; }
 
     /// <summary>Collection names, unique (case-sensitive), in creation order; a rename keeps the position.</summary>
@@ -264,6 +267,10 @@ public sealed class MeshMetadata
         ArgumentNullException.ThrowIfNull(change);
         ArgumentNullException.ThrowIfNull(nodes);
         updated = null;
+        if (change.IsCertificateChange)
+        {
+            throw new ArgumentException("A certificate change is made by the controller's node, with its certificate (MeshNode).", nameof(change));
+        }
 
         var name = NormalizeName(change.Name);
         if (name is null)

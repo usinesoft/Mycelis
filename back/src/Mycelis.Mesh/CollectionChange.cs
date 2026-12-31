@@ -9,17 +9,45 @@ public enum CollectionOperation : byte
     Add = 0,
     Remove = 1,
     Rename = 2,
+
+    /// <summary>Wrap the key of secret collections for one more certificate (<see cref="CollectionChange.Certificate"/>: its DER).</summary>
+    AddSecretCertificate = 3,
+
+    /// <summary>Drop the key of secret collections wrapped for a certificate (<see cref="CollectionChange.Certificate"/>: its SHA-256).</summary>
+    RemoveSecretCertificate = 4,
 }
 
-/// <summary>A change to the collections of the <see cref="MeshMetadata"/>.</summary>
+/// <summary>
+/// A change to the collections of the <see cref="MeshMetadata"/>, or to the certificates the key of secret collections
+/// is wrapped for (<see cref="MeshSecrets"/>; <see cref="Name"/> is then empty).
+/// </summary>
 /// <param name="NewName">The new name; only for <see cref="CollectionOperation.Rename"/>.</param>
 /// <param name="Settings">
 /// Only for <see cref="CollectionOperation.Add"/>: the collection's settings, in the product's format (null for its
 /// defaults). The controller's product checks and completes them (<see cref="MeshProduct.PrepareSettings"/>), and they
 /// are kept in the metadata (<see cref="MeshMetadata.SettingsOf"/>) for the collection's life.
 /// </param>
-public sealed record CollectionChange(CollectionOperation Operation, string Name, string? NewName = null, string? Settings = null)
+/// <param name="Certificate">
+/// For <see cref="CollectionOperation.AddSecretCertificate"/> the certificate (DER, public part only), for
+/// <see cref="CollectionOperation.RemoveSecretCertificate"/> its SHA-256.
+/// </param>
+public sealed record CollectionChange(
+    CollectionOperation Operation, string Name, string? NewName = null, string? Settings = null, byte[]? Certificate = null)
 {
+    /// <summary>Largest certificate in an <see cref="CollectionOperation.AddSecretCertificate"/>, in bytes.</summary>
+    public const int MaxCertificateBytes = 16 * 1024;
+
+    /// <summary>Whether <see cref="Operation"/> is about the certificates of secret collections, not a collection.</summary>
+    public bool IsCertificateChange => Operation is CollectionOperation.AddSecretCertificate or CollectionOperation.RemoveSecretCertificate;
+
+    /// <summary>Wrap the key of secret collections for <paramref name="certificate"/> too (its DER: the public part is enough).</summary>
+    public static CollectionChange AddSecretCertificate(byte[] certificate) =>
+        new(CollectionOperation.AddSecretCertificate, string.Empty, Certificate: certificate);
+
+    /// <summary>Drop the key of secret collections wrapped for the certificate whose SHA-256 is <paramref name="certificateHash"/>.</summary>
+    public static CollectionChange RemoveSecretCertificate(byte[] certificateHash) =>
+        new(CollectionOperation.RemoveSecretCertificate, string.Empty, Certificate: certificateHash);
+
     public static CollectionChange Add(string name, string? settings = null) => new(CollectionOperation.Add, name, Settings: settings);
 
     public static CollectionChange Remove(string name) => new(CollectionOperation.Remove, name);
@@ -69,7 +97,8 @@ public sealed record CollectionChangeResult(CollectionChangeStatus Status, long 
 /// Wire format of the collection-change frames (little-endian; names as in <see cref="MeshMetadata.WriteName"/>):
 /// <list type="bullet">
 /// <item>request, client to node: operation (1 byte), name, then the new name for a rename, the settings for an add
-/// (<see cref="MeshMetadata.WriteSettings"/>);</item>
+/// (<see cref="MeshMetadata.WriteSettings"/>); for a certificate change, the operation then the certificate or its
+/// hash (uint16 length + bytes), no name;</item>
 /// <item>response, node to client: status (1 byte), metadata version (int64), then the controller address if known,
 /// then for InvalidSettings (with a controller) the reason as UTF-8 (the rest of the frame);</item>
 /// <item>forward, node to controller: request id (uint32), then the request;</item>
@@ -92,6 +121,16 @@ internal static class CollectionChangeMessages
     {
         using var stream = new MemoryStream();
         stream.WriteByte((byte)change.Operation);
+        if (change.IsCertificateChange)
+        {
+            var certificate = change.Certificate ?? [];
+            Span<byte> length = stackalloc byte[sizeof(ushort)];
+            BinaryPrimitives.WriteUInt16LittleEndian(length, checked((ushort)certificate.Length));
+            stream.Write(length);
+            stream.Write(certificate);
+            return stream.ToArray();
+        }
+
         MeshMetadata.WriteName(stream, change.Name);
         if (change.Operation == CollectionOperation.Rename)
         {
@@ -108,13 +147,24 @@ internal static class CollectionChangeMessages
     public static bool TryParseRequest(ReadOnlySpan<byte> body, [NotNullWhen(true)] out CollectionChange? change)
     {
         change = null;
-        if (body.IsEmpty || body[0] > (byte)CollectionOperation.Rename)
+        if (body.IsEmpty || body[0] > (byte)CollectionOperation.RemoveSecretCertificate)
         {
             return false;
         }
 
         var operation = (CollectionOperation)body[0];
         var rest = body[1..];
+        if (operation is CollectionOperation.AddSecretCertificate or CollectionOperation.RemoveSecretCertificate)
+        {
+            if (rest.Length < sizeof(ushort) || rest.Length != sizeof(ushort) + BinaryPrimitives.ReadUInt16LittleEndian(rest))
+            {
+                return false;
+            }
+
+            change = new CollectionChange(operation, string.Empty, Certificate: rest[sizeof(ushort)..].ToArray());
+            return true;
+        }
+
         if (!MeshMetadata.TryReadName(ref rest, out var name))
         {
             return false;

@@ -381,17 +381,7 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
     public async Task<CollectionChangeResult> ChangeCollectionAsync(CollectionChange change, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(change);
-        var name = MeshMetadata.NormalizeName(change.Name)
-            ?? throw new ArgumentException($"'{change.Name}' is not a valid collection name.", nameof(change));
-        var newName = change.Operation == CollectionOperation.Rename
-            ? MeshMetadata.NormalizeName(change.NewName) ?? throw new ArgumentException($"'{change.NewName}' is not a valid collection name.", nameof(change))
-            : null;
-        if (!MeshMetadata.IsValidSettings(change.Settings))
-        {
-            throw new ArgumentException($"Collection settings are limited to {MeshMetadata.MaxSettingsBytes} UTF-8 bytes.", nameof(change));
-        }
-
-        var request = CollectionChangeMessages.SerializeRequest(change with { Name = name, NewName = newName });
+        var request = change.IsCertificateChange ? CertificateRequest(change) : CollectionRequest(change);
         var (node, result) = await SendChangeAsync(request, cancellationToken).ConfigureAwait(false);
         if (result.Status == CollectionChangeStatus.NoController)
         {
@@ -409,6 +399,36 @@ public sealed class MeshClient : IMeshClient, IAsyncDisposable
         }
 
         return result;
+    }
+
+    private static byte[] CertificateRequest(CollectionChange change)
+    {
+        var valid = change.Operation == CollectionOperation.AddSecretCertificate
+            ? change.Certificate is { Length: > 0 and <= CollectionChange.MaxCertificateBytes }
+            : change.Certificate is { Length: SecretKeyWrap.CertificateSize };
+        if (!valid)
+        {
+            throw new ArgumentException(change.Operation == CollectionOperation.AddSecretCertificate
+                ? $"A certificate (DER, at most {CollectionChange.MaxCertificateBytes} bytes) is needed."
+                : $"A certificate's SHA-256 ({SecretKeyWrap.CertificateSize} bytes) is needed.", nameof(change));
+        }
+
+        return CollectionChangeMessages.SerializeRequest(change);
+    }
+
+    private static byte[] CollectionRequest(CollectionChange change)
+    {
+        var name = MeshMetadata.NormalizeName(change.Name)
+            ?? throw new ArgumentException($"'{change.Name}' is not a valid collection name.", nameof(change));
+        var newName = change.Operation == CollectionOperation.Rename
+            ? MeshMetadata.NormalizeName(change.NewName) ?? throw new ArgumentException($"'{change.NewName}' is not a valid collection name.", nameof(change))
+            : null;
+        if (!MeshMetadata.IsValidSettings(change.Settings))
+        {
+            throw new ArgumentException($"Collection settings are limited to {MeshMetadata.MaxSettingsBytes} UTF-8 bytes.", nameof(change));
+        }
+
+        return CollectionChangeMessages.SerializeRequest(change with { Name = name, NewName = newName });
     }
 
     private async Task<(NodeAddress Node, CollectionChangeResult Result)> SendChangeAsync(byte[] request, CancellationToken cancellationToken)

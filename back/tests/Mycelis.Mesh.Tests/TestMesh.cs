@@ -122,6 +122,9 @@ internal sealed class TestMesh : IAsyncDisposable
         }
     }
 
+    /// <summary>The TLS options of the node of rank <paramref name="rank"/> when it starts (again).</summary>
+    public void SetTls(int rank, MeshTlsOptions options) => tls[nodes[rank].Self] = options;
+
     /// <summary>Replaces the stopped node of rank <paramref name="rank"/> by a new instance (same address and storage), started.</summary>
     public void StartAgain(int rank)
     {

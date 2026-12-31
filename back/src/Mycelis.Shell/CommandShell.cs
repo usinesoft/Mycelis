@@ -92,6 +92,13 @@ public sealed class CommandShell
         {
             Arguments = "[list | add <name> <read|write|admin> | role <name> <role> | renew <name> | remove <name>]",
         });
+        Register(new Command(
+            "secrets",
+            "The certificates the key of secret (#) collections is wrapped for (admin). To replace the mesh certificate: add-certificate the new one (its .cer/.pem, or its .pfx with the password in MYCELIS_CERTIFICATE_PASSWORD), switch every node to the new PFX, then remove-certificate the old one.",
+            SecretsAsync)
+        {
+            Arguments = "[list | add-certificate <file> | remove-certificate <sha256>]",
+        });
         Register(new Command("exit", "Leave the client.", (_, _) => Task.FromResult(false), "quit"));
     }
 
@@ -321,6 +328,58 @@ public sealed class CommandShell
 
                 default:
                     await output.WriteLineAsync(usage);
+                    break;
+            }
+        }
+        catch (InvalidOperationException ex)
+        {
+            await output.WriteLineAsync($"refused: {ex.Message}");
+        }
+
+        return true;
+    }
+
+    private async Task<bool> SecretsAsync(string[] arguments, CancellationToken cancellationToken)
+    {
+        try
+        {
+            switch (arguments)
+            {
+                case [] or ["list"]:
+                    var keys = await MeshSecrets.ListAsync(client, cancellationToken);
+                    if (keys.Count == 0)
+                    {
+                        await output.WriteLineAsync("No key for secret collections yet: the first # collection makes it.");
+                        break;
+                    }
+
+                    await output.WriteLineAsync("The key of secret collections is wrapped for (certificate SHA-256, as each node logs its own at start):");
+                    foreach (var key in keys)
+                    {
+                        await output.WriteLineAsync($"  {key.Certificate}  key {key.KeyId}");
+                    }
+
+                    break;
+
+                case ["add-certificate", var file]:
+                    using (var certificate = MeshSecrets.ReadCertificate(file, Environment.GetEnvironmentVariable("MYCELIS_CERTIFICATE_PASSWORD")))
+                    {
+                        var hash = Convert.ToHexString(certificate.GetCertHash(System.Security.Cryptography.HashAlgorithmName.SHA256));
+                        var added = await MeshSecrets.AddCertificateAsync(client, certificate, cancellationToken);
+                        await output.WriteLineAsync(added
+                            ? $"The key of secret collections is now wrapped for {hash} ({certificate.Subject}, valid until {certificate.NotAfter:yyyy-MM-dd}) too. Switch every node to it, then remove the old certificate."
+                            : $"The key of secret collections was already wrapped for {hash}.");
+                    }
+
+                    break;
+
+                case ["remove-certificate", var hash]:
+                    await MeshSecrets.RemoveCertificateAsync(client, hash, cancellationToken);
+                    await output.WriteLineAsync($"The key of secret collections is no longer wrapped for {hash.ToUpperInvariant()}.");
+                    break;
+
+                default:
+                    await output.WriteLineAsync("Usage: secrets [list | add-certificate <file> | remove-certificate <sha256>]");
                     break;
             }
         }

@@ -310,6 +310,11 @@ public sealed partial class MeshNode : IAsyncDisposable
                 return new CollectionChangeResult(CollectionChangeStatus.NotController, Metadata.Version, null);
             }
 
+            if (change.IsCertificateChange)
+            {
+                return await ApplyCertificateChangeAsync(change, cancellationToken).ConfigureAwait(false);
+            }
+
             if (change.Operation == CollectionOperation.Add && product is not null && !MeshAccess.IsReserved(change.Name.Trim()))
             {
                 // The product completes the settings here, once: every node then creates the store from the same ones.

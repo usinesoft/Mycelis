@@ -30,7 +30,7 @@ public class CommandShellTests
         {
             Assert.That(output.ToString(), Does.Contain("help").And.Contain("mesh").And.Contain("exit, quit"));
             Assert.That(output.ToString(), Does.Contain("start <rank>").And.Contain("stop <rank>"));
-            Assert.That(shell.Commands.Select(c => c.Name), Is.EqualTo(new[] { "help", "mesh", "start", "stop", "collections", "add", "remove", "rename", "change", "changemany", "feed", "delete", "get", "getall", "access", "exit" }));
+            Assert.That(shell.Commands.Select(c => c.Name), Is.EqualTo(new[] { "help", "mesh", "start", "stop", "collections", "add", "remove", "rename", "change", "changemany", "feed", "delete", "get", "getall", "access", "secrets", "exit" }));
         }
     }
 
@@ -515,6 +515,44 @@ public class CommandShellTests
         await shell.ExecuteAsync("change orders k {oops", CancellationToken.None);
 
         Assert.That(output.ToString(), Is.EqualTo("Rejected: 'k' is not valid JSON" + Environment.NewLine));
+    }
+
+    [Test]
+    public async Task Secrets_adds_a_certificate_by_its_public_part_and_reports_refusals()
+    {
+        using var rsa = System.Security.Cryptography.RSA.Create(2048);
+        using var certificate = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+            "CN=next", rsa, System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1)
+            .CreateSelfSigned(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddYears(1));
+        var file = Path.Combine(Path.GetTempPath(), $"mycelis-next-{Guid.NewGuid():N}.cer");
+        await File.WriteAllBytesAsync(file, certificate.Export(System.Security.Cryptography.X509Certificates.X509ContentType.Cert));
+        try
+        {
+            var done = new FakeClient { ChangeResult = new CollectionChangeResult(CollectionChangeStatus.Done, 4, Node0) };
+            var (shell, output) = CreateShell(done);
+            await shell.ExecuteAsync($"secrets add-certificate \"{file}\"", CancellationToken.None);
+            await shell.ExecuteAsync("secrets", CancellationToken.None);
+
+            var refusing = new FakeClient { ChangeResult = new CollectionChangeResult(CollectionChangeStatus.InvalidSettings, 4, Node0, "The nodes use it.") };
+            var (refusingShell, refused) = CreateShell(refusing);
+            await refusingShell.ExecuteAsync("secrets remove-certificate " + new string('a', 64), CancellationToken.None);
+            await refusingShell.ExecuteAsync("secrets remove-certificate abc", CancellationToken.None);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(done.Changes.Single().Operation, Is.EqualTo(CollectionOperation.AddSecretCertificate));
+                Assert.That(done.Changes.Single().Certificate, Is.EqualTo(certificate.RawData), "only the public part is sent");
+                Assert.That(output.ToString(), Does.Contain("now wrapped for " + certificate.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256)));
+                Assert.That(output.ToString(), Does.Contain("No key for secret collections yet"));
+                Assert.That(refusing.Changes.Single().Certificate, Is.EqualTo(Enumerable.Repeat((byte)0xAA, 32)));
+                Assert.That(refused.ToString(), Does.Contain("refused: The nodes use it."));
+                Assert.That(refused.ToString(), Does.Contain("error: 'abc' is not a certificate's SHA-256"));
+            }
+        }
+        finally
+        {
+            File.Delete(file);
+        }
     }
 
     private static (CommandShell Shell, StringWriter Output) CreateShell(IMeshClient client)

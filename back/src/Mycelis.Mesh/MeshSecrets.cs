@@ -15,8 +15,10 @@ namespace Mycelis.Mesh;
 /// collection is added. The metadata holds it only wrapped with the mesh's TLS certificate (RSA-OAEP, or ECDH with an
 /// ephemeral key for an EC certificate), so every node, which holds the same certificate, can unwrap it in memory,
 /// and nothing new has to be distributed. Secret collections therefore need <c>Mesh:Tls</c>.</item>
-/// <item>Replacing the certificate only needs the data key wrapped for the new one too (its public part is enough)
-/// before the nodes switch: the values do not change.</item>
+/// <item>Replacing the certificate: <see cref="AddCertificateAsync"/> wraps the data key for the new one too (the
+/// controller unwraps it with the certificate in use and wraps it with the new one's public key: only the public part
+/// is sent), then every node switches to the new PFX, then <see cref="RemoveCertificateAsync"/> drops the old wrap.
+/// The data key and the values do not change.</item>
 /// <item>Encryption is deterministic (the nonce is derived from the item's key and value, SIV-like): the same value
 /// under the same key gives the same bytes, so a feed of unchanged content is still Unchanged. The item's key is
 /// authenticated with the value: a value can not be moved to another key.</item>
@@ -29,7 +31,92 @@ public static class MeshSecrets
 
     /// <summary>Whether <paramref name="collection"/> is a secret collection (its name starts with <c>#</c>).</summary>
     public static bool IsSecret(string collection) => collection.StartsWith(Prefix);
+
+    /// <summary>The certificates the data key is wrapped for (SHA-256, hexadecimal, as nodes log theirs at start), with the key ids.</summary>
+    public static async Task<IReadOnlyList<SecretKeyInfo>> ListAsync(IMeshClient client, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        var metadata = await client.GetMetadataAsync(cancellationToken).ConfigureAwait(false);
+        return [.. metadata.SecretKeys.Select(k => new SecretKeyInfo(Convert.ToHexString(k.KeyId), Convert.ToHexString(k.Certificate)))];
+    }
+
+    /// <summary>
+    /// Wraps the data key of secret collections for <paramref name="certificate"/> too (only its public part is sent),
+    /// so nodes that switch to it still reach the secrets. False if it was already wrapped for it.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">Refused, with the reason: e.g. no secret collection yet, a mesh without TLS, a key neither RSA nor EC.</exception>
+    public static async Task<bool> AddCertificateAsync(IMeshClient client, X509Certificate2 certificate, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(certificate);
+        var result = await client.ChangeCollectionAsync(CollectionChange.AddSecretCertificate(certificate.RawData), cancellationToken).ConfigureAwait(false);
+        return result.Status != CollectionChangeStatus.AlreadyExists && Check(result);
+    }
+
+    /// <summary>Drops the data key wrapped for the certificate <paramref name="certificateHash"/> (its SHA-256, hexadecimal): do it once every node uses the new one.</summary>
+    /// <exception cref="ArgumentException">Not a SHA-256, or no key is wrapped for that certificate.</exception>
+    /// <exception cref="InvalidOperationException">Refused: the nodes still use that certificate.</exception>
+    public static async Task RemoveCertificateAsync(IMeshClient client, string certificateHash, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        byte[] hash;
+        try
+        {
+            hash = Convert.FromHexString(certificateHash.Replace(":", "", StringComparison.Ordinal).Trim());
+        }
+        catch (FormatException)
+        {
+            hash = [];
+        }
+
+        if (hash.Length != SecretKeyWrap.CertificateSize)
+        {
+            throw new ArgumentException($"'{certificateHash}' is not a certificate's SHA-256 (64 hexadecimal digits).", nameof(certificateHash));
+        }
+
+        var result = await client.ChangeCollectionAsync(CollectionChange.RemoveSecretCertificate(hash), cancellationToken).ConfigureAwait(false);
+        if (result.Status == CollectionChangeStatus.NotFound)
+        {
+            throw new ArgumentException($"The key of secret collections is not wrapped for the certificate {Convert.ToHexString(hash)}.", nameof(certificateHash));
+        }
+
+        Check(result);
+    }
+
+    /// <summary>
+    /// A certificate's public part from a file: DER or PEM (<c>.cer</c>, <c>.crt</c>, <c>.pem</c>), or a PFX
+    /// (<c>.pfx</c>, <c>.p12</c>) opened with <paramref name="password"/>, its private key left aside.
+    /// </summary>
+    /// <exception cref="IOException">The file can not be read, or is no certificate.</exception>
+    public static X509Certificate2 ReadCertificate(string path, string? password = null)
+    {
+        try
+        {
+            var extension = Path.GetExtension(path);
+            if (extension.Equals(".pfx", StringComparison.OrdinalIgnoreCase) || extension.Equals(".p12", StringComparison.OrdinalIgnoreCase))
+            {
+                using var pfx = X509CertificateLoader.LoadPkcs12FromFile(path, password, X509KeyStorageFlags.EphemeralKeySet);
+                return X509CertificateLoader.LoadCertificate(pfx.RawData);
+            }
+
+            return X509CertificateLoader.LoadCertificateFromFile(path);
+        }
+        catch (CryptographicException ex)
+        {
+            throw new IOException($"'{path}' is not a certificate{(password is null ? "" : " or the password is wrong")}: {ex.Message}", ex);
+        }
+    }
+
+    private static bool Check(CollectionChangeResult result) => result.Status switch
+    {
+        CollectionChangeStatus.Done => true,
+        CollectionChangeStatus.InvalidSettings => throw new InvalidOperationException(result.Message ?? "Refused."),
+        _ => throw new MeshClientException($"The certificate change was not applied: {result.Status}."),
+    };
 }
+
+/// <summary>The data key of secret collections (its id) wrapped for a certificate (its SHA-256), both in hexadecimal.</summary>
+public sealed record SecretKeyInfo(string KeyId, string Certificate);
 
 /// <summary>
 /// The data key of secret collections, wrapped for one certificate: the key's id (8 bytes, derived from the key), the
@@ -209,6 +296,33 @@ internal sealed class SecretKeys : IDisposable
         using var aes = new AesGcm(kek, TagSize);
         aes.Encrypt(nonce, dataKey, wrapped.AsSpan(wrapped.Length - DataKeySize), wrapped.AsSpan(wrapped.Length - DataKeySize - TagSize, TagSize), keyId);
         return new SecretKeyWrap(keyId, hash, wrapped);
+    }
+
+    /// <summary>
+    /// The data key <paramref name="keyId"/>, unwrapped with this node's certificate, wrapped again for
+    /// <paramref name="target"/> (its public key only), or null with the reason.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The target's key is neither RSA nor EC.</exception>
+    public SecretKeyWrap? Rewrap(MeshMetadata metadata, ReadOnlySpan<byte> keyId, X509Certificate2 target, out string? error)
+    {
+        var id = Convert.ToHexString(keyId);
+        foreach (var wrap in metadata.SecretKeys)
+        {
+            if (wrap.KeyId.AsSpan().SequenceEqual(keyId) && wrap.Certificate.AsSpan().SequenceEqual(CertificateHash))
+            {
+                if (Unwrap(wrap) is not { } dataKey || !SecretCipher.IdOf(dataKey).AsSpan().SequenceEqual(keyId))
+                {
+                    error = $"this node can not unwrap the key {id} with its certificate";
+                    return null;
+                }
+
+                error = null;
+                return Wrap(dataKey, target);
+            }
+        }
+
+        error = $"the key {id} is not wrapped for this node's certificate ({Convert.ToHexString(CertificateHash)})";
+        return null;
     }
 
     /// <summary>The cipher of the data key in use (the metadata's first), or null with the reason.</summary>
