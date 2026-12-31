@@ -300,7 +300,7 @@ public sealed partial class MeshNode
     {
         void Ack(bool applied) => _ = SendQuietlyAsync(connection, MessageKind.DataReplicateAck, DataMessages.SerializeReplicateAck(id, applied));
 
-        if (!IsActive || Metadata.MasterOf(collection) != connection.Remote || !stores.TryGetValue(collection, out var state))
+        if (!IsActive || Metadata.MasterOf(collection) != connection.Remote || !health.IsActive(connection.Remote) || !stores.TryGetValue(collection, out var state))
         {
             Ack(false);
             return;

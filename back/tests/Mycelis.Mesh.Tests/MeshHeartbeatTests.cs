@@ -50,7 +50,7 @@ public class MeshHeartbeatTests
     }
 
     [Test]
-    public async Task Disabled_node_is_not_sent_heartbeats(CancellationToken cancellationToken)
+    public async Task Disabled_node_is_only_probed(CancellationToken cancellationToken)
     {
         await using var mesh = TestMesh.Create(2);
         mesh.StartAll();
@@ -59,7 +59,7 @@ public class MeshHeartbeatTests
         mesh[1].Deactivate();
         await TestMesh.WaitForStateAsync(mesh[0], mesh[1].Self, NodeState.Disabled, cancellationToken);
         var sentWhenDisabled = HeartbeatsSentTo(mesh[0], mesh[1]);
-        await Task.Delay(TestMesh.Options.HeartbeatInterval * 5, cancellationToken);
+        await Task.Delay(TestMesh.Options.HeartbeatInterval * 6, cancellationToken);
         var sentWhileDisabled = HeartbeatsSentTo(mesh[0], mesh[1]) - sentWhenDisabled;
 
         mesh[1].Activate();
@@ -69,9 +69,29 @@ public class MeshHeartbeatTests
 
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(sentWhileDisabled, Is.Zero, "no heartbeats to a disabled node");
+            Assert.That(sentWhileDisabled, Is.InRange(1, 3), "a probe every 3 intervals only (6 intervals, timer drift allowed)");
             Assert.That(HeartbeatsSentTo(mesh[0], mesh[1]), Is.GreaterThan(sentWhenReactivated), "heartbeats resume once active");
         }
+    }
+
+    [Test]
+    public async Task Two_nodes_that_disabled_each_other_find_each_other_again(CancellationToken cancellationToken)
+    {
+        await using var mesh = TestMesh.Create(3);
+        mesh.StartAll();
+        await mesh.WaitUntilAllActiveAsync(cancellationToken);
+
+        // Node 2's heartbeats are lost (one way): its peers disable it and stop sending to it every cycle, so it
+        // disables them in turn (without probes it never heard from them again).
+        mesh[2].HeartbeatsPaused = true;
+        await TestMesh.WaitForStateAsync(mesh[0], mesh[2].Self, NodeState.Disabled, cancellationToken);
+        await TestMesh.WaitForStateAsync(mesh[1], mesh[2].Self, NodeState.Disabled, cancellationToken);
+        await Task.Delay(TestMesh.Options.HeartbeatInterval * 10, cancellationToken);
+
+        // The link heals: the probes bring everybody back.
+        mesh[2].HeartbeatsPaused = false;
+        await mesh.WaitUntilAllActiveAsync(cancellationToken);
+        await TestMesh.WaitUntilAsync(() => mesh.Nodes.Count(n => n.Role == NodeRole.Controller) == 1 && mesh.Nodes.Count(n => n.Role == NodeRole.Slave) == 2, cancellationToken);
     }
 
     [Test]

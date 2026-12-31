@@ -23,10 +23,10 @@ namespace Mycelis.Mesh;
 /// <para>
 /// Every <see cref="MeshOptions.HeartbeatInterval"/> the node sends a <see cref="HeartbeatMessage"/> to each
 /// connected peer it considers <see cref="NodeState.Active"/>. A peer is disabled after
-/// <see cref="MeshOptions.MissedHeartbeatsBeforeDisabled"/> intervals without a heartbeat, and is no longer sent
-/// heartbeats; it becomes active again when one of its heartbeats arrives. Two triggers keep the mesh from
-/// staying silent: both sides send a heartbeat as soon as a connection is established, and a node replies at once
-/// to a peer that it re-activates.
+/// <see cref="MeshOptions.MissedHeartbeatsBeforeDisabled"/> intervals without a heartbeat, and is then sent only one
+/// heartbeat every that many intervals (a probe); it becomes active again when one of its heartbeats arrives. Three
+/// things keep the mesh from staying silent: both sides send a heartbeat as soon as a connection is established, a
+/// node replies at once to a peer that it re-activates, and the probes.
 /// </para>
 /// <para>
 /// At each heartbeat cycle the node also takes one step of the controller election (<see cref="ControllerElection"/>);
@@ -1698,7 +1698,10 @@ public sealed partial class MeshNode : IAsyncDisposable
             {
                 // An inactive node sends nothing and takes no election step, but keeps checking for missed
                 // heartbeats: its peers stop sending to it, so its view must not freeze on their last state.
-                await SendHeartbeatsToActivePeersAsync().ConfigureAwait(false);
+                // Every `missed` cycles the disabled peers get one too (a probe): two nodes that disabled each other
+                // (heartbeats lost one way for a while) would otherwise never hear from each other again.
+                var probe = Volatile.Read(ref heartbeatRound) % options.MissedHeartbeatsBeforeDisabled == 0;
+                await SendHeartbeatsAsync(activeOnly: !probe).ConfigureAwait(false);
 
                 foreach (var node in health.Sweep())
                 {
