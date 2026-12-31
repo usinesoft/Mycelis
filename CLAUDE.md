@@ -12,6 +12,7 @@ dotnet build Mycelis.slnx -p:SkipFrontendBuild=true    # backend only (no Node.j
 dotnet test --solution Mycelis.slnx                    # all .NET tests
 dotnet test --project tests/Mycelis.Mesh.Tests --filter "FullyQualifiedName~MeshNodeTests"     # one class (NUnit filter syntax)
 dotnet test --project tests/Mycelis.Mesh.Tests --filter "Name=Broadcast_reaches_every_other_node"   # one test
+dotnet test --project tests/Mycelis.Mesh.Tests --filter "FullyQualifiedName~FailureInjectionTests"   # failure injection (explicit, ~30 s; MYCELIS_CHAOS_SEED replays a seed, MYCELIS_CHAOS_SECONDS sets the faulty phase)
 dotnet publish src/Mycelis/Mycelis.csproj -c Release -r win-x64   # Native AOT; run from PowerShell/cmd, not Git Bash
 ```
 
@@ -88,6 +89,7 @@ Environment notes:
 - `TreatWarningsAsErrors` everywhere; central package versions in `back/Directory.Packages.props`.
 - Tests: NUnit 5 on Microsoft.Testing.Platform (`EnableNUnitRunner`, test project is an Exe). Constraint model only (`Assert.That`), `Assert.EnterMultipleScope()`, `[CancelAfter]` + `CancellationToken` parameter for timeouts. NUnit.Analyzers is on.
 - Mesh tests use real loopback sockets via `TestMesh` (free ports, nodes indexed by rank, per-node inbox).
+- `FailureInjectionTests` (explicit: CI skips it): 3 and 5 nodes with files, 4 writers on unique keys, a nemesis that crashes, wipes, freezes, mutes or makes a node drop replicated changes (at most a minority at a time); after healing, every copy must converge and no write answered Done may be lost (NotReplicated and unknown outcomes are counted, not checked). It prints the seed and the fault timeline. Not covered yet: network splits (one-way, partial), faults aimed at a master and the replica that acknowledged, lost unflushed writes, clock skew, a linearizability check of a recorded history.
 - CLI tests drive `CommandShell` with a fake `IMeshClient` and `StringReader`/`StringWriter`. Built-in commands go in the `CommandShell` constructor (`Mycelis.Shell`); a product adds its own with `CommandShell.Add`.
 - `Mycelis.Mesh` is `IsAotCompatible`; internals visible to the test project.
 
