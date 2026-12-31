@@ -97,6 +97,30 @@ public class JsonFileMeshStorageTests
     private static DataItem Item(string key, string value, params long[] indexes) => new(key, indexes, Encoding.UTF8.GetBytes(value));
 
     [Test]
+    public void The_agreement_state_is_read_back_as_saved()
+    {
+        using var storage = new JsonFileMeshStorage(directory);
+        var metadata = MeshMetadata.TryCreate(4, [("orders", A, null)])!;
+        var promisedOnly = new MetadataConsensus(new MetadataBallot(3, B), null, null);
+        var accepted = new MetadataConsensus(new MetadataBallot(5, A), new MetadataBallot(4, B), metadata);
+        var nothing = storage.LoadConsensus();
+
+        storage.SaveConsensus(promisedOnly);
+        var first = storage.LoadConsensus();
+        storage.SaveConsensus(accepted);
+        using var log = new LogFileMeshStorage(directory);
+        var second = log.LoadConsensus();
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(nothing, Is.Null);
+            Assert.That(first, Is.EqualTo(promisedOnly));
+            Assert.That((second!.Promised, second.AcceptedBallot), Is.EqualTo((accepted.Promised, accepted.AcceptedBallot)));
+            Assert.That(second.Accepted!.Serialize(), Is.EqualTo(metadata.Serialize()), "the log storage keeps it with the metadata");
+        }
+    }
+
+    [Test]
     public void Metadata_and_collections_are_read_back_as_saved()
     {
         var storage = new JsonFileMeshStorage(directory);

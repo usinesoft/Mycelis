@@ -44,6 +44,19 @@ public abstract class MeshStorage : IDisposable
     /// <summary>Deletes the saved copy of collection <paramref name="name"/>, if any.</summary>
     public abstract void DeleteCollection(string name);
 
+    /// <summary>
+    /// The saved state of this node in the metadata agreement (<see cref="MetadataConsensus"/>), or null if none was
+    /// saved. The default keeps none: a storage that does not override both methods forgets the node's promises at a
+    /// restart, which a crash between a commit and its push can then turn into lost or diverging metadata.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The saved state is unreadable.</exception>
+    public virtual MetadataConsensus? LoadConsensus() => null;
+
+    /// <summary>Replaces the saved state of this node in the metadata agreement, atomically and durably.</summary>
+    public virtual void SaveConsensus(MetadataConsensus consensus)
+    {
+    }
+
     public void Dispose()
     {
         Dispose(disposing: true);
@@ -75,6 +88,7 @@ public sealed class JsonFileMeshStorage : MeshStorage
     private static readonly StorageJsonContext Json = StorageJsonContext.Default;
 
     private readonly string metadataPath;
+    private readonly string consensusPath;
     private readonly string collectionsDirectory;
 
     public JsonFileMeshStorage(string directory)
@@ -82,6 +96,7 @@ public sealed class JsonFileMeshStorage : MeshStorage
         ArgumentException.ThrowIfNullOrEmpty(directory);
         Directory = Path.GetFullPath(directory);
         metadataPath = Path.Combine(Directory, "metadata" + Extension);
+        consensusPath = Path.Combine(Directory, "consensus" + Extension);
         collectionsDirectory = Path.Combine(Directory, "collections");
         System.IO.Directory.CreateDirectory(collectionsDirectory);
     }
@@ -160,6 +175,38 @@ public sealed class JsonFileMeshStorage : MeshStorage
     }
 
     public override void DeleteCollection(string name) => TransactionalFile.Delete(PathOf(name));
+
+    public override MetadataConsensus? LoadConsensus()
+    {
+        if (TransactionalFile.Read(consensusPath) is not { } content)
+        {
+            return null;
+        }
+
+        var file = Deserialize(content, Json.ConsensusFile, consensusPath);
+        MetadataBallot? Ballot(long term, string? node) =>
+            node is null ? null : NodeAddress.TryParse(node, out var address) ? new MetadataBallot(term, address) : throw Invalid(consensusPath);
+
+        MeshMetadata? accepted = null;
+        if (file.Format != Format || (file.Accepted is { } bytes && !MeshMetadata.TryParse(bytes, out accepted)))
+        {
+            throw Invalid(consensusPath);
+        }
+
+        var acceptedBallot = Ballot(file.AcceptedTerm, file.AcceptedBy);
+        return (acceptedBallot is null) == (accepted is null)
+            ? new MetadataConsensus(Ballot(file.PromisedTerm, file.PromisedBy), acceptedBallot, accepted)
+            : throw Invalid(consensusPath);
+    }
+
+    public override void SaveConsensus(MetadataConsensus consensus)
+    {
+        ArgumentNullException.ThrowIfNull(consensus);
+        var file = new ConsensusFile(
+            Format, consensus.Promised?.Term ?? 0, consensus.Promised?.Node.ToString(),
+            consensus.AcceptedBallot?.Term ?? 0, consensus.AcceptedBallot?.Node.ToString(), consensus.Accepted?.Serialize());
+        TransactionalFile.Write(consensusPath, JsonSerializer.SerializeToUtf8Bytes(file, Json.ConsensusFile));
+    }
 
     /// <summary>The file of collection <paramref name="name"/>.</summary>
     internal string PathOf(string name) => Path.Combine(collectionsDirectory, FileNameOf(name) + Extension);
@@ -247,6 +294,9 @@ internal sealed record SecretKeyRecord(byte[]? KeyId, byte[]? Certificate, byte[
 
 internal sealed record MetadataCollection(string? Name, string? Master, string? Settings = null);
 
+/// <summary>A node's <see cref="MetadataConsensus"/>; the accepted metadata in its wire encoding, base64.</summary>
+internal sealed record ConsensusFile(int Format, long PromisedTerm, string? PromisedBy, long AcceptedTerm, string? AcceptedBy, byte[]? Accepted);
+
 internal sealed record CollectionFile(
     int Format, string? Name, long Version, long BaseVersion, List<LineageEntry>? Lineage, List<EntryRecord>? Entries);
 
@@ -261,4 +311,5 @@ internal sealed record EntryRecord(string? Key, long Version, long[]? Indexes, b
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(MetadataFile))]
 [JsonSerializable(typeof(CollectionFile))]
+[JsonSerializable(typeof(ConsensusFile))]
 internal sealed partial class StorageJsonContext : JsonSerializerContext;

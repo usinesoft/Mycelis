@@ -274,8 +274,67 @@ public class MeshMetadataTests
     }
 }
 
+public class ConsensusMessagesTests
+{
+    private static readonly NodeAddress A = NodeAddress.Parse("127.0.0.1:6100");
+    private static readonly NodeAddress B = NodeAddress.Parse("[::1]:6101");
+
+    [Test]
+    public void Ballots_order_by_term_then_node()
+    {
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(new MetadataBallot(2, A) > new MetadataBallot(1, B), Is.True);
+            Assert.That(new MetadataBallot(1, B) > new MetadataBallot(1, A), Is.True);
+            Assert.That(new MetadataBallot(1, A) >= new MetadataBallot(1, A), Is.True);
+            Assert.That(new MetadataBallot(1, A) > null, Is.True, "any ballot beats no promise");
+            Assert.That((MetadataBallot?)null < new MetadataBallot(0, A), Is.True);
+        }
+    }
+
+    [Test]
+    public void Prepare_promise_and_proposal_round_trip()
+    {
+        var ballot = new MetadataBallot(5, B);
+        var metadata = MeshMetadata.TryCreate(3, [("orders", A, "{\"keys\":2}")])!;
+        var state = new MetadataConsensus(new MetadataBallot(6, A), ballot, metadata);
+
+        Assert.That(ConsensusMessages.TryParsePrepare(ConsensusMessages.Prepare(9, ballot), out var prepareId, out var prepared), Is.True);
+        var promise = ConsensusMessages.Promise(9, promised: false, state, 2);
+        Assert.That(ConsensusMessages.TryParsePromise(promise.AsSpan(sizeof(uint)), out var promised, out var parsed, out var version), Is.True);
+        Assert.That(ConsensusMessages.TryParsePromise(ConsensusMessages.Promise(1, true, MetadataConsensus.Empty, 0).AsSpan(sizeof(uint)), out var empty, out var none, out _), Is.True);
+        Assert.That(ConsensusMessages.TryParseProposal(ConsensusMessages.Proposal(4, ballot, metadata.Serialize()), out var proposalId, out var proposalBallot, out var proposed), Is.True);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((prepareId, prepared), Is.EqualTo((9u, ballot)));
+            Assert.That((promised, parsed.Promised, parsed.AcceptedBallot, version), Is.EqualTo((false, state.Promised, ballot, 2L)));
+            Assert.That(parsed.Accepted!.Serialize(), Is.EqualTo(metadata.Serialize()));
+            Assert.That((empty, none.Promised, none.AcceptedBallot, none.Accepted), Is.EqualTo((true, (MetadataBallot?)null, (MetadataBallot?)null, (MeshMetadata?)null)));
+            Assert.That((proposalId, proposalBallot), Is.EqualTo((4u, ballot)));
+            Assert.That(proposed!.Serialize(), Is.EqualTo(metadata.Serialize()));
+            Assert.That(ConsensusMessages.TryParsePrepare(ConsensusMessages.Prepare(9, ballot).AsSpan(0, 8), out _, out _), Is.False, "cut short");
+        }
+    }
+}
+
 public class CollectionChangeMessagesTests
 {
+    [Test]
+    public void Certificate_changes_round_trip_without_a_name()
+    {
+        var add = CollectionChange.AddSecretCertificate([1, 2, 3]);
+        var remove = CollectionChange.RemoveSecretCertificate(new byte[32]);
+
+        Assert.That(CollectionChangeMessages.TryParseRequest(CollectionChangeMessages.SerializeRequest(add), out var parsedAdd), Is.True);
+        Assert.That(CollectionChangeMessages.TryParseRequest(CollectionChangeMessages.SerializeRequest(remove), out var parsedRemove), Is.True);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((parsedAdd!.Operation, parsedAdd.Name, parsedAdd.Certificate), Is.EqualTo((CollectionOperation.AddSecretCertificate, "", new byte[] { 1, 2, 3 })));
+            Assert.That((parsedRemove!.Operation, parsedRemove.Certificate), Is.EqualTo((CollectionOperation.RemoveSecretCertificate, new byte[32])));
+        }
+    }
+
     [TestCase(CollectionOperation.Add, "orders", null)]
     [TestCase(CollectionOperation.Remove, "my users", null)]
     [TestCase(CollectionOperation.Rename, "a", "b")]
@@ -422,6 +481,106 @@ public class MeshMetadataReplicationTests
             Assert.That(all[mesh[0].Self]?.Data.Select(d => (d.Name, d.Version, d.Count)), Is.EqualTo(new[] { ("orders", 0L, 0) }));
             Assert.That(all[mesh[1].Self]?.Metadata.Version, Is.EqualTo(1));
             Assert.That(all[mesh[2].Self]?.Metadata.Version, Is.Zero, "the stopped node answers with its own, older metadata");
+        }
+    }
+
+    [Test]
+    public async Task A_change_committed_but_not_pushed_before_the_controller_dies_neither_splits_nor_erases_the_metadata(CancellationToken cancellationToken)
+    {
+        var root = TempDirectory.Create();
+        try
+        {
+            await using var mesh = TestMesh.Create(3, root);
+            mesh.StartAll();
+            await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
+            await mesh.WaitUntilAllActiveAsync(cancellationToken);
+
+            // The controller commits "x" (a majority accepted it, it saved it) and dies before its push or a heartbeat
+            // with the new version reaches anyone.
+            mesh[0].HeartbeatsPaused = true;
+            mesh[0].SkipMetadataPush = true;
+            var x = await mesh[0].ExecuteCollectionChangeAsync(CollectionChange.Add("x"), cancellationToken);
+            await mesh.StopAsync(0);
+
+            // The others elect a new controller, which commits "y".
+            CollectionChangeResult y;
+            do
+            {
+                await Task.Delay(100, cancellationToken);
+                y = await mesh[2].ExecuteCollectionChangeAsync(CollectionChange.Add("y"), cancellationToken);
+            }
+            while (y.Status is CollectionChangeStatus.NoController or CollectionChangeStatus.NoQuorum
+                or CollectionChangeStatus.NotController or CollectionChangeStatus.Unreachable);
+
+            // The old controller comes back from its files, and the mesh settles on a controller.
+            mesh.StartAgain(0);
+            await mesh.WaitUntilAllActiveAsync(cancellationToken);
+            await TestMesh.WaitUntilAsync(
+                () => mesh.Nodes.Count(n => n.Role == NodeRole.Controller) == 1 && mesh.Nodes.Select(n => n.Controller).Distinct().Count() == 1,
+                cancellationToken);
+            var settled = mesh.Nodes.Select(n => (n.Metadata.Version, Collections: string.Join(",", n.Metadata.Collections))).ToList();
+
+            // One more change, from any node.
+            CollectionChangeResult z;
+            do
+            {
+                await Task.Delay(100, cancellationToken);
+                z = await mesh[1].ExecuteCollectionChangeAsync(CollectionChange.Add("z"), cancellationToken);
+            }
+            while (z.Status is CollectionChangeStatus.NoController or CollectionChangeStatus.NoQuorum
+                or CollectionChangeStatus.NotController or CollectionChangeStatus.Unreachable);
+
+            await TestMesh.WaitUntilAsync(() => mesh.Nodes.All(n => n.Metadata.Version == z.MetadataVersion), cancellationToken);
+            var final = mesh.Nodes.Select(n => string.Join(",", n.Metadata.Collections)).ToList();
+            TestContext.Out.WriteLine($"x: {x}, y: {y}, z: {z}");
+            TestContext.Out.WriteLine($"after the return: {string.Join(" | ", settled)}; controller {mesh[1].Controller}");
+            TestContext.Out.WriteLine($"after z: {string.Join(" | ", final)}");
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That((x.Status, y.Status, z.Status), Is.EqualTo((CollectionChangeStatus.Done, CollectionChangeStatus.Done, CollectionChangeStatus.Done)),
+                    "every client was told its change was applied");
+                Assert.That(settled.GroupBy(s => s.Version).Where(g => g.Select(s => s.Collections).Distinct().Count() > 1).Select(g => g.Key),
+                    Is.Empty, "two nodes at the same metadata version hold different collections");
+                Assert.That(final, Has.All.Contains("y"), "a change confirmed to its client was erased");
+                Assert.That(final, Has.All.Contains("x"), "a change confirmed to its client was lost");
+            }
+        }
+        finally
+        {
+            TempDirectory.Delete(root);
+        }
+    }
+
+    [Test]
+    public async Task A_node_keeps_its_promise_and_accepted_proposal_across_a_restart(CancellationToken cancellationToken)
+    {
+        var root = TempDirectory.Create();
+        try
+        {
+            await using var mesh = TestMesh.Create(3, root);
+            mesh.StartAll();
+            await mesh.WaitForControllerAsync(mesh[0], cancellationToken);
+            await mesh.WaitUntilAllActiveAsync(cancellationToken);
+            Assert.That((await mesh[1].ExecuteCollectionChangeAsync(CollectionChange.Add("orders"), cancellationToken)).Status, Is.EqualTo(CollectionChangeStatus.Done));
+            await TestMesh.WaitUntilAsync(() => mesh[2].Metadata.Version == 1, cancellationToken);
+            var before = mesh[2].Consensus;
+
+            await mesh.RestartAsync(2);
+            var after = mesh[2].Consensus;
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(before.Promised, Is.EqualTo(new MetadataBallot(1, mesh[0].Self)), "the controller's first ballot");
+                Assert.That(after.Promised, Is.EqualTo(before.Promised));
+                Assert.That(after.AcceptedBallot, Is.EqualTo(before.Promised));
+                Assert.That(after.Accepted?.Collections, Is.EqualTo(new[] { "orders" }));
+                Assert.That(mesh[0].Consensus.Accepted?.Version, Is.EqualTo(1), "the controller accepts its own proposal first");
+            }
+        }
+        finally
+        {
+            TempDirectory.Delete(root);
         }
     }
 

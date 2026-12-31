@@ -74,10 +74,6 @@ public sealed partial class MeshNode : IAsyncDisposable
     // The node this one follows (votes for) in the election, sent in heartbeats; null when it has no active peer.
     private NodeAddress? leader;
 
-    // The last proposal this node accepted (under metadataSync): it refuses another controller's proposal for the
-    // same version until the first controller had time to commit it.
-    private (long Version, NodeAddress From, long Timestamp)? acceptedProposal;
-
     // Requests routed to a peer (node commands, collection changes), by id; completed with the ack body after the id.
     private readonly ConcurrentDictionary<uint, TaskCompletionSource<byte[]>> pendingRequests = new();
 
@@ -310,6 +306,11 @@ public sealed partial class MeshNode : IAsyncDisposable
                 return new CollectionChangeResult(CollectionChangeStatus.NotController, Metadata.Version, null);
             }
 
+            if (!await EnsurePreparedAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return new CollectionChangeResult(CollectionChangeStatus.NoQuorum, Metadata.Version, Self);
+            }
+
             if (change.IsCertificateChange)
             {
                 return await ApplyCertificateChangeAsync(change, cancellationToken).ConfigureAwait(false);
@@ -375,9 +376,21 @@ public sealed partial class MeshNode : IAsyncDisposable
     /// </summary>
     private async Task<CollectionChangeStatus> CommitAsync(MeshMetadata proposed, CancellationToken cancellationToken)
     {
-        if (!await ProposeAsync(proposed, cancellationToken).ConfigureAwait(false))
+        MetadataBallot? ballot;
+        lock (metadataSync)
+        {
+            ballot = preparedBallot;
+        }
+
+        if (ballot is null || !await ProposeAsync(proposed, ballot, cancellationToken).ConfigureAwait(false))
         {
             logger.LogWarning("Metadata v{Version} not accepted by a majority", proposed.Version);
+            lock (metadataSync)
+            {
+                // A majority may have promised a later controller: prepare again before the next change.
+                preparedBallot = null;
+            }
+
             return CollectionChangeStatus.NoQuorum;
         }
 
@@ -399,7 +412,11 @@ public sealed partial class MeshNode : IAsyncDisposable
 
         ReconcileStores();
         Raise(MetadataChanged, new MetadataChangedEventArgs(proposed, Self));
-        await PushMetadataAsync(proposed).ConfigureAwait(false);
+        if (!SkipMetadataPush)
+        {
+            await PushMetadataAsync(proposed).ConfigureAwait(false);
+        }
+
         return CollectionChangeStatus.Done;
     }
 
@@ -442,7 +459,9 @@ public sealed partial class MeshNode : IAsyncDisposable
 
         try
         {
-            if (Role != NodeRole.Controller || !IsActive || Metadata.Rebalance(ActiveNodes(), CopyOf, options.RebalanceMaxLag) is not { } proposed)
+            if (Role != NodeRole.Controller || !IsActive || Metadata.Rebalance(ActiveNodes(), CopyOf, options.RebalanceMaxLag) is null
+                || !await EnsurePreparedAsync(lifetime.Token).ConfigureAwait(false)
+                || Metadata.Rebalance(ActiveNodes(), CopyOf, options.RebalanceMaxLag) is not { } proposed)
             {
                 return;
             }
@@ -462,84 +481,6 @@ public sealed partial class MeshNode : IAsyncDisposable
         {
             changeGate.Release();
         }
-    }
-
-    /// <summary>
-    /// Sends <paramref name="proposed"/> to every active peer and returns <c>true</c> as soon as enough of them accepted
-    /// it to make, with this node, a majority of all the nodes; <c>false</c> if they did not within <see cref="MeshOptions.ForwardTimeout"/>.
-    /// </summary>
-    private async Task<bool> ProposeAsync(MeshMetadata proposed, CancellationToken cancellationToken)
-    {
-        var needed = ControllerElection.Quorum(Topology.Nodes.Count) - 1;
-        PeerConnection[] targets;
-        lock (sync)
-        {
-            targets = [.. connections.Values.Where(c => health.IsActive(c.Remote))];
-        }
-
-        var body = proposed.Serialize();
-        var answers = targets
-            .Select(c => RequestFromPeerAsync(c, MessageKind.MetadataProposal, id => WithId(id, body), cancellationToken))
-            .ToList();
-
-        var accepted = 0;
-        while (accepted < needed && answers.Count > 0)
-        {
-            var answer = await Task.WhenAny(answers).ConfigureAwait(false);
-            answers.Remove(answer);
-            if (await answer.ConfigureAwait(false) is [1])
-            {
-                accepted++;
-            }
-        }
-
-        return accepted >= needed;
-    }
-
-    /// <summary>
-    /// A peer proposes new metadata. Accepted only from the node this one follows, if it is newer than ours, and if no
-    /// other node's proposal for that version was accepted within <see cref="MeshOptions.ForwardTimeout"/> (it may
-    /// still be committed). An accepted proposal is not applied: the controller's push commits it.
-    /// </summary>
-    private bool AcceptProposal(MeshMetadata proposed, NodeAddress from)
-    {
-        if (!IsActive || Volatile.Read(ref leader) != from)
-        {
-            return false;
-        }
-
-        lock (metadataSync)
-        {
-            var now = timeProvider.GetTimestamp();
-            if (proposed.Version <= Metadata.Version
-                || (acceptedProposal is { } previous
-                    && previous.From != from
-                    && previous.Version >= proposed.Version
-                    && timeProvider.GetElapsedTime(previous.Timestamp, now) < options.ForwardTimeout))
-            {
-                return false;
-            }
-
-            acceptedProposal = (proposed.Version, from, now);
-            return true;
-        }
-    }
-
-    private void OnMetadataProposal(PeerConnection connection, ReadOnlySpan<byte> body)
-    {
-        if (body.Length < sizeof(uint) || !MeshMetadata.TryParse(body[sizeof(uint)..], out var proposed))
-        {
-            logger.LogWarning("Ignored invalid metadata proposal from {Remote}", connection.Remote);
-            return;
-        }
-
-        var accepted = AcceptProposal(proposed, connection.Remote);
-        if (!accepted)
-        {
-            logger.LogInformation("Refused metadata v{Version} proposed by {Remote}", proposed.Version, connection.Remote);
-        }
-
-        _ = SendQuietlyAsync(connection, MessageKind.MetadataProposalAck, WithId(BinaryPrimitives.ReadUInt32LittleEndian(body), [accepted ? (byte)1 : (byte)0]));
     }
 
     private static byte[] WithId(uint id, ReadOnlySpan<byte> body)
@@ -1577,7 +1518,8 @@ public sealed partial class MeshNode : IAsyncDisposable
                 OnForwardedCommand(connection, payload[1..]);
                 break;
 
-            case MessageKind.NodeCommandAck or MessageKind.CollectionChangeAck or MessageKind.MetadataProposalAck or MessageKind.PeerContentResponse
+            case MessageKind.NodeCommandAck or MessageKind.CollectionChangeAck or MessageKind.MetadataProposalAck or MessageKind.MetadataPromise
+                or MessageKind.PeerContentResponse
                 or MessageKind.DataPutAck or MessageKind.DataSnapshot or MessageKind.DataQueryAck or MessageKind.DataReplicateAck
                 or MessageKind.ProductAck:
                 if (payload.Length >= 1 + sizeof(uint)
@@ -1623,6 +1565,10 @@ public sealed partial class MeshNode : IAsyncDisposable
 
             case MessageKind.MetadataProposal:
                 OnMetadataProposal(connection, payload[1..]);
+                break;
+
+            case MessageKind.MetadataPrepare:
+                OnMetadataPrepare(connection, payload[1..]);
                 break;
 
             case MessageKind.MetadataRequest:
@@ -1870,10 +1816,18 @@ public sealed partial class MeshNode : IAsyncDisposable
             Volatile.Write(ref role, (int)next);
         }
 
+        if (expected == NodeRole.Controller)
+        {
+            ForgetPreparedBallot();
+        }
+
         logger.LogInformation("Role changed from {Previous} to {Current}", expected, next);
         Raise(RoleChanged, new RoleChangedEventArgs(expected, next));
         return true;
     }
+
+    /// <summary>Tests only: commit metadata changes without pushing them, as if this controller died right after committing.</summary>
+    internal bool SkipMetadataPush { get; set; }
 
     /// <summary>Tests only: stop sending heartbeats while staying active (other frames still carry the live flag).</summary>
     internal bool HeartbeatsPaused { get; set; }

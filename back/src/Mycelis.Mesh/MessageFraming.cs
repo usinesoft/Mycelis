@@ -206,7 +206,7 @@ internal enum MessageKind : byte
     /// <summary>A serialized <see cref="MeshMetadata"/>: the answer to a request, or the controller's push after a change.</summary>
     Metadata = 13,
 
-    /// <summary>Controller to peer: request id (uint32) + the proposed <see cref="MeshMetadata"/>, not applied yet.</summary>
+    /// <summary>Controller to peer: request id (uint32) + its ballot + the proposed <see cref="MeshMetadata"/>, not applied yet.</summary>
     MetadataProposal = 14,
 
     /// <summary>Peer to controller: request id + 1 if the proposal was accepted, 0 if refused.</summary>
@@ -283,4 +283,10 @@ internal enum MessageKind : byte
     /// Its request id (multiplexed clients), then the reason in UTF-8.
     /// </summary>
     Forbidden = 36,
+
+    /// <summary>Controller to peer, before its first change: request id + its ballot (see <see cref="ConsensusMessages"/>).</summary>
+    MetadataPrepare = 37,
+
+    /// <summary>Peer to controller: request id + whether it promised, its promised ballot, metadata version and last accepted proposal.</summary>
+    MetadataPromise = 38,
 }

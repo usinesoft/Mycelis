@@ -848,6 +848,7 @@ public sealed partial class MeshNode
         }
 
         var saved = storage.LoadMetadata() ?? MeshMetadata.Initial;
+        RestoreConsensus(storage.LoadConsensus());
         Dictionary<string, StoredCollection> collections = new(StringComparer.Ordinal);
         foreach (var collection in storage.LoadCollections())
         {

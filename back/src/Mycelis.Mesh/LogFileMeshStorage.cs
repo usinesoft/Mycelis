@@ -55,6 +55,10 @@ public sealed class LogFileMeshStorage : MeshStorage
 
     public override void SaveMetadata(MeshMetadata metadata) => this.metadata.SaveMetadata(metadata);
 
+    public override MetadataConsensus? LoadConsensus() => metadata.LoadConsensus();
+
+    public override void SaveConsensus(MetadataConsensus consensus) => metadata.SaveConsensus(consensus);
+
     public override IReadOnlyList<StoredCollection> LoadCollections()
     {
         // Compaction may replace any log: nothing stays open.
